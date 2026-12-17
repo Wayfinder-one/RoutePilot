@@ -21,9 +21,12 @@ from router.jev.window import MIN_INPUT_TOKENS, estimate_tokens
 from router.routing.graph.evaluator import GraphEvaluator
 from router.routing.scheduling import ModelScheduler
 from router.routing.service import RoutingService
+from router.store.db import connect
+from router.store.repositories import TimePeriodRepo
 from router.store.routing_trees import RoutingTreeRepo
 from router.upstream.runtime_keys import tree_scope
 from tests.routing_fixtures import (
+    admin_session,
     kernel_state,
     split_app_for,
     graph_dict,
@@ -67,7 +70,10 @@ def app(tmp_path):
 
 @pytest.fixture
 def client(app):
-    return TestClient(app)
+    c = TestClient(app)
+    # 合并后的外围保留开源账号门（spec §4.3.4/§8）：/admin/try 等管理面需要会话。
+    admin_session(c)
+    return c
 
 
 # ── graph fixtures ─────────────────────────────────────────────────────
@@ -400,11 +406,19 @@ def _scenario_catalog_file(tmp_path) -> str:
 def scenario_app(tmp_path):
     """外围 + 场景 core.json：目录携带 default 服务与场景生效时段。"""
     settings = test_settings(tmp_path, config_path=_scenario_catalog_file(tmp_path))
-    return split_app_for(
+    app = split_app_for(
         tmp_path, settings=settings,
         transport=httpx.MockTransport(handler),
         kernel_transport=httpx.MockTransport(handler),
     )
+    # 开源保留（spec §4.3.2）：/admin/time-periods 管理面读 SQLite。把场景生效
+    # 时段同时写进 SQLite，管理视图与 core.json 目录投影（try 快照用）保持一致。
+    conn = connect(settings.db_path)
+    try:
+        TimePeriodRepo(conn).save(SCENARIO_DATA["periods"])
+    finally:
+        conn.close()
+    return app
 
 
 def test_catalog_runtime_projects_the_global_json_catalog(catalog_app):
@@ -428,6 +442,7 @@ def test_try_root_draft_builds_snapshot_from_the_catalog_projection(catalog_app)
     """root-only 试算的快照使用目录投影的 provider/JEV/窗口/时段。"""
     engine, *_rest = install_engine(catalog_app)
     client = TestClient(catalog_app)
+    admin_session(client)
 
     response = client.post(
         "/admin/try", json=root_payload(catalog_app, three_answer_graph()))
@@ -682,6 +697,7 @@ def test_try_serializes_all_answer_types_and_complete_outcome(client, app):
 def test_try_fixed_peak_scenario_matches_engine(scenario_app):
     app = scenario_app
     client = TestClient(app)
+    admin_session(client)
     # 托管目录（jev-services.json）与场景时段：确认目录投影。
     services = client.get("/admin/jev").json()["services"]
     assert [service["id"] for service in services] == ["default", "json-jev-service"]
@@ -732,6 +748,7 @@ def test_try_without_period_condition_keeps_time_event_initial(scenario_app):
     """部署有生效时段，但草稿图从不判断时段：time 事件必须留在「初始计算」。"""
     app = scenario_app
     client = TestClient(app)
+    admin_session(client)
     install_engine(app)
 
     response = client.post("/admin/try", json=root_payload(app, three_answer_graph()))

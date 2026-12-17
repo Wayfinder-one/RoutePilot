@@ -185,10 +185,45 @@ def _dead_symbol_hits() -> set[tuple[str, str]]:
     return hits
 
 
+#: 审计回调守卫的 **Core** 扫描范围。开源外围合法携带 ``changes`` 审计
+#: （spec §4.3.4：管理面鉴权、审计和目录差异提示保留在外围代理）——
+#: ``router/api/routes_*``、``router/store`` 以及 §5.2 的开源目录同步模块
+#: （``control/{consistency,impacts,remote_catalog_sync}.py``）都**不在**扫描内；
+#: Core（routing/jev 领域、Core 控制模块、Core 应用装配）必须保持无审计回调。
+_AUDIT_GUARD_EXCLUDED_CONTROL = frozenset({
+    "consistency.py", "impacts.py", "remote_catalog_sync.py",
+})
+_CORE_ASSEMBLY_SOURCES = (
+    "router/api/core_app.py",
+    "router/api/routes_decision.py",
+    "router/api/routes_trees.py",
+    "router/api/routes_jev_services.py",
+    "router/api/routes_graph_batches.py",
+    "router/api/internal_app.py",
+)
+
+
+def _audit_guard_sources() -> list[Path]:
+    """Core 模块的 ``.py`` 源文件（审计回调守卫的扫描集合）。"""
+    paths: list[Path] = []
+    for root in (Path("router/routing"), Path("router/jev")):
+        paths.extend(root.rglob("*.py"))
+    for path in Path("router/control").rglob("*.py"):
+        if path.name not in _AUDIT_GUARD_EXCLUDED_CONTROL:
+            paths.append(path)
+    paths.extend(Path(name) for name in _CORE_ASSEMBLY_SOURCES)
+    # 守卫不能因为 cwd 不对而空转：扫描集合必须真的存在且覆盖 Core 装配。
+    assert len(paths) > 20, f"Core 审计扫描路径为空或过少：{paths}"
+    return sorted(paths)
+
+
 def _audit_callback_hits() -> set[tuple[str, str]]:
-    """审计回调是 ``GraphService`` 的私有状态：定义、``self.audit`` 或 ``audit=`` 都算残留。"""
+    """审计回调是 ``GraphService`` 的私有状态：定义、``self.audit`` 或 ``audit=``
+    都算残留——但只在 **Core** 模块里是残留。开源外围的 ``changes`` 审计是
+    spec §4.3.4 明确保留的能力，不在守卫范围内（见 :func:`_audit_guard_sources`）。
+    """
     hits: set[tuple[str, str]] = set()
-    for path in _router_python_sources():
+    for path in _audit_guard_sources():
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
@@ -316,7 +351,7 @@ def test_routing_snapshot_never_reexports_publishing_symbols():
     assert not Path("router/routing/reloader.py").exists()
 
 
-def test_graph_error_handlers_belong_only_to_core(tmp_path):
+def test_graph_error_mapping_core_isolation_and_peripheral_catalog_sync(tmp_path):
     import router.core_client as core_client_module
 
     from router.api.app import create_app
@@ -326,6 +361,7 @@ def test_graph_error_handlers_belong_only_to_core(tmp_path):
         MissingError,
         ValidationFailed,
     )
+    from router.control.impacts import ReferencedByError
     from router.decision_log_store import DecisionLogStoreUnavailable
     from router.store.routing_trees import (
         GraphAlreadyExistsError,
@@ -341,12 +377,26 @@ def test_graph_error_handlers_belong_only_to_core(tmp_path):
         DefaultGraphRequired,
     )
     peripheral = create_app(test_settings(tmp_path))
-    assert [exc.__name__ for exc in graph_errors
-            if exc in peripheral.exception_handlers] == []
-    # 外围从来不会在本地抛出内核图管理错误：它原样转发内核状态码/body，
-    # 因此不存在只为旧实现服务的图异常类。
-    assert not hasattr(core_client_module, "CoreGraphError")
+    # 开源保留（spec §4.3.4/§8）：外围目录同步（routes_models/users/time 经
+    # RemoteCatalogSyncService + graph-batches 补偿）会在本地抛出这些错误，app 级
+    # 处理器把它们映射成结构化 409/422/503，绝不折叠成 500。企业版「外围只原样
+    # 转发、不注册任何图异常处理器」的产品裁剪没有导入。GraphReadOnlyError 是内核
+    # 独有的只读守卫，外围不注册。
+    catalog_sync_errors = (
+        GraphConflictError, GraphAlreadyExistsError, GraphStorageError,
+        ValidationFailed, MissingError, AlreadyExists, DefaultGraphRequired,
+    )
+    assert all(exc in peripheral.exception_handlers
+               for exc in catalog_sync_errors)
+    assert GraphReadOnlyError not in peripheral.exception_handlers
+    assert ReferencedByError in peripheral.exception_handlers
+    # CoreGraphError 是开源保留符号（§5.2：core_client 为 /graph-batches 保留
+    # list_graphs/replace_graph_batch + CoreGraphError），不再是「已删除」守卫的
+    # 对象；周边 Core 隔离断言（下方内核独占图错误映射）原样保留。
+    assert hasattr(core_client_module, "CoreGraphError")
     assert DecisionLogStoreUnavailable in peripheral.exception_handlers
+    # 真正的 Core 隔离点：内核仍然独占图错误映射——每一个图错误都有内核处理器，
+    # 内核内部 API 永远返回结构化 graph_* 码。
     kernel = core_app(tmp_path)
     assert [exc.__name__ for exc in graph_errors
             if exc not in kernel.exception_handlers] == []

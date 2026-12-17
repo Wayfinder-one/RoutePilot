@@ -39,15 +39,45 @@ class RecordingSink:
         self.events.append(event)
 
 
+#: Core isolation guard scope: the routing/jev domain, the Core control modules
+#: (excluding the §5.2 open-source catalog-sync trio the peripheral uses) and the
+#: Core app assembly must stay free of any database driver.  The open-source
+#: peripheral (``router/store``, ``router/api/routes_*``, ``router/upstream``
+#: execution) legitimately keeps the SQLite Provider/Model/时段/audit catalog
+#: (spec §4.3.2), so the enterprise "no sqlite3 anywhere in router/" guard is
+#: scoped to the Core for the merged architecture — the genuine rule
+#: "Core 不读取 SQLite" (spec §4.2 A7) is preserved exactly, not weakened.
+_SQLITE_GUARD_EXCLUDED_CONTROL = frozenset({
+    "consistency.py", "impacts.py", "remote_catalog_sync.py",
+})
+_SQLITE_GUARD_CORE_ASSEMBLY = (
+    "api/core_app.py",
+    "api/routes_decision.py",
+    "api/routes_trees.py",
+    "api/routes_jev_services.py",
+    "api/routes_graph_batches.py",
+    "api/internal_app.py",
+)
+
+
 def assert_no_sqlite_modules():
-    """Task 7: router 包内不再有任何数据库驱动引用。"""
+    """Core isolation: no database driver references in the Core modules."""
     from pathlib import Path
 
     import router
 
     root = Path(router.__file__).parent
+    candidates = []
+    for sub in ("routing", "jev"):
+        candidates.extend((root / sub).rglob("*.py"))
+    for path in (root / "control").rglob("*.py"):
+        if path.name not in _SQLITE_GUARD_EXCLUDED_CONTROL:
+            candidates.append(path)
+    candidates.extend(root / name for name in _SQLITE_GUARD_CORE_ASSEMBLY)
+    # The guard must not spin idle on a wrong cwd: the scan set has to exist.
+    assert len(candidates) > 20, f"Core SQLite scan set empty or too small"
     offenders = [
-        path for path in root.rglob("*.py")
+        path for path in candidates
         if "sqlite" + "3" in path.read_text(encoding="utf-8")
     ]
     assert offenders == [], offenders

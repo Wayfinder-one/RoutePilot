@@ -7,22 +7,21 @@ publisher any more, so every graph request must cross this boundary.
 
 Design rules:
 
-* exactly the ten routes below are proxied — no catch-all, so a new kernel
+* exactly the eleven routes below are proxied — no catch-all, so a new kernel
   management route is a conscious change here (and a visible one in the API);
-* ``/try`` is the one deliberate exception to "reply verbatim": the kernel has no
-  SQLite, so the peripheral re-attaches the read-only canvas-vs-catalog drift
-  hints (``runtime_mismatch``, hint level) to the kernel's ``warnings``.  This is
-  the only place the comparison can run after the split, and a comparison
-  failure is dropped instead of failing the dry-run;
+* ``/try`` is the one deliberate exception to "reply verbatim": the kernel owns
+  no global catalog, so the peripheral re-attaches the read-only
+  canvas-vs-catalog drift hints (``runtime_mismatch``, hint level) to the
+  kernel's ``warnings``.  This is the only place the comparison can run after the
+  split, and a comparison failure is dropped instead of failing the dry-run;
 * the request JSON body is forwarded untouched (validation, including the 422
   issue arrays, belongs to the kernel) and the kernel status/body are returned
   verbatim (a non-object body is wrapped under ``detail``);
-* personnel authentication stays in the peripheral's ``/admin`` middleware: this
-  module never reads the browser ``Authorization`` header and never sends it to
-  the kernel;
-* successful mutations append one peripheral ``changes`` audit row (the kernel
-  has no SQLite) — best effort, an audit failure never fails the proxied write;
-  ``GET`` and the dry-run ``/try`` write no audit row.
+* 鉴权位于外围之外（ingress/集群层），浏览器 Authorization 不转发给内核: this module never
+  reads the browser ``Authorization`` header and never sends it to the kernel;
+* 开源保留（spec §4.3.4）：每次成功的变更写一条外围 ``changes`` 审计行（内核没有
+  SQLite）——尽力而为，审计失败绝不使代理写失败；``GET`` 与 dry-run ``/try`` 不写
+  审计行。图本身仍只由内核写：外围数据库里没有任何图快照。
 """
 from __future__ import annotations
 
@@ -37,8 +36,13 @@ from fastapi.responses import JSONResponse
 
 from router.api.deps import get_conn
 from router.api.issue_presenter import issues_payload
+from router.api.root_token_guard import (
+    guard_enable,
+    guard_root_token_update,
+    guard_tree_update,
+)
 from router.control.consistency import runtime_mismatch_issues
-from router.routing.runtime import RUNTIME_FIELDS, runtime_from_dict
+from router.routing.runtime import runtime_from_dict
 from router.store.repositories import ChangeRepo, now_iso
 
 router = APIRouter()
@@ -67,10 +71,19 @@ def _json_response(status_code: int, body) -> JSONResponse:
     return JSONResponse(status_code=status_code, content=body)
 
 
-async def _forward(request: Request, method: str, path: str, *, conn=None,
+_READ_REQUEST_BODY = object()
+
+
+async def _forward(request: Request, method: str, path: str, *,
+                   payload=_READ_REQUEST_BODY, conn=None,
                    audit=None) -> JSONResponse:
-    """Proxy one management call at ``path`` and audit a successful mutation."""
-    payload = None if method == "GET" else await _payload(request)
+    """Proxy one management call at ``path`` and audit a successful mutation.
+
+    The kernel is the only graph writer; the only local write is the best-effort
+    ``changes`` audit row (open-source preservation, spec §4.3.4).
+    """
+    if payload is _READ_REQUEST_BODY:
+        payload = None if method == "GET" else await _payload(request)
     try:
         status, body = await request.app.state.core.admin_json(
             method, path, payload)
@@ -84,6 +97,23 @@ async def _forward(request: Request, method: str, path: str, *, conn=None,
         action, detail = audit(payload, body)
         _record_audit(conn, action, detail)
     return _json_response(status, body)
+
+
+def _record_audit(conn, action: str, detail: dict) -> None:
+    """Append one peripheral ``changes`` row (kind ``tree``), mirroring local ops.
+
+    The kernel already committed the graph: an audit failure must never turn the
+    proxied write into an error, so it is logged and dropped here (same policy as
+    the catalog routes' audit callback).
+    """
+    if conn is None:
+        return
+    try:
+        ChangeRepo(conn).record(now_iso(), "tree", {"action": action, **detail})
+    except Exception:  # noqa: BLE001 - best-effort audit, never fail the write
+        logger.exception(
+            "proxied graph change committed but peripheral audit write failed: %s",
+            action)
 
 
 def _tree_path(tree_id: str) -> str:
@@ -108,25 +138,8 @@ def _requested_id(payload) -> str:
     return tree_id if isinstance(tree_id, str) else ""
 
 
-def _record_audit(conn, action: str, detail: dict) -> None:
-    """Append one peripheral ``changes`` row (kind ``tree``), mirroring local ops.
-
-    The kernel already committed the graph: an audit failure must never turn the
-    proxied write into an error, so it is logged and dropped here (same policy as
-    the local graph routes' audit callback).
-    """
-    if conn is None:
-        return
-    try:
-        ChangeRepo(conn).record(now_iso(), "tree", {"action": action, **detail})
-    except Exception:  # noqa: BLE001 - best-effort audit, never fail the write
-        logger.exception(
-            "proxied graph change committed but peripheral audit write failed: %s",
-            action)
-
-
 # --------------------------------------------------------------------------- #
-# The ten proxied management routes
+# The eleven proxied management routes
 # --------------------------------------------------------------------------- #
 @router.get("/trees")
 async def list_trees(request: Request):
@@ -134,7 +147,8 @@ async def list_trees(request: Request):
 
 
 @router.post("/trees")
-async def create_tree(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+async def create_tree(request: Request,
+                      conn: sqlite3.Connection = Depends(get_conn)):
     return await _forward(
         request, "POST", "/trees", conn=conn,
         audit=lambda payload, body: (
@@ -150,11 +164,27 @@ async def get_tree(tree_id: str, request: Request):
 async def update_tree(
         tree_id: str, request: Request,
         conn: sqlite3.Connection = Depends(get_conn)):
+    # 已启用图的保存（请求体带画布/root 变更）先做外围校验；请求体读一次，
+    # 转发复用（Starlette 缓存 body，重复读取无害）。
+    payload = await _payload(request)
+    guard = await guard_tree_update(request, tree_id, payload)
+    if guard is not None:
+        return guard
     return await _forward(
         request, "PUT", _tree_path(tree_id), conn=conn,
         audit=lambda payload, body: (
             "update",
             {"id": tree_id, "tree_revision": _core_tree_revision(body)}))
+
+
+@router.delete("/trees/{tree_id}")
+async def delete_tree(
+        tree_id: str, request: Request,
+        conn: sqlite3.Connection = Depends(get_conn)):
+    # DELETE 的请求体同样原样转发（内核按 base_document_sha256 做并发基线核对）。
+    return await _forward(
+        request, "DELETE", _tree_path(tree_id), conn=conn,
+        audit=lambda payload, body: ("delete", {"id": tree_id}))
 
 
 @router.post("/trees/{tree_id}/copy")
@@ -172,9 +202,16 @@ async def copy_tree(
 async def enable_tree(
         tree_id: str, request: Request,
         conn: sqlite3.Connection = Depends(get_conn)):
+    # 启用前校验 main KEY 资格与画布模型（spec §7.2）：TF 未配置时放行，
+    # TF 不可达时 fail closed，绝不把校验失败的启用转发给内核。
+    guard, base_document_sha256 = await guard_enable(request, tree_id)
+    if guard is not None:
+        return guard
+    payload = ({"base_document_sha256": base_document_sha256}
+               if base_document_sha256 else None)
     return await _forward(
-        request, "POST", _tree_path(tree_id) + "/enable", conn=conn,
-        audit=lambda payload, body: ("enable", {"id": tree_id}))
+        request, "POST", _tree_path(tree_id) + "/enable", payload=payload,
+        conn=conn, audit=lambda payload, body: ("enable", {"id": tree_id}))
 
 
 @router.post("/trees/{tree_id}/disable")
@@ -186,13 +223,18 @@ async def disable_tree(
         audit=lambda payload, body: ("disable", {"id": tree_id}))
 
 
-@router.put("/trees/{tree_id}/departments")
-async def update_departments(
+@router.put("/trees/{tree_id}/root-token")
+async def update_root_token(
         tree_id: str, request: Request,
         conn: sqlite3.Connection = Depends(get_conn)):
-    # 部门设置与普通保存共用同一条内核写入路径，审计动作同样是 "update"。
+    # 主 KEY 绑定设置与普通保存共用同一条内核写入路径。
+    # 换绑先校验新 root（来自请求体）与当前画布（来自内核文档），spec §7.2。
+    payload = await _payload(request)
+    guard = await guard_root_token_update(request, tree_id, payload)
+    if guard is not None:
+        return guard
     return await _forward(
-        request, "PUT", _tree_path(tree_id) + "/departments", conn=conn,
+        request, "PUT", _tree_path(tree_id) + "/root-token", conn=conn,
         audit=lambda payload, body: (
             "update",
             {"id": tree_id, "tree_revision": _core_tree_revision(body)}))
@@ -202,13 +244,22 @@ async def update_departments(
 async def set_default(
         tree_id: str, request: Request,
         conn: sqlite3.Connection = Depends(get_conn)):
+    # 设为默认会启用目标图（内核 set_default = enabled=True, default=True），
+    # 与 /enable 跨越同一条「enabled ⇒ validated」边界（spec §7.2）：停用草稿
+    # 被设为默认时同样必须先校验其绑定 root 与画布模型，否则绕过校验直接启用。
+    # 校验读的是内核当前文档（含待启用的绑定/画布），通过后才转发写操作。
+    guard, base_document_sha256 = await guard_enable(request, tree_id)
+    if guard is not None:
+        return guard
+    payload = ({"base_document_sha256": base_document_sha256}
+               if base_document_sha256 else None)
     return await _forward(
-        request, "POST", _tree_path(tree_id) + "/default", conn=conn,
-        audit=lambda payload, body: ("set_default", {"id": tree_id}))
+        request, "POST", _tree_path(tree_id) + "/default", payload=payload,
+        conn=conn, audit=lambda payload, body: ("set_default", {"id": tree_id}))
 
 
 @router.post("/try")
-async def try_tree(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+async def try_tree(request: Request):
     """Dry-run via the kernel; re-attach the peripheral catalog drift hints."""
     payload = await _payload(request)
     try:
@@ -219,56 +270,39 @@ async def try_tree(request: Request, conn: sqlite3.Connection = Depends(get_conn
         return JSONResponse(
             status_code=503, content={"detail": {"code": "core_unavailable"}})
     if status == 200 and isinstance(body, dict) and isinstance(payload, dict):
-        await _merge_runtime_mismatch(request, conn, payload, body)
+        await _merge_runtime_mismatch(request, body)
     return _json_response(status, body)
 
 
-async def _merge_runtime_mismatch(request: Request, conn, payload: dict,
-                                  body: dict) -> None:
-    """Append canvas-vs-catalog hint issues to the kernel dry-run warnings.
-
-    The kernel decides/dry-runs from the self-contained canvas; only the
-    peripheral has the SQLite catalog, so the comparison belongs here.  Any
-    failure is swallowed: a hint must never turn a dry-run into an error.
-    """
-    if conn is None or not isinstance(body.get("warnings"), list):
+async def _merge_runtime_mismatch(request: Request, body: dict) -> None:
+    """Compare the kernel's effective runtime with the peripheral catalog."""
+    if not isinstance(body.get("warnings"), list) or body.get("runtime") is None:
         return
     try:
-        runtime = await _try_runtime(request, payload)
-        if runtime is None:
-            return
-        issues = runtime_mismatch_issues(conn, runtime)
+        runtime = runtime_from_dict(body["runtime"])
+        issues = runtime_mismatch_issues(
+            request.app.state.catalog, runtime, await _jev_services(request))
         if issues:
             body["warnings"] = body["warnings"] + issues_payload(issues)
     except Exception:  # noqa: BLE001 - hints are best-effort by contract
         logger.exception("peripheral /try drift comparison failed")
 
 
-async def _try_runtime(request: Request, payload: dict):
-    """Resolve the runtime the kernel dry-runs: explicit draft fields or stored tree.
+async def _jev_services(request: Request) -> list[dict] | None:
+    """动态 JEV 目录（Core 托管）。
 
-    Mirrors the kernel's envelope merge (per-field override): a field absent from
-    the request is read from the stored graph returned by the kernel.  Returns
-    ``None`` when the runtime cannot be resolved, in which case no hints are
-    produced e.g. for the published-route-set dry run (no draft).
+    ``None`` 表示这次没读到目录（Core 不可用 / 非 200 / 形状不对）：调用方必须
+    跳过 JEV 比较，绝不能把「读不到」当成「目录为空」——否则会凭空生成
+    ``runtime_mismatch`` 的 ``jev.id`` hint。空列表才表示目录确实为空。
     """
-    runtime = {name: payload[name] for name in RUNTIME_FIELDS if name in payload}
-    missing = [name for name in RUNTIME_FIELDS if name not in runtime]
-    if missing:
-        tree_id = payload.get("tree_id")
-        if not isinstance(tree_id, str) or not tree_id:
-            return None
-        try:
-            status, tree_body = await request.app.state.core.admin_json(
-                "GET", _tree_path(tree_id))
-        except httpx.HTTPError:
-            return None
-        document = tree_body.get("tree") if isinstance(tree_body, dict) else None
-        if status != 200 or not isinstance(document, dict):
-            return None
-        for name in missing:
-            runtime[name] = document.get(name)
     try:
-        return runtime_from_dict(runtime)
-    except (TypeError, ValueError):
+        status, body = await request.app.state.core.admin_json(
+            "GET", "/jev-services", None)
+    except httpx.HTTPError:
         return None
+    if status != 200 or not isinstance(body, dict):
+        return None
+    services = body.get("services")
+    if not isinstance(services, list):
+        return None
+    return [item for item in services if isinstance(item, dict)]

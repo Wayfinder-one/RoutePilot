@@ -3,7 +3,7 @@ from pathlib import Path
 
 import httpx
 
-from router.config import Settings
+from router.config import DEFAULT_ADMIN_EMAIL, DEFAULT_ADMIN_PASSWORD, Settings
 from router.jev.config import DEFAULT_STATE_TEMPLATE
 from router.jev.window import DEFAULT_CONTEXT_TOKENS, DEFAULT_INPUT_TOKENS
 from router.routing.graph.validate import EnableContext
@@ -31,6 +31,16 @@ def test_settings(tmp_path, **overrides):
     """
     values = {
         "config_path": str(Path(tmp_path) / "core.json"),
+        # 合并后的外围一律使用 SQLite（公开执行目录 + 账号 + 审计）：默认把库
+        # 落在 tmp_path 下，避免所有用例共享 CWD 的 router.db 相互污染（一个
+        # 用例 DROP 审计表会弄坏另一个用例的 best-effort 审计）。显式传 db_path
+        # 的用例不受影响。
+        "db_path": str(Path(tmp_path) / "router.db"),
+        # 图目录同理隔离到 tmp_path：与 default_graph_dir(tmp_path) 一致，
+        # prepare_active_tree 等直接用 settings.graph_dir 的用例不再共享 CWD 的
+        # ./routing-graph（否则先跑的用例留下的 main.json 会让后跑的
+        # GraphAlreadyExistsError）。显式传 graph_dir 的用例不受影响。
+        "graph_dir": str(Path(tmp_path) / "routing-graph"),
         "token_factory_base_url": "http://token-factory.test",
         "token_factory_admin_token": "test-admin-token",
     }
@@ -438,6 +448,54 @@ def peripheral_transport(inner, graph_dir):
         inner if inner is not None else httpx.MockTransport(
             lambda request: httpx.Response(404, json={"detail": "not found"})),
         graph_dir)
+
+
+def seed_execution_catalog(conn, *, provider="local",
+                           base_url=DEFAULT_PROVIDER_BASE_URL,
+                           key="", key_env="", reasoning_format="openai",
+                           models=None) -> None:
+    """Upsert one provider + its models into the peripheral SQLite catalog.
+
+    Idempotent (``INSERT OR REPLACE``): safe to call after ``create_app`` has
+    already seeded the default ``local`` provider.  ``models`` is a list of
+    ``(model_id, upstream, profile_json)`` triples; the default mirrors the
+    graph fixture model ids with ``upstream == model_id`` and an empty profile.
+
+    开源保留（spec §4.3.2）：公开 ``/v1`` 与固定模型测试对话的执行目录是外围
+    SQLite（``sqlite_backend_for_decision`` / ``load_backends``）。数据面测试把
+    发布的图所声明的 provider/base_url/逻辑模型种进这个目录，公开入口才能解析
+    出 Backend；内部可信入口走全局 JSON 目录，不读它。
+    """
+    rows = models if models is not None else [
+        (model, model, "{}") for model in ("fast", "strong", "power", "safe")
+    ]
+    conn.execute(
+        "INSERT OR REPLACE INTO providers "
+        "(name, base_url, key_env, reasoning_format, api_key) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (provider, base_url, key_env, reasoning_format, key))
+    for model_id, upstream, profile in rows:
+        conn.execute(
+            "INSERT OR REPLACE INTO models (id, upstream, provider, profile) "
+            "VALUES (?, ?, ?, ?)",
+            (model_id, upstream, provider, profile))
+    conn.commit()
+
+
+def admin_session(client, *, email=DEFAULT_ADMIN_EMAIL,
+                  password=DEFAULT_ADMIN_PASSWORD) -> str:
+    """用播种的管理员登录并把会话头挂到 ``client`` 上，返回 token。
+
+    合并后的外围保留开源账号门（spec §4.3.4/§8：管理面继续由开源认证/角色
+    保护）；针对它回移的企业测试必须像浏览器一样携带会话。登录走真实
+    ``/admin/login`` 路径：装配坏了（口令守卫/播种缺失）会在这里大声失败。
+    """
+    response = client.post(
+        "/admin/login", json={"email": email, "password": password})
+    assert response.status_code == 200, response.text
+    token = response.json()["token"]
+    client.headers["Authorization"] = f"Bearer {token}"
+    return token
 
 
 def token_factory_handler(key: str = "test-jev-key"):

@@ -37,8 +37,12 @@ from router.api.deps import (
     commit_catalog_write,
     get_conn,
 )
-from router.control.errors import AlreadyExists, MissingError, ReferencedByError
+from router.control.errors import AlreadyExists, MissingError
+# ``ReferencedByError`` 定义在 ``router.control.impacts``（影响确认模块），不在
+# ``control.errors``：从错误的模块导入会让 app 的 409 handler 捕获不到它，
+# 把结构化 409 静默变成 500（spec §8）。
 from router.control.impacts import (
+    ReferencedByError,
     delete_model as delete_tree_model,
     model_impacts,
     provider_impacts,
@@ -55,10 +59,7 @@ from router.reasoning import (
     normalize_reasoning,
     validate_model_profile,
 )
-from router.routing.runtime import (
-    reject_runtime_secret_fields,
-    without_runtime_secret_fields,
-)
+from router.routing.runtime import reject_runtime_secret_fields
 from router.store.repositories import (
     ChangeRepo,
     ModelRepo,
@@ -116,6 +117,35 @@ def _undeclared_reasoning(provider_format: str) -> dict:
     return {"declared": False, "supported": None, "format": provider_format if provider_format in FORMATS else "openai", "efforts": [], "default": None}
 
 
+#: 读取投影剔除的密钥字段（规范化后比较：小写、去 ``-``/``_``）。与
+#: ``router.routing.runtime`` 的写入拒绝规则同一套字段名；v7 起 routing 域不再
+#: 提供只读脱敏助手，这个开源 legacy-DB 容忍投影留在外围目录路由本地
+#: （spec §4.3.2：旧库可宽松读取，但密钥只剔除、绝不回显或回写）。
+_PROFILE_SECRET_KEYS = frozenset(
+    {"apikey", "authorization", "keypresent", "keysource"})
+
+
+def _is_profile_secret_key(key: str) -> bool:
+    return key.casefold().replace("-", "").replace("_", "") in _PROFILE_SECRET_KEYS
+
+
+def _strip_profile_secrets(value):
+    """返回递归脱敏副本；只用于旧库 model profile 的只读出参，不校验或修改输入。
+
+    写入与图解析仍然用 ``reject_runtime_secret_fields`` 拒绝密钥，绝不静默清洗
+    后保存；这里只在读取投影里剔除，保证 legacy 行里的密钥字段不出现在 API 出参。
+    """
+    if isinstance(value, dict):
+        return {
+            key: _strip_profile_secrets(item)
+            for key, item in value.items()
+            if not isinstance(key, str) or not _is_profile_secret_key(key)
+        }
+    if isinstance(value, list):
+        return [_strip_profile_secrets(item) for item in value]
+    return value
+
+
 def _public_model(row: dict, provider_format: str) -> dict:
     """归一模型出参；旧库可宽松读取，但密钥只剔除、不回写。
 
@@ -129,7 +159,7 @@ def _public_model(row: dict, provider_format: str) -> dict:
         profile = parse_profile_text(raw)
     else:
         profile = {}
-    profile = without_runtime_secret_fields(profile)
+    profile = _strip_profile_secrets(profile)
     normalized = normalize_reasoning(profile, provider_format)
     capability = profile.get("capability")
     return {
