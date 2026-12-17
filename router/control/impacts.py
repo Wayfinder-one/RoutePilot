@@ -22,13 +22,30 @@ from __future__ import annotations
 import copy
 from dataclasses import replace
 
-from router.control.errors import ReferencedByError
 from router.jev.service import JevService
 from router.reasoning import normalize_reasoning
 from router.routing.runtime import BackendCatalog, GraphRuntime
 from router.store.routing_trees import GraphConflictError
 
+
+class ReferencedByError(Exception):
+    """写用例的目标仍被画布引用（服务抛出，API 映射 409，detail 直接透传）。
+
+    影响确认预览的载荷固定为 ``{"message", "code":
+    "impact_confirmation_required", "resource", "affected_trees",
+    "replacements"}``：客户端必须先重读影响清单，再携带当前画布的
+    ``document_sha256`` 基线确认重试。定义在抛出方（本模块）而不是控制面
+    异常表：企业版 ``router/control/errors.py`` 属于源码级一致集合，开源
+    目录同步的确认错误不进入其中。
+    """
+
+    def __init__(self, detail: dict):
+        super().__init__(detail.get("message", "referenced"))
+        self.detail = detail
+
+
 __all__ = [
+    "ReferencedByError",
     "confirmation_mismatch",
     "delete_jev",
     "delete_model",

@@ -51,7 +51,7 @@ def confirmation_from(response) -> dict:
 
 
 def _strip_enabled(document: dict) -> dict:
-    """管理 DTO 只接受 departments；生命周期 enabled/default 由服务端/启停端点写入。"""
+    """管理 DTO 只接受 root_token_id 等普通字段；生命周期 enabled/default 由服务端/启停端点写入。"""
     payload = copy.deepcopy(document)
     payload.pop("enabled", None)
     payload.pop("default", None)
@@ -195,7 +195,7 @@ def test_model_update_preview_is_pure_then_confirmed_syncs_only_affected(two_can
     before_other_sha = _tree(app, "other").document_sha256
     before_row = _db_row(app, "models", "id", "fast")
     before_audit = _audit_count(app)
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
 
     preview = client.put("/admin/models/fast", json={"upstream": "new-upstream"})
 
@@ -213,7 +213,7 @@ def test_model_update_preview_is_pure_then_confirmed_syncs_only_affected(two_can
     assert _db_row(app, "models", "id", "fast") == before_row
     assert _canvas_state(app, ("main", "other")) == before
     assert _audit_count(app) == before_audit
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
 
     confirmed = client.put("/admin/models/fast", json={
         "upstream": "new-upstream",
@@ -232,7 +232,7 @@ def test_model_update_preview_is_pure_then_confirmed_syncs_only_affected(two_can
     models = _runtime_models(_tree(app, "main"))
     assert models["fast"]["upstream"] == "new-upstream"
     assert _db_row(app, "models", "id", "fast")["upstream"] == "new-upstream"
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["fast"].upstream_name == "new-upstream"
+    assert kernel_state(app).publisher.current.default_snapshot.backends["fast"].upstream_name == "new-upstream"
     # 恰好一条模型审计行，带同步画布 id。
     changes = _changes(app)
     assert len(changes) == before_audit + 1
@@ -294,7 +294,7 @@ def test_delete_model_requires_confirmation_replacement_and_syncs_targets(two_ca
     models = _runtime_models(main_tree)
     assert "fast" not in models
     assert models["backup"]["upstream"] == "backup-upstream"
-    assert "fast" not in kernel_state(app).snapshot_set.default_snapshot.backends
+    assert "fast" not in kernel_state(app).publisher.current.default_snapshot.backends
     assert _db_row(app, "models", "id", "fast") is None
     assert _canvas_bytes(app, "other") == before["other"]
     changes = _changes(app)
@@ -312,7 +312,7 @@ def test_stale_confirmation_hash_returns_graph_conflict_and_writes_nothing(two_c
     before = _canvas_state(app, ("main", "other"))
     before_row = _db_row(app, "models", "id", "fast")
     before_audit = _audit_count(app)
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
 
     preview = client.put("/admin/models/fast", json={"upstream": "new-upstream"})
     confirmation = confirmation_from(preview)
@@ -331,7 +331,7 @@ def test_stale_confirmation_hash_returns_graph_conflict_and_writes_nothing(two_c
     assert _canvas_state(app, ("main", "other")) == before
     assert _db_row(app, "models", "id", "fast") == before_row
     assert _audit_count(app) == before_audit
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
 
 
 # --------------------------------------------------------------------------- #
@@ -428,7 +428,7 @@ def test_graph_write_failure_rolls_back_database_audit_snapshot_and_files(
     before = _canvas_state(app, tree_ids)
     before_row = _db_row(app, "models", "id", "fast")
     before_audit = _audit_count(app)
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
 
     preview = client.put("/admin/models/fast", json={"upstream": "new-upstream"})
     assert preview.status_code == 409
@@ -458,7 +458,7 @@ def test_graph_write_failure_rolls_back_database_audit_snapshot_and_files(
     # 数据库 / 审计 / 快照 / 三个画布文件全部保持原值（含内核已替换的第一份）。
     assert _db_row(app, "models", "id", "fast") == before_row
     assert _audit_count(app) == before_audit
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     assert _canvas_state(app, tree_ids) == before
 
 
@@ -532,7 +532,7 @@ def test_provider_update_preview_is_pure_then_confirmed_syncs_affected(two_canva
     before = _canvas_state(app, ("main", "other", "alt"))
     before_row = _db_row(app, "providers", "name", "local")
     before_audit = _audit_count(app)
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
 
     preview = client.put("/admin/providers/local",
                          json={"base_url": "http://new.test/v1"})
@@ -551,7 +551,7 @@ def test_provider_update_preview_is_pure_then_confirmed_syncs_affected(two_canva
     assert _canvas_state(app, ("main", "other", "alt")) == before
     assert _db_row(app, "providers", "name", "local") == before_row
     assert _audit_count(app) == before_audit
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
 
     confirmed = client.put("/admin/providers/local", json={
         "base_url": "http://new.test/v1",
@@ -568,7 +568,7 @@ def test_provider_update_preview_is_pure_then_confirmed_syncs_affected(two_canva
     # 未受影响的画布保持原字节。
     assert _canvas_bytes(app, "alt") == before["alt"]
     assert _db_row(app, "providers", "name", "local")["base_url"] == "http://new.test/v1"
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["fast"].url == \
+    assert kernel_state(app).publisher.current.default_snapshot.backends["fast"].url == \
         "http://new.test/v1/chat/completions"
     changes = _changes(app)
     assert len(changes) == before_audit + 1
@@ -640,7 +640,7 @@ def test_provider_delete_is_blocked_by_db_and_canvas_refs_and_never_bypassable(
     })
     assert client.post("/admin/trees", json=_strip_enabled(bare)).status_code == 201
     before_bare = _canvas_bytes(app, "bare-canvas")
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
     before_audit = _audit_count(app)
     bare_impacts = provider_impacts(kernel_state(app).graph_repo.list(), "bare-prov")
     assert [item["id"] for item in bare_impacts] == ["bare-canvas"]
@@ -649,7 +649,7 @@ def test_provider_delete_is_blocked_by_db_and_canvas_refs_and_never_bypassable(
     assert deleted_bare.status_code == 200, deleted_bare.text
     assert _db_row(app, "providers", "name", "bare-prov") is None
     assert _canvas_bytes(app, "bare-canvas") == before_bare
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     assert _audit_count(app) == before_audit + 1
     assert _changes(app)[-1]["detail"] == {
         "action": "delete", "name": "bare-prov", "synced_trees": []}
@@ -704,7 +704,7 @@ def test_impacts_replacements_and_audit_never_expose_secrets(two_canvases):
     assert provider_changes[-1]["detail"]["api_key"] == "set"
     # 画布文件/快照同样不含密钥。
     assert secret not in _canvas_bytes(app, "main").decode("utf-8")
-    assert secret not in kernel_state(app).snapshot_set.default_snapshot.content
+    assert secret not in kernel_state(app).publisher.current.default_snapshot.content
 
 
 # --------------------------------------------------------------------------- #
@@ -760,7 +760,7 @@ def test_dialect_flip_invalidating_closed_canvas_is_422_and_repo_stays_readable(
     before_provider = _db_row(app, "providers", "name", "local")
     before_files = _canvas_state(app, ("main", "closed"))
     before_audit = _audit_count(app)
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
 
     preview = client.put("/admin/providers/local", json={
         "base_url": "http://json-only.test/v1", "reasoning_format": "openai"})
@@ -780,7 +780,7 @@ def test_dialect_flip_invalidating_closed_canvas_is_422_and_repo_stays_readable(
     _assert_provider_row_and_key_unchanged(app, "local", before_provider)
     assert _canvas_state(app, ("main", "closed")) == before_files
     assert _audit_count(app) == before_audit
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     # 所有画布仍可读（fix 前闭画布已被写坏，这里会抛 GraphStorageError）。
     assert {tree.id for tree in kernel_state(app).graph_repo.list()} == {"main", "closed"}
     assert client.get("/admin/trees").status_code == 200
@@ -810,7 +810,7 @@ def test_dialect_flip_invalidating_active_canvas_is_422_not_503(tmp_path):
     before_provider = _db_row(app, "providers", "name", "local")
     before_file = _canvas_bytes(app, "main")
     before_audit = _audit_count(app)
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
 
     preview = client.put("/admin/providers/local", json={
         "base_url": "http://json-only.test/v1", "reasoning_format": "openai"})
@@ -827,7 +827,7 @@ def test_dialect_flip_invalidating_active_canvas_is_422_not_503(tmp_path):
     _assert_provider_row_and_key_unchanged(app, "local", before_provider)
     assert _canvas_bytes(app, "main") == before_file
     assert _audit_count(app) == before_audit
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     assert {tree.id for tree in kernel_state(app).graph_repo.list()} == {"main"}
 
 
@@ -840,7 +840,7 @@ def test_canvas_appearing_between_route_scan_and_commit_returns_graph_conflict(
     before = _canvas_state(app, ("main", "other"))
     before_row = _db_row(app, "models", "id", "fast")
     before_audit = _audit_count(app)
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
 
     preview = client.put("/admin/models/fast", json={"upstream": "new-upstream"})
     confirmation = confirmation_from(preview)
@@ -871,7 +871,7 @@ def test_canvas_appearing_between_route_scan_and_commit_returns_graph_conflict(
     assert _tree(app, "racer").document_sha256 == raced["sha"]
     assert _db_row(app, "models", "id", "fast") == before_row
     assert _audit_count(app) == before_audit
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
 
 
 def test_canvas_mutated_between_impact_scan_and_stage_returns_graph_conflict(
@@ -887,7 +887,7 @@ def test_canvas_mutated_between_impact_scan_and_stage_returns_graph_conflict(
     before = _canvas_state(app, ("main", "other"))
     before_row = _db_row(app, "models", "id", "fast")
     before_audit = _audit_count(app)
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
 
     real_batch = app.state.core.replace_graph_batch
     raced = {}
@@ -914,7 +914,7 @@ def test_canvas_mutated_between_impact_scan_and_stage_returns_graph_conflict(
     assert detail["actual_document_sha256"] == raced["sha"]
     assert _db_row(app, "models", "id", "fast") == before_row
     assert _audit_count(app) == before_audit
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     assert _canvas_bytes(app, "other") == before["other"]
 
 
@@ -926,7 +926,7 @@ def test_confirmed_write_touching_only_inactive_canvas_keeps_the_route_set(
     结果与旧路由集内容一致，因此 revision 不变、活动图的运行配置不被牵连。
     """
     app, client = two_canvases
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
     before_main = _canvas_bytes(app, "main")
     before_other = _canvas_bytes(app, "other")
 
@@ -943,7 +943,7 @@ def test_confirmed_write_touching_only_inactive_canvas_keeps_the_route_set(
 
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["synced_trees"] == ["other"]
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     assert _canvas_bytes(app, "main") == before_main
     assert _canvas_bytes(app, "other") != before_other
 
@@ -1026,7 +1026,7 @@ def test_jev_update_preview_is_pure_then_confirmed_syncs_service_and_window(
     before_other_sha = _tree(app, "other").document_sha256
     before_row = _db_row(app, "jev_services", "id", "jev-a")
     before_audit = _audit_count(app)
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
     instructions = "你是一个模型路由器。请只选择最匹配的模型。"
     state_template = "【待判断的用户请求】\n{request}"
 
@@ -1054,7 +1054,7 @@ def test_jev_update_preview_is_pure_then_confirmed_syncs_service_and_window(
     assert _db_row(app, "jev_services", "id", "jev-a") == before_row
     assert _canvas_state(app, ("main", "other")) == before
     assert _audit_count(app) == before_audit
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
 
     confirmed = client.put("/admin/jev/jev-a", json={
         **payload, "impact_confirmation": confirmation_from(preview)})
@@ -1082,11 +1082,11 @@ def test_jev_update_preview_is_pure_then_confirmed_syncs_service_and_window(
     assert _canvas_bytes(app, "main") != before["main"]
     assert _db_row(app, "jev_services", "id", "jev-a")["model"] == "d1-a-v2"
     # 活动画布被同步 → 快照按新画布配置重新发布。
-    assert kernel_state(app).snapshot_set.default_snapshot.jev.base_url == "http://jev-a-v2.test"
-    assert kernel_state(app).snapshot_set.default_snapshot.jev.model == "d1-a-v2"
-    assert (kernel_state(app).snapshot_set.default_snapshot.jev_input_tokens,
-            kernel_state(app).snapshot_set.default_snapshot.jev_context_tokens) == (3072, 8192)
-    assert kernel_state(app).snapshot_set.snapshot_revision != before_revision
+    assert kernel_state(app).publisher.current.default_snapshot.jev.base_url == "http://jev-a-v2.test"
+    assert kernel_state(app).publisher.current.default_snapshot.jev.model == "d1-a-v2"
+    assert (kernel_state(app).publisher.current.default_snapshot.jev_input_tokens,
+            kernel_state(app).publisher.current.default_snapshot.jev_context_tokens) == (3072, 8192)
+    assert kernel_state(app).publisher.current.snapshot_revision != before_revision
     changes = _changes(app)
     assert len(changes) == before_audit + 1
     assert changes[-1]["kind"] == "jev"
@@ -1129,8 +1129,8 @@ def test_jev_window_update_replaces_snapshot_and_window_together(two_canvases):
     assert runtime.jev.key_env == "ROUTER_JEV_API_KEY"
     assert _tree(app, "other").runtime.jev.id == "jev-b"
     assert _tree(app, "other").runtime.jev.base_url == "http://jev-json.test"
-    assert (kernel_state(app).snapshot_set.default_snapshot.jev_input_tokens,
-            kernel_state(app).snapshot_set.default_snapshot.jev_context_tokens) == (768, 3072)
+    assert (kernel_state(app).publisher.current.default_snapshot.jev_input_tokens,
+            kernel_state(app).publisher.current.default_snapshot.jev_context_tokens) == (768, 3072)
 
 
 # --------------------------------------------------------------------------- #
@@ -1220,9 +1220,9 @@ def test_jev_delete_requires_replacement_and_syncs_replacement_service(
     # 另一幅画布（本就引用 jev-b）字节与哈希完全不变。
     assert _canvas_bytes(app, "other") == before["other"]
     assert _tree(app, "other").document_sha256 == before_other_sha
-    assert kernel_state(app).snapshot_set.default_snapshot.jev.base_url == "http://jev-b.test"
-    assert (kernel_state(app).snapshot_set.default_snapshot.jev_input_tokens,
-            kernel_state(app).snapshot_set.default_snapshot.jev_context_tokens) == (2048, 8192)
+    assert kernel_state(app).publisher.current.default_snapshot.jev.base_url == "http://jev-b.test"
+    assert (kernel_state(app).publisher.current.default_snapshot.jev_input_tokens,
+            kernel_state(app).publisher.current.default_snapshot.jev_context_tokens) == (2048, 8192)
     changes = _changes(app)
     assert len(changes) == before_audit + 1
     assert changes[-1]["kind"] == "jev"
@@ -1259,7 +1259,7 @@ def test_jev_stale_or_missing_confirmation_hash_is_graph_conflict(two_canvases):
     before = _canvas_state(app, ("main", "other"))
     before_row = _db_row(app, "jev_services", "id", "jev-a")
     before_audit = _audit_count(app)
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
     preview = client.put("/admin/jev/jev-a", json={"model": "d1-a-v2"})
     actual = _tree(app, "main").document_sha256
     assert confirmation_from(preview)["trees"][0]["document_sha256"] == actual
@@ -1278,7 +1278,7 @@ def test_jev_stale_or_missing_confirmation_hash_is_graph_conflict(two_canvases):
         assert _canvas_state(app, ("main", "other")) == before
         assert _db_row(app, "jev_services", "id", "jev-a") == before_row
         assert _audit_count(app) == before_audit
-        assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+        assert kernel_state(app).publisher.current.snapshot_revision == before_revision
 
 
 # --------------------------------------------------------------------------- #
@@ -1335,7 +1335,7 @@ def test_jev_impacts_replacements_and_audit_never_expose_secrets(two_canvases):
         json.dumps(_changes(app), ensure_ascii=False),
         _canvas_bytes(app, "main").decode("utf-8"),
         _canvas_bytes(app, "other").decode("utf-8"),
-        kernel_state(app).snapshot_set.default_snapshot.content,
+        kernel_state(app).publisher.current.default_snapshot.content,
     ])
     assert secret not in payloads
     for item in delete_preview.json()["detail"]["replacements"]:
@@ -1361,7 +1361,7 @@ def test_jev_sync_of_only_inactive_canvas_keeps_the_route_set(
         two_canvases, monkeypatch):
     """JEV 同步只改非活动画布：完整启用集合重建后的 revision 保持不变。"""
     app, client = two_canvases
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
     before_main = _canvas_bytes(app, "main")
     before_other = _canvas_bytes(app, "other")
 
@@ -1377,7 +1377,7 @@ def test_jev_sync_of_only_inactive_canvas_keeps_the_route_set(
 
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["synced_trees"] == ["other"]
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     assert _canvas_bytes(app, "main") == before_main
     assert _canvas_bytes(app, "other") != before_other
 
@@ -1391,7 +1391,7 @@ def test_canvas_appearing_between_jev_impact_scan_and_commit_is_graph_conflict(
     before = _canvas_state(app, ("main", "other"))
     before_row = _db_row(app, "jev_services", "id", "jev-a")
     before_audit = _audit_count(app)
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
     preview = client.put("/admin/jev/jev-a", json={"model": "d1-a-v2"})
     confirmation = confirmation_from(preview)
 
@@ -1422,7 +1422,7 @@ def test_canvas_appearing_between_jev_impact_scan_and_commit_is_graph_conflict(
     assert _tree(app, "racer").document_sha256 == raced["sha"]
     assert _db_row(app, "jev_services", "id", "jev-a") == before_row
     assert _audit_count(app) == before_audit
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
 
 
 # --------------------------------------------------------------------------- #
@@ -1466,7 +1466,7 @@ def test_default_switch_racing_lock_acquisition_invalidates_stale_confirmation(
     assert preview.status_code == 409, preview.text
     assert [item["id"] for item in preview.json()["detail"]["affected_trees"]] == [
         "other"]
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
 
     # 预览之后、确认之前：另一个副本切换默认图（写文件生命周期，不发布内存快照）。
     _emulate_concurrent_default_switch(app, "other")
@@ -1481,7 +1481,7 @@ def test_default_switch_racing_lock_acquisition_invalidates_stale_confirmation(
     # 实际哈希必须是生命周期改写后的新文档哈希，而不是客户端提交的旧哈希。
     assert stale.json()["detail"]["actual_document_sha256"] == hashlib.sha256(
         _canvas_bytes(app, "other")).hexdigest()
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     assert _tree(app, "other").enabled is True
 
     # 重新预览并确认：生命周期已稳定，提交后发布新的默认图。
@@ -1494,13 +1494,13 @@ def test_default_switch_racing_lock_acquisition_invalidates_stale_confirmation(
 
     assert response.status_code == 200, response.text
     assert response.json()["synced_trees"] == ["other"]
-    assert kernel_state(app).snapshot_set.default_snapshot.tree_id == "other"
-    assert kernel_state(app).snapshot_set.snapshot_revision != before_revision
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["backup"].upstream_name == "raced-upstream"
+    assert kernel_state(app).publisher.current.default_snapshot.tree_id == "other"
+    assert kernel_state(app).publisher.current.snapshot_revision != before_revision
+    assert kernel_state(app).publisher.current.default_snapshot.backends["backup"].upstream_name == "raced-upstream"
     status = kernel_state(app).publisher.status()
     assert status["default_tree_id"] == "other"
     assert status["enabled_tree_ids"] == ["main", "other"]
-    assert status["snapshot_revision"] == kernel_state(app).snapshot_set.snapshot_revision
+    assert status["snapshot_revision"] == kernel_state(app).publisher.current.snapshot_revision
     assert _tree(app, "other").enabled is True
     assert _tree(app, "main").enabled is True
     assert _tree(app, "main").default is False
@@ -1656,7 +1656,7 @@ def test_kernel_publication_failure_rolls_back_the_whole_catalog_write(
     before = _canvas_state(app, ("main", "other"))
     before_row = _db_row(app, "models", "id", "fast")
     before_audit = _audit_count(app)
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
     preview = client.put("/admin/models/fast", json={"upstream": "new-upstream"})
     confirmation = confirmation_from(preview)
 
@@ -1672,7 +1672,7 @@ def test_kernel_publication_failure_rolls_back_the_whole_catalog_write(
     assert response.json()["detail"]["code"] == "graph_storage_error"
     assert _db_row(app, "models", "id", "fast") == before_row
     assert _audit_count(app) == before_audit
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     assert _canvas_state(app, ("main", "other")) == before
 
 
@@ -1683,7 +1683,7 @@ def test_audit_failure_inside_transaction_rolls_back_everything(
     before = _canvas_state(app, ("main", "other"))
     before_row = _db_row(app, "models", "id", "fast")
     before_audit = _audit_count(app)
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
     preview = client.put("/admin/models/fast", json={"upstream": "new-upstream"})
     confirmation = confirmation_from(preview)
 
@@ -1698,7 +1698,7 @@ def test_audit_failure_inside_transaction_rolls_back_everything(
     assert response.status_code == 500, response.text
     assert _db_row(app, "models", "id", "fast") == before_row
     assert _audit_count(app) == before_audit
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     assert _canvas_state(app, ("main", "other")) == before
 
 
@@ -1894,7 +1894,7 @@ def test_catalog_sync_updates_each_enabled_graph_but_not_draft(
     已更新但内存路由集仍是旧快照，直到 reloader 轮询。
     """
     app, client = multi_graph_canvases
-    before_set = kernel_state(app).snapshot_set
+    before_set = kernel_state(app).publisher.current
     before_draft = _tree(app, "draft").document_sha256
     assert before_set.default_tree_id == "main"
     assert sorted(before_set.snapshots) == ["finance", "main"]
@@ -1908,7 +1908,7 @@ def test_catalog_sync_updates_each_enabled_graph_but_not_draft(
 
     assert response.status_code == 200, response.text
     assert response.json()["synced_trees"] == ["finance"]
-    route_set = kernel_state(app).snapshot_set
+    route_set = kernel_state(app).publisher.current
     # 非默认启用图被改写 → 必须发布新的完整路由集（不是只等 reloader 轮询）。
     assert route_set is not before_set
     assert route_set.snapshot_revision != before_set.snapshot_revision
@@ -1931,7 +1931,7 @@ def test_draft_only_catalog_sync_does_not_republish(multi_graph_canvases):
     重建结果内容不变——``snapshot_revision`` 与发布集内容都必须保持不变。
     """
     app, client = multi_graph_canvases
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
     before_draft = _canvas_bytes(app, "draft")
 
     response = _confirmed_provider_put(client, "draft-local", {
@@ -1941,7 +1941,7 @@ def test_draft_only_catalog_sync_does_not_republish(multi_graph_canvases):
     assert response.status_code == 200, response.text
     assert response.json()["synced_trees"] == ["draft"]
     assert _canvas_bytes(app, "draft") != before_draft
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     assert kernel_state(app).publisher.status()["snapshot_revision"] == before_revision
 
 
@@ -1958,7 +1958,7 @@ def test_kernel_batch_failure_leaves_no_staged_temp_files(
     app, client = two_canvases
     kernel_repo = kernel_state(app).graph_repo
     before = _canvas_state(app, ("main", "other"))
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
     preview = client.put("/admin/models/fast", json={"upstream": "new-upstream"})
     confirmation = confirmation_from(preview)
 
@@ -1975,4 +1975,4 @@ def test_kernel_batch_failure_leaves_no_staged_temp_files(
     assert [path.name for path in kernel_repo.graphs.iterdir()
             if path.name.startswith(".")] == []
     assert _canvas_state(app, ("main", "other")) == before
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision

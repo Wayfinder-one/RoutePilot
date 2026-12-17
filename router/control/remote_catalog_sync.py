@@ -54,7 +54,7 @@ import inspect
 import logging
 
 from router.control.errors import ValidationFailed
-from router.control.graphs import candidate_document_issues
+from router.control.validation import tree_issues
 from router.core_client import CoreBatchError
 from router.routing.document import graph_document_bytes
 from router.routing.graph.validate import Issue
@@ -236,10 +236,12 @@ class RemoteCatalogSyncService:
         try:
             with write_transaction(self.conn):
                 await _run_recheck(recheck, self.conn)
-                # 候选严格校验（与内核同一入口）：非法候选必须在写目录行与调用
-                # 内核批次之前变成 422，避免把不可落盘的文档发到内核再回滚。
+                # 候选预校验（与内核同一启用级入口 ``tree_issues``）：非法候选
+                # 必须在写目录行与调用内核批次之前变成 422，避免把不可落盘的
+                # 文档发到内核再回滚。内核批次还会做更严格的复核（含将写出的
+                # 字节回读与路由集不变量），其 422/409 都是已验证的提交前拒绝。
                 for candidate in candidates:
-                    issues = candidate_document_issues(candidate)
+                    issues = tree_issues(candidate)
                     if issues:
                         raise ValidationFailed(issues)
                 db_write(self.conn)

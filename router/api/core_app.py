@@ -34,6 +34,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from router.api.graph_errors import install_graph_error_handlers
+from router.api.routes_graph_batches import router as graph_batches_router
 from router.api.routes_internal import router as internal_router
 from router.api.routes_jev_services import router as jev_services_router
 from router.api.routes_trees import router as trees_router
@@ -151,4 +152,7 @@ def create_core_app(
     # 托管 JEV 目录的 CRUD/影响确认/草稿测试：与图写入共用内核进程状态。
     app.include_router(jev_services_router, prefix="/internal/v1")
     app.include_router(trees_router, prefix="/internal/v1")
+    # 开源保留（spec §5.2 只允许这一份额外挂载）：Model/Provider 目录影响
+    # 确认仍用内核条件图批次；其余装配与企业版一致。
+    app.include_router(graph_batches_router, prefix="/internal/v1")
     return app

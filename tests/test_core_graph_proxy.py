@@ -23,6 +23,7 @@ Pinned contract:
 """
 import json
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 import pytest
@@ -454,3 +455,14 @@ def test_settings_core_defaults_and_environment(monkeypatch):
     settings = Settings.from_env()
     assert settings.core_url == "http://kernel:9000"
     assert settings.core_timeout_seconds == 4.5
+
+
+# --------------------------------------------------------------------------- #
+# 开源保留的内核图批次端点：必须走 v7 新提交协议（Task 5）。
+# --------------------------------------------------------------------------- #
+def test_graph_batch_route_uses_route_set_committer():
+    source = Path("router/api/routes_graph_batches.py").read_text()
+    assert "RouteSetCommitter" in source
+    assert "stage_updates" in source
+    assert "SnapshotPublisher(app" not in source
+    assert "graph_batch_committed" in source

@@ -3,14 +3,20 @@
 The client is the only place where the peripheral talks to the core.  Its
 contract is deliberately narrow:
 
-* ``decide`` posts the decision body to ``POST /internal/v1/route-decision``
-  with the trusted department percent-encoded (the kernel decodes it strictly)
-  and **never** forwards a user ``Authorization`` — the kernel holds no user key;
+* ``decide`` posts one v7 decision request (``text`` + ``requested_model`` +
+  the complete strict ``request_facts``) to ``POST /internal/v1/route-decision``
+  with the trusted token id/name percent-encoded (the kernel decodes those
+  headers strictly) and **never** forwards a user ``Authorization`` — the
+  kernel holds no user key and the message history never crosses the boundary;
 * a non-200 kernel answer raises ``CoreDecisionError`` carrying the kernel status
   code and payload unchanged, so callers preserve 503 ``no_active_tree`` etc.;
 * ``admin_json`` proxies one management call under ``/internal/v1`` and returns
   the kernel status/body unchanged — including structured 409/422/503 details
-  and a non-JSON error body (an intermediate proxy may answer text/plain).
+  and a non-JSON error body (an intermediate proxy may answer text/plain);
+* the open-source catalog batch surface (``list_graphs`` /
+  ``replace_graph_batch``) keeps serving Model/Provider impact confirmation:
+  ``CoreBatchError.uncertain`` classifies every non-200 answer and transport
+  failure into "definitely not committed" vs "kernel state unknown".
 """
 import json
 
@@ -42,15 +48,21 @@ async def test_decide_never_forwards_authorization():
     client = make_client(handler)
     try:
         result = await client.decide(
-            {"model": "auto", "messages": []}, department="财务部", session_id="s1")
+            "你好", "auto", request_facts={"has_tool_history": False},
+            token_id=7, token_name="财务部", session_id="s1")
     finally:
         await client.http.aclose()
     assert result["model"] == "real-fast"
     assert "authorization" not in seen
-    assert seen["x-sr-department"] == "%E8%B4%A2%E5%8A%A1%E9%83%A8"
+    assert seen["x-sr-token-id"] == "7"
+    assert seen["x-sr-token-name"] == "%E8%B4%A2%E5%8A%A1%E9%83%A8"
     assert seen["x-sr-session-id"] == "s1"
     assert seen["#url"] == "http://core:8400/internal/v1/route-decision"
-    assert seen["#body"] == {"model": "auto", "messages": []}
+    # 决策边界只携带 text + requested_model + 严格事实向量：messages /
+    # Authorization 永远不跨这条边界（全局约束）。
+    assert seen["#body"] == {
+        "text": "你好", "requested_model": "auto",
+        "request_facts": {"has_tool_history": False}}
 
 
 @async_test
@@ -61,7 +73,8 @@ async def test_decide_preserves_kernel_error():
     client = make_client(handler)
     try:
         with pytest.raises(CoreDecisionError) as caught:
-            await client.decide({"model": "auto", "messages": []})
+            await client.decide(
+                "你好", "auto", request_facts={"has_tool_history": False})
     finally:
         await client.http.aclose()
     assert caught.value.status_code == 503
@@ -79,14 +92,36 @@ async def test_decide_forwards_session_and_request_ids():
     client = make_client(handler)
     try:
         await client.decide(
-            {"model": "auto", "messages": []},
-            department="", session_id="sess-9", request_id="req-7")
+            "你好", "auto", request_facts={"has_tool_history": False},
+            session_id="sess-9", request_id="req-7")
     finally:
         await client.http.aclose()
-    assert seen["x-sr-department"] == ""
+    assert seen["x-sr-token-id"] == ""
     assert seen["x-sr-session-id"] == "sess-9"
     assert seen["x-request-id"] == "req-7"
     assert "authorization" not in seen
+
+
+@async_test
+async def test_decide_sends_bounded_exclude_models_header():
+    """执行熔断排除只随本次请求有界传递：逗号分隔、排序、绝不持久化。"""
+    calls = []
+
+    async def handler(request):
+        calls.append(dict(request.headers))
+        return httpx.Response(200, json=decision_payload())
+
+    client = make_client(handler)
+    try:
+        await client.decide(
+            "你好", "auto", request_facts={"has_tool_history": False},
+            exclude_models={"slow", "fast"})
+        await client.decide(
+            "你好", "auto", request_facts={"has_tool_history": False})
+    finally:
+        await client.http.aclose()
+    assert calls[0]["x-sr-exclude-models"] == "fast,slow"
+    assert "x-sr-exclude-models" not in calls[1]
 
 
 @async_test
