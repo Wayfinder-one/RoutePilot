@@ -1,7 +1,7 @@
-"""RoutingService / ModelScheduler：真实组合根上的粘性、熔断、dry-run 与 inflight。
+"""RoutingService / ModelScheduler：图前会话粘性、单模型 Lease 与失效重决策。
 
-图语义断言在 test_graph_evaluator.py；本文件覆盖 final → sticky → acquire → put
-的调度次序、会话粘性与调度事件契约，以及 preferred 在并发下失效后的降级。
+图语义断言在 test_graph_evaluator.py；本文件覆盖 lookup →（miss 时 evaluate）→
+acquire → put_if_absent 的次序、跨 target 保持、排除、dry-run、inflight 和 trace 契约。
 """
 from __future__ import annotations
 
@@ -13,13 +13,14 @@ from router.routing.graph.evaluator import GraphEvaluator
 from router.routing.scheduler import LoadBalancer
 from router.routing.scheduling import ModelScheduler
 from router.routing.service import RoutingService
-from router.routing.snapshot import build_snapshot
 from router.routing.types import NoAvailableBackend, RoutingRequest
-from router.upstream.runtime_keys import runtime_model_key, tree_scope
+from router.upstream.runtime_keys import tree_scope
+from tests.routing_fixtures import test_request_facts
 from tests.test_graph_evaluator import (
     FakeJev,
     MODELS,
     NOW,
+    SCENARIO_BY_ID,
     RecordingAffinity,
     RecordingBalancer,
     custom_tree,
@@ -37,14 +38,6 @@ POWER_SCOPE = tree_scope("power-priority")
 CUSTOM_SCOPE = tree_scope("custom")
 
 
-class _OpenBreaker:
-    def __init__(self, *models):
-        self.open_models = set(models)
-
-    def is_open(self, model):
-        return model in self.open_models
-
-
 def test_route_composes_evaluator_then_scheduler_and_collects_shared_trace():
     decision, jev, balancer, _affinity = run_scenario("s1")
 
@@ -59,13 +52,11 @@ def test_route_composes_evaluator_then_scheduler_and_collects_shared_trace():
     # RoutingService owns the shared list: evaluator events survive even without a caller sink.
     assert decision.trace[0]["event"] == "time"
     assert balancer.calls[-1]["models"] == ["qwen3.8-flash-sft"]
-    assert balancer.calls[-1]["preferred"] is None
 
 
 # 五场景矩阵的模型/推理契约：base 428a35d 的 tests/test_graph_scenarios.py 字面断言了
 # s1–s3 的最终模型与推理档位；s4/s5 的模型有字面断言，推理档位则由未变更的
 # tests/fixtures/graph_power.json 固定（deep-target=high / light-target=low）。
-# 重构后这些字段来自 RoutingDecision，必须走组合根。
 @pytest.mark.parametrize(
     ("scenario_id", "model", "reasoning", "selection_reason"),
     [
@@ -123,37 +114,54 @@ def test_schedule_trace_marks_no_session_and_sticky_miss():
     }
 
 
-def test_second_request_executes_questions_then_applies_sticky():
+def test_second_request_short_circuits_before_questions():
     tree = power_tree(sticky={"enabled": True, "ttl_seconds": 60})
     affinity = RecordingAffinity()
     balancer = RecordingBalancer()
-
     first, _jev1, _balancer1, _affinity1 = run_scenario(
-        "s1", tree=tree, affinity=affinity, balancer=balancer, session_id="session-1",
+        "s1", tree=tree, affinity=affinity, balancer=balancer,
+        session_id="session-1",
     )
-    assert first.selection_reason == "target"
-    assert first.sticky_hit is False
-    assert affinity.puts and affinity.puts[-1]["policy_path"] == "power-target"
-    assert affinity.puts[-1]["target_id"] == "power-target"
     first.release()
 
     second, jev2, _balancer2, _affinity2 = run_scenario(
-        "s1", tree=tree, affinity=affinity, balancer=balancer, session_id="session-1",
+        "s1", tree=tree, affinity=affinity, balancer=balancer,
+        session_id="session-1",
     )
-    # sticky 不跳过 JEV：第二次仍然执行了被激活的两个问题。
-    assert len(jev2.calls) == 1
-    assert [event["node_id"] for event in second.trace if event["event"] == "question"] == ["capability", "domain"]
+    assert jev2.calls == []
     assert second.sticky_hit is True
     assert second.selection_reason == "sticky"
-    assert second.model == first.model == "qwen3.8-flash-sft"
-    assert second.policy_path == "power-target"
-    assert balancer.calls[-1]["preferred"] == "qwen3.8-flash-sft"
+    assert second.model == first.model
+    assert second.target.id == first.target.id
+    assert second.waves == ()
+    assert second.answers == {}
+    assert second.fallback_reason is None
+    assert [event["event"] for event in second.trace] == [
+        "final", "sticky_hit", "schedule", "scheduled",
+    ]
+    assert second.trace[0]["kind"] == "sticky"
     assert affinity.gets[-1]["touch"] is True
-    assert affinity.gets[-1]["policy_path"] == "power-target"
-    assert affinity.gets[-1]["allowed_models"] == ["qwen3.8-flash-sft"]
-    sticky_events = [event for event in second.trace if event["event"] == "sticky_hit"]
-    assert sticky_events == [{"event": "sticky_hit", "model": "qwen3.8-flash-sft"}]
-    assert [event["event"] for event in second.trace[-4:]] == ["final", "schedule", "sticky_hit", "scheduled"]
+    assert len(affinity.puts) == 1
+    second.release()
+
+
+def test_sticky_keeps_first_target_when_next_graph_result_would_change():
+    tree = power_tree(sticky={"enabled": True, "ttl_seconds": 60})
+    affinity = RecordingAffinity()
+    first, _jev1, _balancer1, _affinity1 = run_scenario(
+        "s1", tree=tree, affinity=affinity, session_id="cross-target",
+    )
+    assert first.target.id == "power-target"
+    first.release()
+
+    second, jev2, _balancer2, _affinity2 = run_scenario(
+        "s2", tree=tree, affinity=affinity, session_id="cross-target",
+    )
+    assert jev2.calls == []
+    assert second.target.id == "power-target"
+    assert second.model == first.model
+    assert second.reasoning == first.reasoning == "high"
+    assert second.sticky_hit is True
     second.release()
 
 
@@ -170,12 +178,15 @@ def test_error_fallback_sticky_keeps_fallback_reason():
     assert first.target.id == "light-target"
     first.release()
 
-    second, _jev2, _balancer2, _affinity2 = run_scenario(
+    second, jev2, _balancer2, _affinity2 = run_scenario(
         "s5", tree=tree, affinity=affinity, balancer=balancer, session_id="fallback-session",
     )
+    assert jev2.calls == []
     assert second.selection_reason == "sticky"
     assert second.sticky_hit is True
-    assert second.fallback_reason == "error_fallback"
+    assert second.fallback_reason is None
+    assert second.waves == ()
+    assert second.answers == {}
     assert second.target.id == "light-target"
     assert second.model == "qwen3-8b"
     second.release()
@@ -209,7 +220,7 @@ def test_no_candidate_fallback_sticky_keeps_cause():
     )
     assert second.selection_reason == "sticky"
     assert second.sticky_hit is True
-    assert second.fallback_reason == "error_fallback"
+    assert second.fallback_reason is None
     assert second.model == "deepseek-v3"
     second.release()
 
@@ -265,11 +276,13 @@ def test_dry_run_writes_nothing_and_trace_matches_decision():
     assert all(balancer.inflight(model, scope=POWER_SCOPE) == 0 for model in MODELS)
 
 
-def test_preferred_target_circuit_open_does_not_fall_to_next_priority():
-    balancer = RecordingBalancer(
-        _OpenBreaker(runtime_model_key(POWER_SCOPE, "qwen3.8-flash-sft")))
+def test_excluded_target_model_does_not_fall_to_next_priority():
+    balancer = RecordingBalancer()
     with pytest.raises(NoAvailableBackend):
-        run_scenario("s1", balancer=balancer)
+        run_scenario(
+            "s1", balancer=balancer,
+            excluded_models=frozenset({"qwen3.8-flash-sft"}),
+        )
     # 只在最终 target 内调度；没有任何 acquire 尝试，更不会改选 strong-target(p3)。
     assert balancer.calls == []
 
@@ -287,10 +300,9 @@ def test_fallback_model_without_backend_fails_closed():
     assert balancer.calls == []
 
 
-def test_no_available_backend_keeps_schedule_trace_without_acquire_or_affinity_read():
+def test_all_models_excluded_fails_after_lookup_without_acquire_or_write():
     trace = []
-    balancer = RecordingBalancer(
-        _OpenBreaker(runtime_model_key(POWER_SCOPE, "qwen3.8-flash-sft")))
+    balancer = RecordingBalancer()
     affinity = RecordingAffinity()
     tree = power_tree(sticky={"enabled": True, "ttl_seconds": 60})
 
@@ -298,14 +310,19 @@ def test_no_available_backend_keeps_schedule_trace_without_acquire_or_affinity_r
         run_scenario(
             "s1", tree=tree, session_id="session-1", balancer=balancer,
             affinity=affinity, trace_sink=trace,
+            excluded_models=frozenset({"qwen3.8-flash-sft"}),
         )
 
     assert balancer.calls == []
-    assert affinity.gets == []
+    assert len(affinity.gets) == 1
+    assert affinity.gets[0]["touch"] is True
+    assert affinity.puts == []
     assert trace[-1]["event"] == "schedule"
     assert trace[-1]["available_models"] == []
-    assert trace[-1]["unavailable"] == {"qwen3.8-flash-sft": "breaker_open"}
-    assert trace[-1]["sticky"] == {"status": "not_checked", "preferred_model": None}
+    assert trace[-1]["unavailable"] == {
+        "qwen3.8-flash-sft": "breaker_excluded",
+    }
+    assert trace[-1]["sticky"] == {"status": "miss", "preferred_model": None}
 
 
 def test_sticky_shared_model_keeps_original_target_reasoning():
@@ -342,16 +359,18 @@ def test_sticky_shared_model_keeps_original_target_reasoning():
     assert affinity.puts[-1]["target_id"] == "t-high"
     first.release()
 
-    second, _jev2, _balancer2, _affinity2 = run_scenario(
-        "s1", tree=tree, scenario=scenario, session_id="shared-model",
-        affinity=affinity, balancer=balancer, text="请求", now=NOW,
+    second, jev2, _balancer2, _affinity2 = run_scenario(
+        "s1", tree=tree,
+        scenario={"answers": {"q": {"probs": {"easy": 0.9, "strong": 0.1}}}},
+        session_id="shared-model", affinity=affinity, balancer=balancer,
+        text="请求", now=NOW,
     )
+    assert jev2.calls == []
     assert second.target.id == "t-high"
     assert second.model == "qwen3-8b"
     assert second.reasoning == "high"
     assert second.sticky_hit is True
     assert second.selection_reason == "sticky"
-    assert balancer.calls[-1]["preferred"] == "qwen3-8b"
     second.release()
 
 
@@ -365,73 +384,122 @@ def test_release_is_idempotent_and_lease_is_the_only_release_point():
     assert balancer.inflight(decision.model, scope=POWER_SCOPE) == 0
 
 
-class DeadPreferredBalancer(RecordingBalancer):
-    """第一次 preferred 获取时模拟该后端在并发下消失。"""
-
-    def __init__(self, dead_model):
-        super().__init__()
-        self.dead_model = dead_model
-        self.rejected = False
-
-    def acquire(self, models, *, preferred=None, dry_run=False, scope=''):
-        self.calls.append({"models": list(models), "preferred": preferred,
-                           "dry_run": dry_run, "scope": scope})
-        if preferred == self.dead_model and not self.rejected:
-            self.rejected = True
-            selection = self.selection(models, scope=scope)
-            selection["available_models"] = [
-                model for model in selection["available_models"] if model != self.dead_model
-            ]
-            selection["unavailable"] = {**selection["unavailable"], self.dead_model: "breaker_open"}
-            raise NoAvailableBackend("preferred backend went away", selection=selection)
-        return LoadBalancer.acquire(
-            self, models, preferred=preferred, dry_run=dry_run, scope=scope)
-
-
-def test_dead_sticky_backend_is_rescheduled_without_retrying_it():
-    """回归：sticky/preferred 在并发下失效必须改用其他可用后端，而不是 503。"""
-    nodes = [
-        node("start", "start"),
-        node("t", "target", priority=1, models=[
-            {"model": "deepseek-v3", "reasoning": None},
-            {"model": "qwen3-8b", "reasoning": None},
-        ]),
-    ]
-    tree = custom_tree(
-        nodes, [edge("e-start-t", "start", "out", "t", "in_1")],
-        error_fallback="t", sticky={"enabled": True, "ttl_seconds": 60},
+def test_expired_session_re_runs_graph_and_replaces_affinity():
+    clock = [0.0]
+    affinity = RecordingAffinity(clock=lambda: clock[0])
+    tree = power_tree(sticky={"enabled": True, "ttl_seconds": 60})
+    first, _jev1, _balancer1, _affinity1 = run_scenario(
+        "s1", tree=tree, affinity=affinity, session_id="expiry",
     )
-    snapshot = make_snapshot(tree, periods=[])
+    first.release()
+    clock[0] = 61
+
+    second, jev2, _balancer2, _affinity2 = run_scenario(
+        "s2", tree=tree, affinity=affinity, session_id="expiry",
+    )
+    assert len(jev2.calls) == 1
+    assert second.sticky_hit is False
+    assert second.selection_reason == "target"
+    assert second.target.id == "light-target"
+    assert len(affinity.puts) == 2
+    second.release()
+
+
+class FailFirstAcquireBalancer(RecordingBalancer):
+    def acquire(self, models, *, dry_run=False, scope=""):
+        self.calls.append({
+            "models": list(models), "dry_run": dry_run, "scope": scope,
+        })
+        if len(self.calls) == 1:
+            raise NoAvailableBackend(
+                "sticky lease lost", selection=self.selection(models, scope=scope))
+        return LoadBalancer.acquire(self, models, dry_run=dry_run, scope=scope)
+
+
+def test_sticky_lease_race_redecides_once_without_duplicate_final():
+    tree = power_tree(sticky={"enabled": True, "ttl_seconds": 60})
+    snapshot = make_snapshot(tree)
     affinity = RecordingAffinity()
-    # 旧请求留下的粘性指向一个即将失效的后端。
-    affinity.put(
-        "dead-session", "qwen3-8b", target_id="t",
-        tree_revision=snapshot.tree_revision, policy_path="t", ttl_seconds=60,
-    )
-    balancer = DeadPreferredBalancer("qwen3-8b")
-    service = RoutingService(
-        GraphEvaluator(FakeJev({"answers": {}})),
-        ModelScheduler(affinity, balancer),
-    )
-    trace: list[dict] = []
+    assert affinity.put_if_absent(
+        "race", "qwen3.8-flash-sft", target_id="power-target",
+        tree_revision=snapshot.tree_revision, ttl_seconds=60,
+    ) is True
+    balancer = FailFirstAcquireBalancer()
+    jev = FakeJev(SCENARIO_BY_ID["s1"])
+    service = RoutingService(GraphEvaluator(jev), ModelScheduler(affinity, balancer))
+    trace = []
 
     decision = asyncio.run(service.route(
-        snapshot, RoutingRequest("", session_id="dead-session"), now=NOW,
-        trace_sink=trace,
+        snapshot,
+        RoutingRequest.from_text(
+            snapshot, "请求", request_facts=test_request_facts(), session_id="race"),
+        now=NOW, trace_sink=trace,
     ))
-
-    assert decision.model == "deepseek-v3"
     assert decision.sticky_hit is False
     assert decision.selection_reason == "target"
-    assert [call["preferred"] for call in balancer.calls] == ["qwen3-8b", None]
-    # initial selection 与 sticky 失效后的 retry 必须使用同一个图作用域。
-    assert [call["scope"] for call in balancer.calls] == [CUSTOM_SCOPE, CUSTOM_SCOPE]
+    assert decision.model == "qwen3.8-flash-sft"
+    assert len(jev.calls) == 1
+    assert len(balancer.calls) == 2
+    assert [call["scope"] for call in balancer.calls] == [POWER_SCOPE, POWER_SCOPE]
+    assert [event["event"] for event in trace].count("final") == 1
     assert not [event for event in trace if event["event"] == "sticky_hit"]
     schedule = next(event for event in trace if event["event"] == "schedule")
     assert schedule["sticky"] == {"status": "unavailable", "preferred_model": None}
-    # 重试时排除刚失败的 preferred，避免随机再次选中死后端。
-    assert schedule["available_models"] == ["deepseek-v3"]
-    assert affinity.puts[-1]["model"] == "deepseek-v3"
     decision.release()
-    assert balancer.inflight("deepseek-v3", scope=CUSTOM_SCOPE) == 0
-    assert balancer.inflight("deepseek-v3") == 0  # 裸键不得被 Auto 调度污染
+
+
+@pytest.mark.parametrize("kind", ["missing_target", "model_mismatch", "unregistered"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_lookup_rejects_stale_snapshot_entry_and_only_real_requests_invalidate(
+    kind, dry_run,
+):
+    sticky = {"enabled": True, "ttl_seconds": 60}
+    if kind == "unregistered":
+        nodes = [
+            node("start", "start"),
+            node("t", "target", priority=1, models=[{"model": "missing"}]),
+        ]
+        tree = custom_tree(
+            nodes,
+            [edge("e", "start", "out", "t", "in_1")],
+            error_fallback="t", sticky=sticky,
+        )
+        target_id, model = "t", "missing"
+    else:
+        tree = power_tree(sticky=sticky)
+        target_id = "deleted" if kind == "missing_target" else "power-target"
+        model = "qwen3.8-flash-sft" if kind == "missing_target" else "qwen3-8b"
+    snapshot = make_snapshot(tree)
+    affinity = RecordingAffinity()
+    assert affinity.put_if_absent(
+        "stale", model, target_id=target_id,
+        tree_revision=snapshot.tree_revision, ttl_seconds=60,
+    ) is True
+    request = RoutingRequest.from_text(
+        snapshot, "请求", request_facts=test_request_facts(), session_id="stale")
+
+    selection = ModelScheduler(affinity, RecordingBalancer()).lookup_sticky(
+        snapshot=snapshot, request=request, dry_run=dry_run)
+    assert selection is None
+    assert len(affinity) == (1 if dry_run else 0)
+    assert affinity.gets[-1]["touch"] is not dry_run
+
+
+def test_tree_revision_change_re_runs_graph_and_starts_new_affinity():
+    affinity = RecordingAffinity()
+    first_tree = power_tree(sticky={"enabled": True, "ttl_seconds": 60})
+    first, _jev1, _balancer1, _affinity1 = run_scenario(
+        "s1", tree=first_tree, affinity=affinity, session_id="revision",
+    )
+    first.release()
+    changed_tree = power_tree(sticky={"enabled": True, "ttl_seconds": 120})
+
+    second, jev2, _balancer2, _affinity2 = run_scenario(
+        "s2", tree=changed_tree, affinity=affinity, session_id="revision",
+    )
+    assert len(jev2.calls) == 1
+    assert second.sticky_hit is False
+    assert second.target.id == "light-target"
+    assert second.selection_reason == "target"
+    assert len(affinity.puts) == 2
+    second.release()

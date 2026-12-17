@@ -5,15 +5,13 @@
 503 语义，以及草稿试算的副作用不变量（不落库、不发布 snapshot、不写
 affinity/inflight、不读已存 root）。
 
-无 ``tree_id``/``root`` 的请求走已发布路由集按部门选图（管理端验证部门选择）：
-部门精确命中 → 部门图，未知/空部门 → 默认图，``graph_selection`` 报告原因；
-带 ``tree_id`` 或草稿 ``root`` 的请求保持 spec §4.3 envelope 语义。
+请求必须带 ``tree_id`` 或 ``root``：两者都不带 → 422 ``try needs root or
+tree_id``；``root_token_id`` 不是 try 字段（DTO 未知字段一律拒绝）。
 """
 from __future__ import annotations
 
 import copy
 import json
-from dataclasses import replace
 
 import httpx
 import pytest
@@ -23,7 +21,6 @@ from router.jev.window import MIN_INPUT_TOKENS, estimate_tokens
 from router.routing.graph.evaluator import GraphEvaluator
 from router.routing.scheduling import ModelScheduler
 from router.routing.service import RoutingService
-from router.store.db import connect
 from router.store.routing_trees import RoutingTreeRepo
 from router.upstream.runtime_keys import tree_scope
 from tests.routing_fixtures import (
@@ -32,10 +29,7 @@ from tests.routing_fixtures import (
     graph_dict,
     huge_chain_graph,
     runtime_dict,
-    runtime_for_models,
-    runtime_from_catalog,
     test_settings,
-    tree_dict,
 )
 
 
@@ -65,7 +59,7 @@ def handler(request: httpx.Request) -> httpx.Response:
 def app(tmp_path):
     # 外围代理 + 进程内内核：/admin/try 与图管理都由内核执行，JEV 调用走 mock handler。
     return split_app_for(
-        settings=test_settings(tmp_path, jev_url="http://jev.test", jev_model="d1-2B"),
+        tmp_path,
         transport=httpx.MockTransport(handler),
         kernel_transport=httpx.MockTransport(handler),
     )
@@ -147,12 +141,26 @@ class CapturingService:
 
 
 def catalog_runtime(app):
-    """把当前数据库目录显式固化成一次草稿的运行字段（测试辅助，生产无此回退）。"""
-    conn = connect(app.state.settings.db_path)
-    try:
-        return runtime_from_catalog(conn)
-    finally:
-        conn.close()
+    """草稿运行字段：测试模型集 + 外围目录（provider/时段）+ 内核托管 JEV 目录。
+
+    JEV 已不在 core.json：服务行来自内核的 ``jev-services.json``，按 ``jev.id``
+    投影成 v7 快照（``token_id`` 不进入画布）。
+    """
+    runtime = models_runtime(*MODELS)
+    catalog = app.state.catalog
+    if catalog.providers:
+        runtime["backends"]["providers"] = [dict(item) for item in catalog.providers]
+    services = kernel_state(app).jev_catalog.load().services
+    if services:
+        service = services[0]
+        runtime["jev"] = service.graph_service().snapshot_dict()
+        runtime["jev_window"] = {
+            "input_tokens": service.input_tokens,
+            "context_tokens": service.context_tokens,
+        }
+    if catalog.time_periods:
+        runtime["time_periods"] = catalog.period_dicts()
+    return runtime
 
 
 def models_runtime(*model_ids):
@@ -166,13 +174,14 @@ def models_runtime(*model_ids):
 
 def root_payload(app, root, *, text="你好", **extra):
     """root-only 草稿必须携带完整运行字段（不再从数据库生成隐式快照）。"""
-    return {**catalog_runtime(app), "root": root, "text": text, **extra}
+    return {**catalog_runtime(app), "root": root, "text": text,
+            "request_facts": {"has_tool_history": False}, **extra}
 
 
 def install_engine(app, scenario=None):
     jev = FakeJev(THREE_ANSWERS if scenario is None else scenario)
     affinity = RecordingAffinity()
-    balancer = RecordingBalancer(kernel_state(app).breaker)
+    balancer = RecordingBalancer()
     kernel_state(app).affinity = affinity
     kernel_state(app).balancer = balancer
     kernel_state(app).routing_service = CapturingService(
@@ -182,17 +191,12 @@ def install_engine(app, scenario=None):
 
 
 def row_counts(app) -> dict:
-    conn = connect(app.state.settings.db_path)
-    try:
-        # v7 没有 SQLite 决策日志表：账本写只有 changes 审计行。
-        counts = {"changes": conn.execute("SELECT COUNT(*) FROM changes").fetchone()[0]}
-        tables = {row[0] for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
-        counts["legacy_log_tables"] = len(
-            {"request_logs", "graph_snapshots", "request_snapshots"} & tables)
-        return counts
-    finally:
-        conn.close()
+    """已存画布文件字节：草稿试算不得落盘或改写任何文档（无数据库可写）。"""
+    repo = kernel_state(app).graph_repo
+    return {
+        path.name: path.read_bytes()
+        for path in sorted(repo.graphs.glob("*.json"))
+    }
 
 
 def create_stored_tree(client, *, root=None, tree_id="main", timezone="Asia/Shanghai",
@@ -240,49 +244,16 @@ def portable_graph(model="fast"):
     }
 
 
-def portable_envelope(tree_id="portable"):
+def portable_envelope(tree_id="portable", *, root_token_id=5):
     return {
         "id": tree_id,
         "name": "便携配置",
+        "root_token_id": root_token_id,
         "root": portable_graph(),
         "timezone": "Asia/Shanghai",
         "sticky": {"enabled": False, "ttl_seconds": 1800},
         **runtime_dict(),
     }
-
-
-def create_direct_model_tree(client, tree_id, model):
-    """无问题节点的直连图（start → target(model)）：不触发 JEV，选图断言只看模型。"""
-    root = {
-        'id': 'root', 'type': 'graph',
-        'nodes': [
-            {'id': 'start', 'type': 'start'},
-            {'id': 'target', 'type': 'target', 'priority': 1,
-             'models': [{'model': model, 'reasoning': None}]},
-        ],
-        'edges': [{
-            'id': 'e-start-target', 'source': 'start', 'source_port': 'out',
-            'target': 'target', 'target_port': 'in_1', 'condition': None,
-        }],
-        'error_fallback': 'target',
-    }
-    raw = tree_dict(tree_id, root=root)
-    raw.update(runtime_for_models([model]))
-    payload = {key: value for key, value in raw.items()
-               if key not in {'enabled', 'default'}}
-    response = client.post('/admin/trees', json=payload)
-    assert response.status_code == 201, response.text
-    assert client.post(f'/admin/trees/{tree_id}/enable').status_code == 200
-
-
-def set_departments(client, tree_id, departments):
-    """走真实部门设置 API（普通保存路径：校验 + revision 发布）。"""
-    current = client.get(f'/admin/trees/{tree_id}').json()['tree']
-    response = client.put(f'/admin/trees/{tree_id}/departments', json={
-        'departments': departments,
-        'base_document_sha256': current['document_sha256'],
-    })
-    assert response.status_code == 200, response.text
 
 
 def test_create_tree_roundtrips_embedded_runtime_without_keys(client, app):
@@ -328,9 +299,12 @@ def test_try_uses_embedded_runtime_for_unsaved_draft(client, app):
     payload = portable_envelope()
     payload.pop("id")
     payload.pop("name")
+    # 草稿 envelope 不含主 KEY 绑定：root_token_id 不是 try 字段（extra="forbid"）。
+    payload.pop("root_token_id")
 
     response = client.post("/admin/try", json={
         **payload, "text": "你好", "session_id": "",
+        "request_facts": {"has_tool_history": False},
     })
 
     assert response.status_code == 200, response.text
@@ -345,7 +319,9 @@ def test_try_without_runtime_inherits_stored_tree(client, app):
     assert created.status_code == 201, created.text
     engine, _jev, _balancer, _affinity = install_engine(app)
 
-    response = client.post("/admin/try", json={"tree_id": "portable", "text": "你好"})
+    response = client.post("/admin/try", json={
+        "tree_id": "portable", "text": "你好",
+        "request_facts": {"has_tool_history": False}})
 
     assert response.status_code == 200, response.text
     assert engine.snapshots[-1].jev.model == "json-jev"
@@ -372,131 +348,118 @@ def test_root_only_try_accepts_a_full_self_contained_envelope(client, app):
     payload = portable_envelope()
     payload.pop("id")
     payload.pop("name")
+    payload.pop("root_token_id")
 
     response = client.post("/admin/try", json={
-        **payload, "root": portable_graph(), "text": "你好"})
+        **payload, "root": portable_graph(), "text": "你好",
+        "request_facts": {"has_tool_history": False}})
 
     assert response.status_code == 200, response.text
     assert engine.snapshots[-1].jev.model == "json-jev"
     assert engine.snapshots[-1].capabilities == {"fast": "来自 JSON 的能力"}
 
 
-# ── 实际路由集选图：部门命中 / 未知兜底 / 空部门兜底 ────────────────────
+# ── 真实 core.json：catalog_runtime() 的三条投影分支 ─────────────────────
 
-def test_try_without_draft_uses_department_route_set(client, app):
-    """无 root/tree_id 时按已发布路由集选图：部门精确命中否则默认图。"""
-    create_direct_model_tree(client, 'main', 'fast')
-    create_direct_model_tree(client, 'finance', 'strong')
-    set_departments(client, 'finance', ['财务部'])
+def _catalog_file(tmp_path) -> str:
+    """core.json：providers + time_periods（JEV 目录已迁到内核的 jev-services.json）。"""
+    path = tmp_path / "core.json"
+    path.write_text(json.dumps({
+        "providers": [{
+            "name": "local", "base_url": "http://catalog.test/v1",
+            "key_env": "CATALOG_PROVIDER_KEY", "reasoning_format": "openai",
+        }],
+        "time_periods": [
+            {"name": "白天", "days": [0, 1, 2, 3, 4], "start": "09:00", "end": "18:00"},
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+    return str(path)
 
-    response = client.post('/admin/try', json={
-        'department': '财务部', 'text': '请处理这个请求', 'session_id': '',
-    })
+
+@pytest.fixture
+def catalog_app(tmp_path):
+    """外围 + core.json：``catalog_runtime()`` 的 provider/JEV/时段分支都生效。"""
+    settings = test_settings(tmp_path, config_path=_catalog_file(tmp_path))
+    return split_app_for(
+        tmp_path, settings=settings,
+        transport=httpx.MockTransport(handler),
+        kernel_transport=httpx.MockTransport(handler),
+    )
+
+
+def _scenario_catalog_file(tmp_path) -> str:
+    """场景目录 core.json：graph_power 的生效时段（JEV 目录在 jev-services.json）。"""
+    path = tmp_path / "scenario-core.json"
+    path.write_text(json.dumps({
+        "time_periods": SCENARIO_DATA["periods"],
+    }, ensure_ascii=False), encoding="utf-8")
+    return str(path)
+
+
+@pytest.fixture
+def scenario_app(tmp_path):
+    """外围 + 场景 core.json：目录携带 default 服务与场景生效时段。"""
+    settings = test_settings(tmp_path, config_path=_scenario_catalog_file(tmp_path))
+    return split_app_for(
+        tmp_path, settings=settings,
+        transport=httpx.MockTransport(handler),
+        kernel_transport=httpx.MockTransport(handler),
+    )
+
+
+def test_catalog_runtime_projects_the_global_json_catalog(catalog_app):
+    """真实 core.json → 草稿运行字段：provider/时段来自外围目录，JEV 来自内核目录。"""
+    runtime = catalog_runtime(catalog_app)
+    assert runtime["backends"]["providers"] == [{
+        "name": "local", "base_url": "http://catalog.test/v1",
+        "key_env": "CATALOG_PROVIDER_KEY", "reasoning_format": "openai",
+    }]
+    jev = runtime["jev"]
+    assert jev["id"] == "default"
+    assert jev["key_env"] == ""
+    assert "token_id" not in jev
+    assert runtime["jev_window"] == {"input_tokens": 1024, "context_tokens": 4096}
+    assert runtime["time_periods"] == [{
+        "name": "白天", "days": [0, 1, 2, 3, 4],
+        "start": "09:00", "end": "18:00"}]
+
+
+def test_try_root_draft_builds_snapshot_from_the_catalog_projection(catalog_app):
+    """root-only 试算的快照使用目录投影的 provider/JEV/窗口/时段。"""
+    engine, *_rest = install_engine(catalog_app)
+    client = TestClient(catalog_app)
+
+    response = client.post(
+        "/admin/try", json=root_payload(catalog_app, three_answer_graph()))
+
     assert response.status_code == 200, response.text
-    body = response.json()
-    assert body['tree_id'] == 'finance'
-    assert body['graph_selection'] == 'department'
-    assert body['outcome']['model'] == 'strong'
-    # 路由集路径是已发布快照，不是草稿：revision 来自选中快照，不发 warnings。
-    selected = kernel_state(app).snapshot_set.snapshots['finance']
-    assert body['tree_revision'] == selected.tree_revision
-    assert body['snapshot_revision'] == selected.snapshot_revision
-    assert body['draft'] is False
-    assert body['warnings'] == []
+    snapshot = engine.snapshots[-1]
+    assert snapshot.backends["qwen3-8b"].url == \
+        "http://catalog.test/v1/chat/completions"
+    assert (snapshot.jev.base_url, snapshot.jev.model) == (
+        "http://jev.test", "NeoHorse-Jev-4B")
+    # Key 由内核按托管目录的 token_id 解析（试算不落盘、也不发无 Key 请求）。
+    assert snapshot.jev.api_key == "test-jev-key"
+    assert (snapshot.jev_input_tokens, snapshot.jev_context_tokens) == (1024, 4096)
+    assert [period.name for period in snapshot.time_periods] == ["白天"]
 
+
+def test_try_rejects_root_token_id_as_unknown_field(client):
+    """root_token_id 已从 TryIn 删除：extra="forbid" 下作为未知字段拒绝。
+
+    DTO 校验先于 handler：tree_id 不存在也无妨，404 不会被触达。"""
     response = client.post('/admin/try', json={
-        'department': '未知部门', 'text': '请处理这个请求', 'session_id': '',
-    })
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body['tree_id'] == 'main'
-    assert body['graph_selection'] == 'default'
-    assert body['outcome']['model'] == 'fast'
+        'tree_id': 'main', 'root_token_id': 2, 'text': '你好'})
 
-    # 空 department（显式空串 / 仅空白）都等价于未声明部门 → 默认图。
-    for department in ('', '   ', None):
-        response = client.post('/admin/try', json={
-            'department': department, 'text': '请处理这个请求', 'session_id': '',
-        })
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert body['tree_id'] == 'main'
-        assert body['graph_selection'] == 'default'
-        assert body['outcome']['model'] == 'fast'
-
-    # 缺失 department 字段同样走默认图。
-    response = client.post('/admin/try', json={
-        'text': '请处理这个请求', 'session_id': '',
-    })
-    assert response.status_code == 200, response.text
-    assert response.json()['tree_id'] == 'main'
-    assert response.json()['graph_selection'] == 'default'
-
-
-@pytest.mark.parametrize(("department", "detail"), [
-    (123, 'try department must be a string'),
-    (['财务部'], 'try department must be a string'),
-    ({'name': '财务部'}, 'try department must be a string'),
-    ('部' * 65, 'invalid department'),
-    ('a\tb', 'invalid department'),
-    ('a\x00b', 'invalid department'),
-    ('a\x7fb', 'invalid department'),
-])
-def test_try_route_set_rejects_invalid_department(client, department, detail):
-    """department 必须是非空可展示字符串：类型/长度/控制字符在选图前拒绝。"""
-    response = client.post('/admin/try', json={
-        'department': department, 'text': '请处理这个请求', 'session_id': '',
-    })
     assert response.status_code == 422, response.text
-    assert response.json()['detail'] == detail
-
-
-def test_try_route_set_without_any_tree_is_no_active_tree(client):
-    response = client.post('/admin/try', json={'text': '请处理这个请求'})
-
-    assert response.status_code == 503, response.text
-    assert response.json()['detail'] == 'no_active_tree'
-
-
-def test_try_route_set_without_default_tree_is_no_default_tree(client, app):
-    create_direct_model_tree(client, 'main', 'fast')
-    kernel_state(app).snapshot_set = replace(kernel_state(app).snapshot_set, default_tree_id=None)
-
-    response = client.post('/admin/try', json={'department': '财务部', 'text': '你好'})
-
-    assert response.status_code == 503, response.text
-    assert response.json()['detail'] == 'no_default_tree'
-
-
-def test_try_route_set_unavailable_is_no_valid_snapshot(client, app):
-    kernel_state(app).snapshot_set = None
-
-    response = client.post('/admin/try', json={'text': '你好'})
-
-    assert response.status_code == 503, response.text
-    assert response.json()['detail'] == 'no_valid_snapshot'
-
-
-def test_try_tree_id_ignores_department_and_reports_no_graph_selection(client):
-    """带 tree_id 的既有路径仍是草稿 envelope 语义，不参与路由集部门选择。"""
-    create_direct_model_tree(client, 'main', 'fast')
-    set_departments(client, 'main', ['财务部'])
-
-    response = client.post('/admin/try', json={
-        'tree_id': 'main', 'department': '财务部', 'text': '你好'})
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body['graph_selection'] is None
-    assert body['draft'] is False
-    assert body['tree_id'] == 'main'
+    assert 'root_token_id' in response.text
 
 
 # ── 副作用不变量 ───────────────────────────────────────────────────────
 
 def test_root_draft_is_side_effect_free_and_marks_draft(client, app):
     engine, _jev, balancer, affinity = install_engine(app)
-    before_snapshot = kernel_state(app).snapshot_set
+    before_snapshot = kernel_state(app).publisher.current
     before_revision = before_snapshot.snapshot_revision
     before_counts = row_counts(app)
 
@@ -510,13 +473,11 @@ def test_root_draft_is_side_effect_free_and_marks_draft(client, app):
     assert body["draft"] is True
     assert body["tree_id"] == "draft"
     assert body["outcome"]["target_id"] == "t-choice"
-    # 草稿路径不参与路由集选图：graph_selection 显式为 null。
-    assert body["graph_selection"] is None
     assert engine.calls == 1
 
     # 不发布 snapshot（对象与 revision 都不变）
-    assert kernel_state(app).snapshot_set is before_snapshot
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current is before_snapshot
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     # 不落库
     assert row_counts(app) == before_counts
     # 不写粘性：只读 affinity（dry-run touch=False），绝不 put
@@ -553,7 +514,7 @@ def test_root_only_defaults_and_does_not_read_stored_trees(client, app, monkeypa
 
 def test_try_uses_draft_jev_window_without_publishing(client, app, monkeypatch):
     engine, jev, _balancer, _affinity = install_engine(app)
-    published_before = kernel_state(app).snapshot_set.snapshot_revision
+    published_before = kernel_state(app).publisher.current.snapshot_revision
     payload = root_payload(app, three_answer_graph())
     payload["jev_window"] = {
         "input_tokens": MIN_INPUT_TOKENS, "context_tokens": 4096,
@@ -568,7 +529,7 @@ def test_try_uses_draft_jev_window_without_publishing(client, app, monkeypatch):
     assert window["tokens_after"] <= MIN_INPUT_TOKENS
     assert window["tokens_before"] > MIN_INPUT_TOKENS
     assert estimate_tokens(jev.calls[0]["text"]) <= MIN_INPUT_TOKENS
-    assert kernel_state(app).snapshot_set.snapshot_revision == published_before
+    assert kernel_state(app).publisher.current.snapshot_revision == published_before
 
 
 # ── envelope 合并矩阵 ─────────────────────────────────────────────────
@@ -594,6 +555,7 @@ def test_envelope_explicit_fields_override_and_missing_fields_inherit(
         "root": three_answer_graph(),
         "tree_id": "main",
         "text": "抢修",
+        "request_facts": {"has_tool_history": False},
         **fragment,
     })
 
@@ -622,15 +584,19 @@ def test_tree_id_only_uses_stored_envelope_and_is_not_draft(client, app):
 
     response = client.post("/admin/try", json={
         "tree_id": "main", "text": "抢修", "session_id": "tree-session",
+        "request_facts": {"has_tool_history": False},
     })
 
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["draft"] is False
     assert body["tree_id"] == "main"
+    stored = client.get("/admin/trees/main").json()["tree"]
+    assert body["runtime"] == {
+        field: stored[field]
+        for field in ("backends", "jev", "jev_window", "time_periods")
+    }
     assert body["outcome"]["target_id"] == "t-choice"
-    # 带 tree_id 的草稿路径同样不参与路由集选图。
-    assert body["graph_selection"] is None
     draft = engine.snapshots[0].tree
     assert draft.id == "main"
     assert draft.timezone == "UTC"
@@ -640,7 +606,7 @@ def test_tree_id_only_uses_stored_envelope_and_is_not_draft(client, app):
     assert len(affinity) == 0
     assert all(item["dry_run"] is True for item in balancer.calls)
     # /admin/try 不发布路由集：存储画布仍是草稿，启用集合保持为空。
-    assert kernel_state(app).snapshot_set.snapshots == {}
+    assert kernel_state(app).publisher.current.snapshots == {}
 
 
 def test_try_unknown_tree_id_is_404_and_skips_engine(client, app):
@@ -713,13 +679,15 @@ def test_try_serializes_all_answer_types_and_complete_outcome(client, app):
                for issue in body["warnings"])
 
 
-def test_try_fixed_peak_scenario_matches_engine(client, app):
-    periods = client.put("/admin/time-periods", json={"periods": SCENARIO_DATA["periods"]})
-    assert periods.status_code == 200, periods.text
-    # 启动种子（环境 URL/model）已在目录里创建 default 服务；本用例只需确认目录。
+def test_try_fixed_peak_scenario_matches_engine(scenario_app):
+    app = scenario_app
+    client = TestClient(app)
+    # 托管目录（jev-services.json）与场景时段：确认目录投影。
     services = client.get("/admin/jev").json()["services"]
-    assert [(service["id"], service["model"]) for service in services] == [
-        ("default", "d1-2B")]
+    assert [service["id"] for service in services] == ["default", "json-jev-service"]
+    assert all("token_id" in service and "key_env" not in service
+               for service in services)
+    assert client.get("/admin/time-periods").json()["periods"] == SCENARIO_DATA["periods"]
     install_engine(app, SCENARIO_BY_ID["s3"])
     scenario = SCENARIO_BY_ID["s3"]
 
@@ -729,6 +697,7 @@ def test_try_fixed_peak_scenario_matches_engine(client, app):
         "root": copy.deepcopy(POWER_GRAPH),
         "text": scenario["text"],
         "now": scenario["now"],
+        "request_facts": {"has_tool_history": False},
     })
 
     assert response.status_code == 200, response.text
@@ -759,10 +728,10 @@ def test_try_fixed_peak_scenario_matches_engine(client, app):
     assert body["outcome"]["waves"][-1]["questions"] == list(reference.waves[-1].questions)
 
 
-def test_try_without_period_condition_keeps_time_event_initial(client, app):
+def test_try_without_period_condition_keeps_time_event_initial(scenario_app):
     """部署有生效时段，但草稿图从不判断时段：time 事件必须留在「初始计算」。"""
-    periods = client.put("/admin/time-periods", json={"periods": SCENARIO_DATA["periods"]})
-    assert periods.status_code == 200, periods.text
+    app = scenario_app
+    client = TestClient(app)
     install_engine(app)
 
     response = client.post("/admin/try", json=root_payload(app, three_answer_graph()))
@@ -855,7 +824,7 @@ def test_try_huge_chain_returns_422_limit_issue_not_500(client, app):
 
 def test_try_invalid_timezone_is_422_without_entering_engine(client, app):
     engine, *_rest = install_engine(app)
-    before_snapshot = kernel_state(app).snapshot_set.snapshot_revision
+    before_snapshot = kernel_state(app).publisher.current.snapshot_revision
     before_counts = row_counts(app)
 
     response = client.post("/admin/try", json=root_payload(
@@ -867,7 +836,7 @@ def test_try_invalid_timezone_is_422_without_entering_engine(client, app):
     issue = next(item for item in detail if item["code"] == "invalid_timezone")
     assert set(issue) == ISSUE_KEYS
     assert engine.calls == 0
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_snapshot
+    assert kernel_state(app).publisher.current.snapshot_revision == before_snapshot
     assert row_counts(app) == before_counts
 
 
@@ -885,7 +854,7 @@ def test_try_explicit_timezone_null_is_parse_error_not_inherited(client, app):
     issue = response.json()["detail"][0]
     assert issue["code"] == "graph_parse_error"
     assert issue["zh"] == (
-        "图解析失败：root 不符合 sr-routing-graph v4 结构（timezone must be a nonempty string）")
+        "图解析失败：root 不符合 sr-routing-graph v7 结构（timezone must be a nonempty string）")
     assert engine.calls == 0
 
 
@@ -894,7 +863,8 @@ def test_try_explicit_sticky_null_resets_to_default_not_inherited(client, app):
     create_stored_tree(client, sticky={"enabled": True, "ttl_seconds": 900})
 
     response = client.post("/admin/try", json={
-        "root": three_answer_graph(), "tree_id": "main", "text": "抢修", "sticky": None,
+        "root": three_answer_graph(), "tree_id": "main", "text": "抢修",
+        "sticky": None, "request_facts": {"has_tool_history": False},
     })
 
     assert response.status_code == 200, response.text
@@ -903,18 +873,18 @@ def test_try_explicit_sticky_null_resets_to_default_not_inherited(client, app):
     assert draft.sticky.ttl_seconds == 1800
 
 
-def test_try_without_tree_id_or_root_uses_published_route_set(client, app):
-    """无 tree_id/root 不再要求草稿 envelope：改为读已发布路由集（零启用图 503）。"""
+def test_try_without_tree_id_or_root_is_422(client, app):
+    """无 tree_id/root：草稿合并的既有 guard 直接 422，不再走路由集。"""
     engine, *_rest = install_engine(app)
     response = client.post("/admin/try", json={"text": "你好"})
-    assert response.status_code == 503
-    assert response.json()["detail"] == "no_active_tree"
+    assert response.status_code == 422
+    assert response.json()["detail"] == "try needs root or tree_id"
     assert engine.calls == 0
 
 
 def test_try_no_available_backend_is_still_503(client, app):
     engine, *_rest = install_engine(app)
-    before_snapshot = kernel_state(app).snapshot_set.snapshot_revision
+    before_snapshot = kernel_state(app).publisher.current.snapshot_revision
     before_counts = row_counts(app)
     root = three_answer_graph()
     for node in root["nodes"]:
@@ -925,7 +895,7 @@ def test_try_no_available_backend_is_still_503(client, app):
 
     assert response.status_code == 503, response.text
     assert engine.calls == 1
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_snapshot
+    assert kernel_state(app).publisher.current.snapshot_revision == before_snapshot
     assert row_counts(app) == before_counts
 
 
@@ -951,6 +921,90 @@ def test_try_trace_events_carry_presentation_fields(client, app):
     assert body["trace"][-1]["phase"] == "schedule"
 
 
+# ── Agent 实验节点试算（Task 3：展示 是/否 + P(yes) + margin；失败不编造答案） ──
+
+def agent_try_graph() -> dict:
+    """start → q-agent；yes → t-agent，no → t-plain；safe 为兜底。"""
+    return {
+        "id": "root", "type": "graph",
+        "nodes": [
+            {"id": "start", "type": "start"},
+            {"id": "q-agent", "type": "question", "question_type": "agent",
+             "title": "Agent 请求判断（实验）"},
+            {"id": "t-agent", "type": "target", "priority": 3,
+             "models": [{"model": "qwen3-8b", "reasoning": None}]},
+            {"id": "t-plain", "type": "target", "priority": 2,
+             "models": [{"model": "qwen3-8b", "reasoning": None}]},
+            {"id": "safe", "type": "target", "priority": 1,
+             "models": [{"model": "qwen3-8b", "reasoning": None}]},
+        ],
+        "edges": [
+            {"id": "e-start-agent", "source": "start", "source_port": "out",
+             "target": "q-agent", "target_port": "in_1", "condition": None},
+            {"id": "e-agent-yes", "source": "q-agent", "source_port": "yes",
+             "target": "t-agent", "target_port": "in_1", "condition": None},
+            {"id": "e-agent-no", "source": "q-agent", "source_port": "no",
+             "target": "t-plain", "target_port": "in_1", "condition": None},
+        ],
+        "error_fallback": "safe",
+    }
+
+
+def test_try_agent_question_is_presented_as_binary_answer(client, app):
+    install_engine(app, {"answers": {"q-agent": {"yes": 0.86}}})
+
+    response = client.post("/admin/try", json=root_payload(
+        app, agent_try_graph(), request_facts={"has_tool_history": True}))
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["outcome"]["target_id"] == "t-agent"
+    assert body["outcome"]["selection_reason"] == "target"
+    question = next(event for event in body["trace"]
+                    if event["event"] == "question")
+    # Task 2 的机器字段原样穿过 API 边界（spec §9.1），展示层只追加字段。
+    assert _machine_event(question) == {
+        "event": "question", "wave": 1, "node_id": "q-agent",
+        "question_type": "agent", "ports": {"yes": True, "no": False},
+        "selected": "yes", "noul": 0.86, "margin": pytest.approx(0.72),
+        "duration_ms": 12.0, "usage": {"input_tokens": 20},
+    }
+    display = json.dumps({key: question[key] for key in _DISPLAY_FIELDS},
+                         ensure_ascii=False)
+    assert "是" in display
+    assert "0.86" in display
+    assert "0.72" in display
+
+
+def test_try_failed_agent_wave_never_presents_yes_or_no(client, app):
+    install_engine(app, {
+        "fail": {"wave": 1, "message": "JEV timeout"},
+        "answers": {"q-agent": {"yes": 0.9}},
+    })
+
+    response = client.post("/admin/try", json=root_payload(app, agent_try_graph()))
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["outcome"]["target_id"] == "safe"
+    assert body["outcome"]["fallback_reason"] == "error_fallback"
+    trace = body["trace"]
+    # JEV 失败不发 question 事件：失败波次展示路由失败/兜底，绝不显示 是/否。
+    assert not [event for event in trace if event["event"] == "question"]
+    wave = next(event for event in trace if event["event"] == "wave")
+    assert wave["cell"] == {"zh": "调用失败", "en": "Call failed"}
+    assert wave["tone"] == "bad"
+    final = next(event for event in trace if event["event"] == "final")
+    assert final["kind"] == "error_fallback"
+    for event in trace:
+        if event["event"] not in {"wave", "fallback", "final"}:
+            continue
+        display = json.dumps({key: event[key] for key in _DISPLAY_FIELDS},
+                             ensure_ascii=False)
+        assert "是" not in display, event["event"]
+        assert "否" not in display, event["event"]
+
+
 def test_try_rejects_removed_runtime_control_field(client):
     """草稿 DTO 不接受已删除的运行配置控制字段：未知字段必须 422。"""
     payload = portable_envelope()
@@ -962,3 +1016,87 @@ def test_try_rejects_removed_runtime_control_field(client):
 
     assert response.status_code == 422, response.text
     assert any(item["type"] == "extra_forbidden" for item in response.json()["detail"])
+
+
+# ── 严格 request_facts DTO（Task 3）────────────────────────────────────
+
+
+@pytest.mark.parametrize(("mutate", "detail"), [
+    (lambda payload: payload.pop("request_facts"), "request_facts_required"),
+    (lambda payload: payload.update(request_facts=None), "invalid_request_facts"),
+    (lambda payload: payload.update(request_facts={}), "invalid_request_facts"),
+    (lambda payload: payload.update(request_facts={"has_tool_history": 1}),
+     "invalid_request_facts"),
+    (lambda payload: payload.update(
+        request_facts={"has_tool_history": False, "x": True}),
+     "invalid_request_facts"),
+])
+def test_try_requires_strict_request_facts(client, app, mutate, detail):
+    """缺失/显式 null/部分/非布尔/多余键：422，且不进入引擎。"""
+    engine, *_rest = install_engine(app)
+    payload = root_payload(app, three_answer_graph())
+    mutate(payload)
+
+    response = client.post("/admin/try", json=payload)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == detail
+    assert engine.calls == 0
+
+
+def test_try_success_echoes_normalized_request_facts(client, app):
+    _engine, _jev, _balancer, _affinity = install_engine(app)
+
+    response = client.post("/admin/try", json=root_payload(
+        app, three_answer_graph(), request_facts={"has_tool_history": True}))
+
+    assert response.status_code == 200, response.text
+    assert response.json()["request_facts"] == {"has_tool_history": True}
+
+    plain = client.post("/admin/try", json=root_payload(app, three_answer_graph()))
+
+    assert plain.status_code == 200, plain.text
+    assert plain.json()["request_facts"] == {"has_tool_history": False}
+
+
+def test_tree_id_try_hits_existing_sticky_without_touch_or_write(client, app):
+    engine, jev, balancer, affinity = install_engine(app)
+    create_stored_tree(
+        client, root=three_answer_graph(), timezone="UTC",
+        sticky={"enabled": True, "ttl_seconds": 1800},
+    )
+    payload = {
+        "tree_id": "main", "text": "抢修", "session_id": "tree-session",
+        "request_facts": {"has_tool_history": False},
+    }
+    first = client.post("/admin/try", json=payload)
+    assert first.status_code == 200, first.text
+    snapshot = engine.snapshots[0]
+    assert affinity.put_if_absent(
+        "tree-session", "qwen3-8b", target_id="t-choice",
+        tree_revision=snapshot.tree_revision, ttl_seconds=1800,
+    ) is True
+    affinity.puts.clear()
+    before = affinity.get(
+        "tree-session", tree_revision=snapshot.tree_revision, touch=False)
+
+    second = client.post("/admin/try", json=payload)
+    assert second.status_code == 200, second.text
+    body = second.json()
+    assert body["outcome"]["sticky_hit"] is True
+    assert body["outcome"]["selection_reason"] == "sticky"
+    assert body["outcome"]["target_id"] == "t-choice"
+    assert body["outcome"]["candidates"] == []
+    assert body["outcome"]["waves"] == []
+    assert body["answers"] == {}
+    assert [event["event"] for event in body["trace"]] == [
+        "final", "sticky_hit", "schedule", "scheduled",
+    ]
+    after = affinity.get(
+        "tree-session", tree_revision=snapshot.tree_revision, touch=False)
+    assert after is before
+    assert after.expires_at == before.expires_at
+    assert affinity.puts == []
+    assert all(item["touch"] is False for item in affinity.gets)
+    assert balancer.calls[-1]["dry_run"] is True
+    assert len(jev.calls) == 1

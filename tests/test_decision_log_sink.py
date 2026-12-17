@@ -8,6 +8,7 @@ import pytest
 
 import router.decision_log_sink as decision_log_sink
 from router.core_config import LogSinkSettings
+from router.decision_events import encode_decision_event
 from router.decision_log_sink import DecisionEventSink, create_decision_sink
 from tests.decision_fixtures import async_test, valid_event
 
@@ -60,6 +61,7 @@ async def test_sink_posts_one_complete_json_object_per_event_in_order():
     assert payloads[0]["event_type"] == "routepilot.decision"
     assert payloads[0]["graph"]["id"] == "main"
     assert sent[0].url == "http://console/logs"
+    assert sent[0].headers["content-type"] == "application/json"
     assert not hasattr(sink, "recent_events")
     await client.aclose()
 
@@ -156,16 +158,18 @@ def payload_size(event):
 
 
 @async_test
-async def test_oversize_single_event_is_dropped_without_queueing(monkeypatch):
-    monkeypatch.setattr(decision_log_sink, "EVENT_BYTES_LIMIT", 4096)
+async def test_oversize_single_event_is_dropped_without_queueing():
     sent = []
     client = httpx.AsyncClient(transport=httpx.MockTransport(event_handler(sent)))
     sink = create_decision_sink(sink_settings(), client)
+    sink.event_bytes_limit = 4096
     assert sink.event_bytes_limit == 4096
 
     oversized = valid_event("oversized")
     oversized["graph"]["name"] = "x" * 8192
     size = payload_size(oversized)
+    # 统一编码与测试的字节口径必须完全一致（同一个 json.dumps 参数）。
+    assert size == len(encode_decision_event(oversized))
     assert size > sink.event_bytes_limit
     sink.emit(oversized)
     # 单条超大事件根本不入队，只计丢弃与丢弃字节。
@@ -185,6 +189,23 @@ async def test_oversize_single_event_is_dropped_without_queueing(monkeypatch):
     assert [json.loads(request.content)["id"] for request in sent] == ["normal"]
     assert sink.sent_events == 1
     assert sink.queued_bytes == 0
+    await client.aclose()
+
+
+@async_test
+async def test_invalid_event_is_dropped_by_reason_without_queueing():
+    sent = []
+    client = httpx.AsyncClient(transport=httpx.MockTransport(event_handler(sent)))
+    sink = create_decision_sink(sink_settings(), client)
+    # 缺 graph 的事件无法编码：只计 invalid，绝不进入队列或影响响应。
+    assert sink.emit({"schema_version": 5, "event_type": "routepilot.decision"}) is None
+    assert sink.dropped_events == 1
+    assert sink.dropped_invalid == 1
+    assert sink.dropped_oversize == 0
+    assert sink.dropped_bytes == 0
+    assert sink.queued_events == 0
+    await sink.close()
+    assert sent == []
     await client.aclose()
 
 
@@ -272,7 +293,7 @@ async def test_close_has_one_bounded_deadline_for_hanging_posts(monkeypatch):
     assert sink.sent_events == 0
     assert sink.queued_events == 0
     assert sink.queued_bytes == 0
-    assert sink._worker is None
+    assert sink.dispatcher._worker is None
     leftovers = [
         task for task in asyncio.all_tasks()
         if task.get_name() == "decision-event-sink" and not task.done()]
@@ -283,3 +304,35 @@ async def test_close_has_one_bounded_deadline_for_hanging_posts(monkeypatch):
     assert sink.dropped_events == 2
     assert sink.failed_events == 1
     await client.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Task 6：sink 不再自己实现队列/worker/关闭，全部委托给 BoundedEventDispatcher。
+# ---------------------------------------------------------------------------
+
+
+def test_sink_owns_one_bounded_dispatcher_and_delegates_its_counters():
+    sink = create_decision_sink(sink_settings(), None)
+    assert hasattr(sink, "dispatcher")
+    assert sink.dispatcher.__class__.__module__ == (
+        "router.decision_event_dispatcher")
+    assert sink.dispatcher.__class__.__name__ == "BoundedEventDispatcher"
+    # 可观测接口继续从 sink 读到（同一个 dispatcher 的委托）。
+    assert sink.dropped_events == sink.dispatcher.dropped_events == 0
+    assert sink.dropped_bytes == sink.dispatcher.dropped_bytes == 0
+    assert sink.dropped_oversize == sink.dispatcher.dropped_oversize == 0
+    assert sink.dropped_invalid == sink.dispatcher.dropped_invalid == 0
+    assert sink.failed_events == sink.dispatcher.failed_events == 0
+    assert sink.sent_events == sink.dispatcher.sent_events == 0
+    assert sink.queued_events == sink.dispatcher.queued_events == 0
+    assert sink.queued_bytes == sink.dispatcher.queued_bytes == 0
+    # 三个可调上限同样委托：改 sink 就是改 dispatcher 的硬边界。
+    sink.event_bytes_limit = 4096
+    sink.queue_bytes_limit = 8192
+    sink.close_timeout_seconds = 0.25
+    assert sink.dispatcher.event_bytes_limit == 4096
+    assert sink.dispatcher.queue_bytes_limit == 8192
+    assert sink.dispatcher.close_timeout_seconds == 0.25
+    assert sink.event_bytes_limit == 4096
+    assert sink.queue_bytes_limit == 8192
+    assert sink.close_timeout_seconds == 0.25
