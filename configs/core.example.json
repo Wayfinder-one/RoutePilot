@@ -10,8 +10,17 @@
     "api_key_env": "ROUTER_JEV_API_KEY"
   },
   "logging": {
+    "cache_limit": 100,
+    "cache_bytes_limit": 67108864,
     "type": "routepilot",
     "url": "http://console:8400/internal/v1/decision-logs",
-    "timeout_ms": 1000
+    "timeout_ms": 1000,
+    "store": "victorialogs",
+    "victorialogs": {
+      "url": "http://vlsingle-vlogs.monitoring.svc.cluster.local:9428",
+      "timeout_ms": 3000,
+      "max_line_size_bytes": 262144,
+      "level": "little"
+    }
   }
 }

@@ -18,10 +18,13 @@ The peripheral owns everything user-facing and execution-related:
   ``/internal/v1/images/generations``) use only ``X-RoutePilot-Authorization``
   (``backend_for_decision`` + the global JSON catalog); the two credential
   channels never fall back to each other (spec §6.3);
-* the volatile decision-event memory log (``/admin/requests/*``).  The kernel's
-  decision-event receiver is NOT mounted here: it lives on the separate internal
-  listener (``router.api.internal_app``) so external console clients can never
-  inject or poison decision logs (I5).
+* the decision-log read API (``/admin/requests/*``) over the one cache every
+  backend uses: an in-process full-event cache (two budgets) is the only page
+  read source.  ``logging.store=victorialogs`` additionally enables background
+  delivery to that external service and one-shot startup recovery into the
+  cache; the kernel's decision-event receiver is NOT mounted here: it lives on
+  the separate internal listener (``router.api.internal_app``) so external
+  console clients can never inject or poison decision logs (I5).
 
 Enterprise assembly merged on top of the preserved open-source one (spec §5.2):
 the token catalog/identity caches (``app.state.token_*``), the bound-root cache,
@@ -33,8 +36,10 @@ table (JEV administration is Core-managed; the peripheral only proxies it).
 Deliberately absent (kernel-owned): graph JSON, routing/JEV execution, decision
 events production and model upstream calls during a decision.  The peripheral
 also keeps no request-log database and no graph snapshots any more: the only
-decision log is the volatile in-memory event ring.  The only kernel boundary is
-``app.state.core`` (CoreClient).
+decision log is the volatile in-memory event ring; ``logging.store=victorialogs``
+additionally mirrors new events to that external service and merges its latest
+visible window back once at startup (never a page read source).  The only kernel
+boundary is ``app.state.core`` (CoreClient).
 
 Readiness reflects peripheral state only (SQLite migrated).  An unreachable
 kernel is a data-plane/management error, never a readiness failure: the
@@ -73,7 +78,7 @@ from router.config import (
     LOOPBACK_HOSTS,
     Settings,
 )
-from router.config_catalog import load_peripheral_catalog
+from router.config_catalog import PeripheralCatalog, load_peripheral_catalog
 from router.control.errors import (
     AlreadyExists,
     DefaultGraphRequired,
@@ -95,6 +100,8 @@ from router.decision_log_store import (
     DecisionLogStoreUnavailable,
     MemoryDecisionLogStore,
 )
+from router.decision_log_store_victoria import VictoriaLogsDecisionLogStore
+from router.decision_log_delivery import CachedDecisionLogStore, VictoriaLogsSender
 from router.store.db import connect, migrate
 from router.store.repositories import (
     SessionRepo,
@@ -472,6 +479,32 @@ def _install_admin_auth(app: FastAPI, settings: Settings) -> None:
         return _unauthorized()
 
 
+def _decision_log_store(catalog: PeripheralCatalog, settings: Settings) -> DecisionLogStore:
+    """Always cache; logging.store optionally enables background remote delivery.
+
+    VictoriaLogs credentials come only from ``Settings`` (Secret/environment),
+    never from ``core.json``; invalid URL/timeout already failed fast while
+    loading the catalog. ``victorialogs.level`` only projects the remote copy
+    (schema 6 little or full schema 5); the cache always keeps complete events.
+    """
+    if catalog.logging.store == "victorialogs":
+        remote = VictoriaLogsDecisionLogStore(
+            catalog.logging.victorialogs_url,
+            timeout_ms=catalog.logging.victorialogs_timeout_ms,
+            username=settings.victorialogs_username,
+            password=settings.victorialogs_password,
+        )
+        return CachedDecisionLogStore(
+            cache_limit=catalog.logging.cache_limit,
+            cache_bytes_limit=catalog.logging.cache_bytes_limit,
+            sender=VictoriaLogsSender(
+                remote, level=catalog.logging.victorialogs_level,
+                max_line_size_bytes=catalog.logging.victorialogs_max_line_size_bytes))
+    return MemoryDecisionLogStore(
+        cache_limit=catalog.logging.cache_limit,
+        cache_bytes_limit=catalog.logging.cache_bytes_limit)
+
+
 def create_app(
     settings: Settings,
     *,
@@ -481,10 +514,10 @@ def create_app(
 ) -> FastAPI:
     """Build the peripheral service: no graph ownership, no local routing.
 
-    ``decision_logs`` lets :func:`router.api.internal_app.create_service_apps`
-    share one memory store between the public console app and the internal
-    receiver app; standalone callers (and tests) may omit it and get a fresh
-    store.
+    ``decision_logs`` overrides the store built from ``core.json``: tests inject a
+    mock-backed backend, and :func:`router.api.internal_app.create_service_apps`
+    no longer passes it because the internal receiver shares
+    ``app.state.decision_logs`` of the public app instead.
     """
     # C1 first: a start must never accept an unusable (blank/short) admin
     # password; the built-in default is a legal first-deployment value.
@@ -518,9 +551,8 @@ def create_app(
             await app.state.decision_logs.start()
             yield
         finally:
-            # Drain the log store first (Task 7 adds the delivery worker), then
-            # the kernel boundary, then the model-upstream client: no background
-            # worker or SQLite connection is owned by this app.
+            # Drain the delivery worker before closing its owned HTTP client.
+            # The internal listener shares this store but never owns its worker.
             await app.state.decision_logs.aclose()
             await app.state.core.aclose()
             await app.state.http.aclose()
@@ -565,13 +597,13 @@ def create_app(
     # 外围执行层的上游熔断（只记录本进程的上游执行结果，不参与内核调度）。
     # JEV 调用（含连接测试）只属于内核：外围没有 JEV 客户端，也没有密钥。
     app.state.breaker = CircuitBreaker()
-    # 决策日志只保存在内存：完整事件来自内核事件接收口，重启即清空（Global Constraint 5）。
-    # 生产进程通过 create_service_apps 传入与内部监听共享的 store；独立使用时自建。
-    # VictoriaLogs 后台投递/恢复装配属于 Task 7（decision_log_delivery）；这里只
-    # 保留内存 store 与企业版一致的生命周期（start/aclose）。
+    # 决策日志始终读内存缓存；store=victorialogs 只额外启用后台发送与一次性
+    # 启动恢复（恢复只并入缓存，不重复投递，也不阻塞 readiness）。
+    # 完整事件来自内核接收口。注入只用于测试与显式装配；生产进程由
+    # create_service_apps 从公开 app 取出共享给内部监听。
     app.state.decision_logs = (
         decision_logs if decision_logs is not None
-        else MemoryDecisionLogStore())
+        else _decision_log_store(app.state.catalog, settings))
 
     @app.exception_handler(DecisionLogStoreUnavailable)
     async def decision_log_store_unavailable_handler(
