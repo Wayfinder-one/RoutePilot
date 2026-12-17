@@ -1,11 +1,12 @@
-"""Shared graph-management exception → HTTP mapping for both app factories.
+"""Graph-management exception → HTTP mapping for the kernel app factory.
 
-The graph repository and ``GraphService`` raise typed errors; the console
-contract for them is a structured JSON body with a stable status code.  Both
-applications render that contract here — the peripheral ``create_app()`` (which
-proxies graph management) and the kernel ``create_core_app()`` (which executes
-it) — so a graph conflict/missing/corrupt answer never depends on which process
-serves the request.
+The graph repository and ``GraphService`` raise typed errors; the kernel contract
+for them is a structured JSON body with a stable status code.  Only
+``create_core_app()`` installs this mapping: the kernel is the single executor of
+graph management.  The peripheral ``create_app()`` never raises these errors
+locally — it proxies the kernel's status code/body verbatim
+(``routes_core_proxy``) and only maps its own boundary errors (decision-log
+storage).
 
 This module only maps exceptions to responses: it imports no SQLite, no app
 factory, no request state and no route module.
@@ -20,7 +21,6 @@ from router.control.errors import (
     AlreadyExists,
     DefaultGraphRequired,
     MissingError,
-    ReferencedByError,
     ValidationFailed,
 )
 from router.store.routing_trees import (
@@ -32,7 +32,7 @@ from router.store.routing_trees import (
 
 
 def install_graph_error_handlers(app: FastAPI) -> None:
-    """Register the shared graph/control error vocabulary on ``app``."""
+    """Register the kernel's graph/control error vocabulary on ``app``."""
 
     @app.exception_handler(GraphConflictError)
     async def graph_conflict_handler(request: Request, exc: GraphConflictError):
@@ -59,7 +59,7 @@ def install_graph_error_handlers(app: FastAPI) -> None:
             "message": str(exc),
         }})
 
-    # 服务层异常 → HTTP 的统一映射：ValidationFailed/引用冲突/缺失由服务抛出，
+    # 服务层异常 → HTTP 的统一映射：ValidationFailed/已存在/缺失由服务抛出，
     # 这里构成唯一映射点；路由层只做 DTO 解析与最小 try 包装。
     @app.exception_handler(ValidationFailed)
     async def validation_failed_handler(request: Request, exc: ValidationFailed):
@@ -72,10 +72,6 @@ def install_graph_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(AlreadyExists)
     async def already_exists_handler(request: Request, exc: AlreadyExists):
         return JSONResponse(status_code=409, content={"detail": exc.message})
-
-    @app.exception_handler(ReferencedByError)
-    async def referenced_by_error_handler(request: Request, exc: ReferencedByError):
-        return JSONResponse(status_code=409, content={"detail": exc.detail})
 
     @app.exception_handler(DefaultGraphRequired)
     async def default_graph_required_handler(

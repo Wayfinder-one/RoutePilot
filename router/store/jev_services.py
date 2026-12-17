@@ -1,61 +1,100 @@
-"""``jev_services`` 多服务目录表的 SQLite 存储（只存非密钥字段）。
+"""Core JEV 服务目录仓储：``jev-services.json`` 的初始化、读取与批次写入。
 
-领域 DTO（:class:`router.jev.service.JevService`）与窗口校验保持纯数据；本模块
-是唯一持有这张表的 SQL 与连接的地方。JEV 真实密钥不再进入 SQLite：内核只从
-``ROUTER_JEV_API_KEY`` 环境变量读取，本表只保存 id/地址/模型/超时/提示词与窗口。
+目录文件与图共用一个 PVC 根目录（图在 ``<root>/graphs/``，目录在
+``<root>/jev-services.json``），因此它天然随图一起持久化、一起备份。仓储只做
+三件事：合法空目录的初始化、严格解析、以及把目标内容交给调用方的
+:class:`~router.store.file_batch.FileBatch`。
+
+并发控制用「目录内容 revision」：``revision()`` 对严格加载后的非密钥目录做
+``canonical_json`` 再取 SHA-256，因此文件格式（缩进/键序）不影响它。``stage()``
+在把文件加入批次前复核 ``base_revision``，不匹配即抛
+:class:`JevCatalogConflict`（控制层映射 409 ``jev_catalog_conflict``），绝不自行
+提交——目录与引用图必须在同一批次里原子提交/回滚。
 """
 from __future__ import annotations
 
-import sqlite3
+import hashlib
+import json
+from pathlib import Path
 
-from router.jev.service import JEV_KEY_ENV, JevService
-from router.store.repositories import now_iso, transaction
+from router.jev.catalog import JevServiceCatalog
+from router.routing.graph.model import canonical_json
+from router.store.file_batch import FileBatch, atomic_write, recover_file_batch
 
-
-def _from_row(row) -> JevService:
-    # 目录读取把 key_env 固定为内核环境变量名：旧库里可能保存过任意环境变量名，
-    # 但它只是图文档兼容字段，真实密钥只由内核从环境变量读取。
-    return JevService(
-        id=row["id"], base_url=row["base_url"], model=row["model"],
-        key_env=JEV_KEY_ENV, timeout_seconds=row["timeout_seconds"],
-        instructions=row["instructions"], state_template=row["state_template"],
-        input_tokens=row["input_tokens"], context_tokens=row["context_tokens"],
-    )
+#: 目录文件名（位于 Core 图目录的父目录，即 PVC 根目录）。
+FILENAME = "jev-services.json"
 
 
-class JevServiceRepo:
-    def __init__(self, conn: sqlite3.Connection):
-        self.conn = conn
+class JevCatalogConflict(RuntimeError):
+    """目录 revision 与调用方基线不一致；``actual_revision`` 是服务端现值。"""
 
-    def list(self) -> list[JevService]:
-        return [_from_row(row) for row in self.conn.execute(
-            "SELECT * FROM jev_services ORDER BY id")]
+    def __init__(self, actual_revision: str):
+        super().__init__("jev_catalog_conflict")
+        self.actual_revision = actual_revision
 
-    def get(self, service_id: str) -> JevService | None:
-        row = self.conn.execute(
-            "SELECT * FROM jev_services WHERE id = ?", (service_id,)).fetchone()
-        return _from_row(row) if row is not None else None
 
-    def save(self, service: JevService) -> None:
-        """Insert/update one non-secret directory row (no key argument exists)."""
-        with transaction(self.conn):
-            self.conn.execute("""INSERT INTO jev_services
-                (id, base_url, model, key_env, timeout_seconds, instructions,
-                 state_template, input_tokens, context_tokens, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                 base_url=excluded.base_url, model=excluded.model,
-                 key_env=excluded.key_env, timeout_seconds=excluded.timeout_seconds,
-                 instructions=excluded.instructions, state_template=excluded.state_template,
-                 input_tokens=excluded.input_tokens, context_tokens=excluded.context_tokens,
-                 updated_at=excluded.updated_at""", (
-                service.id, service.base_url, service.model, service.key_env,
-                service.timeout_seconds, service.instructions, service.state_template,
-                service.input_tokens, service.context_tokens, now_iso(),
-            ))
+class JevCatalogStorageError(RuntimeError):
+    """目录文件缺失/不可读/内容非法：控制层映射为 503（与图存储错误同档）。"""
 
-    def delete(self, service_id: str) -> bool:
-        with transaction(self.conn):
-            cursor = self.conn.execute(
-                "DELETE FROM jev_services WHERE id = ?", (service_id,))
-        return cursor.rowcount > 0
+
+def catalog_revision(catalog: JevServiceCatalog) -> str:
+    """目录内容的 SHA-256（非密钥、与文件格式无关）。"""
+    content = canonical_json(catalog.to_dict())
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def catalog_bytes(catalog: JevServiceCatalog) -> bytes:
+    """目录文件的唯一序列化入口：稳定缩进、UTF-8、禁止 NaN。"""
+    text = json.dumps(
+        catalog.to_dict(), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    return text.encode("utf-8")
+
+
+class JevServiceCatalogRepo:
+    """``jev-services.json`` 仓储；``root`` 与 ``RoutingTreeRepo.root`` 同源。"""
+
+    def __init__(self, root: str | Path, *, writer: bool = True):
+        self.root = Path(root)
+        self.path = self.root / FILENAME
+        self.writer = writer
+
+    def initialize(self) -> None:
+        """创建目录根（若缺失）与合法空目录文件（若缺失）；幂等。"""
+        if not self.writer:
+            raise JevCatalogStorageError("jev_catalog_read_only")
+        recover_file_batch(self.root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        if not self.path.exists():
+            atomic_write(self.path, catalog_bytes(JevServiceCatalog()))
+
+    def load(self) -> JevServiceCatalog:
+        """严格加载目录；文件缺失视为空目录（``initialize()`` 尚未跑过）。"""
+        try:
+            content = self.path.read_bytes()
+        except FileNotFoundError:
+            return JevServiceCatalog()
+        except OSError as exc:
+            raise JevCatalogStorageError("jev_catalog_unreadable") from exc
+        try:
+            raw = json.loads(content.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise JevCatalogStorageError("invalid JEV service catalog") from exc
+        try:
+            return JevServiceCatalog.from_dict(raw)
+        except (TypeError, ValueError) as exc:
+            raise JevCatalogStorageError("invalid JEV service catalog") from exc
+
+    def revision(self) -> str:
+        """非密钥目录内容的 SHA-256：参与组合发布指纹与乐观并发控制。"""
+        return catalog_revision(self.load())
+
+    def stage(self, batch: FileBatch, catalog: JevServiceCatalog,
+              base_revision: str) -> None:
+        """复核基线后把候选目录加入调用方批次；不提交、不写盘。"""
+        if not self.writer:
+            raise JevCatalogStorageError("jev_catalog_read_only")
+        current = self.revision()
+        if not isinstance(base_revision, str) or base_revision != current:
+            raise JevCatalogConflict(current)
+        self.root.mkdir(parents=True, exist_ok=True)
+        batch.add(self.path, catalog_bytes(catalog))

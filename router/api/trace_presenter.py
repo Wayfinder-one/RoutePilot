@@ -182,7 +182,8 @@ def present_trace_event(event: dict, *, has_time_period: bool) -> dict:
         tone = "warn" if truncated else ""
     elif kind == "condition":
         event_kind = _text("条件", "Condition")
-        if event.get("source") == "periods" and has_time_period:
+        source = event.get("source")
+        if source == "periods" and has_time_period:
             phase, label = "period", _text("时段判断", "Time period")
         else:
             phase, label = "condition", _text("条件判断", "Conditions")
@@ -240,7 +241,33 @@ def present_trace_event(event: dict, *, has_time_period: bool) -> dict:
             p_top = event.get("p_top", ports.get("p_top"))
             margin = event.get("margin", ports.get("margin"))
             duration = _ms(event.get("duration_ms"))
-            if selected is not None:
+            if event.get("question_type") == "agent":
+                # 实验 Agent 节点：端口是互补布尔、没有 p_top，通用分支会把概率
+                # 渲染成「—」。这里直接展示二值答案 + noul 概率 + margin（spec
+                # §9.2）；耗时由下方共享行追加，机器字段一律不改。
+                selected_value = event.get("selected")
+                if selected_value == "yes":
+                    label = _text("是", "Yes")
+                elif selected_value == "no":
+                    label = _text("否", "No")
+                else:
+                    # selected 缺失或非法时绝不伪造「否」（spec §7：失败/非法答案
+                    # 永不为否）。合法 trace 必带有效 selected（evaluator 仅在成功
+                    # 时发 question_type=agent 且同时写 selected）；此处仅防御损坏/
+                    # 手改的 trace，显示中性标签。
+                    label = _text("未知", "Unknown")
+                summary = _text(
+                    f"{node}：{label['zh']}（P(yes) {_number(event.get('noul'))}，"
+                    f"margin {_number(event.get('margin'))}）",
+                    f"{node}: {label['en']} (P(yes) {_number(event.get('noul'))}, "
+                    f"margin {_number(event.get('margin'))})",
+                )
+                facts = [
+                    _fact("判断", "Answer", label),
+                    _fact("P(yes)", "P(yes)", _number(event.get("noul"))),
+                    _fact("Margin", "Margin", _number(event.get("margin"))),
+                ]
+            elif selected is not None:
                 summary = _text(
                     f"{node}：{selected}（p_top {_number(p_top)}，margin {_number(margin)}）",
                     f"{node}: {selected} (p_top {_number(p_top)}, "
@@ -325,24 +352,42 @@ def present_trace_event(event: dict, *, has_time_period: bool) -> dict:
         phase, label = "final", _text("目标判定", "Target selected")
         target = str(event.get("target_id"))
         candidates = event.get("candidates") if isinstance(event.get("candidates"), list) else []
-        fallback = event.get("kind") != "target"
-        cell = _text("兜底目标" if fallback else "目标命中",
-                     "Fallback target" if fallback else "Target matched")
-        if candidates:
-            parts = "、".join(_candidate_label(candidate) for candidate in candidates)
-            summary = _text(f"{parts} → {target} 胜出",
-                            f"{', '.join(_candidate_label(c) for c in candidates)}"
-                            f" → {target} wins")
-            facts = [_candidate_fact(candidate, target) for candidate in candidates]
-        else:
-            summary = _text(f"无候选，使用兜底目标 {target}",
-                            f"No candidates; using fallback target {target}")
+        final_kind = event.get("kind")
+        if final_kind == "sticky":
+            event_kind = _text("粘性", "Affinity")
+            phase, label = "sticky", _text("会话粘性直达", "Session affinity direct")
+            cell = _text("直达", "Direct")
+            summary = _text(
+                f"复用首次目标 {target}；本次未执行图评估。",
+                f"Reusing the first target {target}; graph evaluation was skipped.",
+            )
             facts = [
                 _fact("目标", "Target", target),
-                _fact("优先级", "Priority", _number(event.get("priority"))),
-                _fact("候选数", "Candidates", "0"),
+                _fact("图评估", "Graph evaluation", _text("未执行", "Skipped")),
             ]
-        tone = "warn" if fallback else "hit"
+            tone = "hit"
+        else:
+            fallback = final_kind != "target"
+            cell = _text("兜底目标" if fallback else "目标命中",
+                         "Fallback target" if fallback else "Target matched")
+            if candidates:
+                parts = "、".join(_candidate_label(candidate) for candidate in candidates)
+                summary = _text(
+                    f"{parts} → {target} 胜出",
+                    f"{', '.join(_candidate_label(c) for c in candidates)} → {target} wins",
+                )
+                facts = [_candidate_fact(candidate, target) for candidate in candidates]
+            else:
+                summary = _text(
+                    f"无候选，使用兜底目标 {target}",
+                    f"No candidates; using fallback target {target}",
+                )
+                facts = [
+                    _fact("目标", "Target", target),
+                    _fact("优先级", "Priority", _number(event.get("priority"))),
+                    _fact("候选数", "Candidates", "0"),
+                ]
+            tone = "warn" if fallback else "hit"
     elif kind == "schedule":
         event_kind = _text("调度", "Schedule")
         phase, label = "schedule", _text("模型调度", "Model scheduling")

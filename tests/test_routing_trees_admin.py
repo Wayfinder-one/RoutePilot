@@ -6,6 +6,7 @@ Task 7 的 CRUD/校验分档用例，加上 Task 5 的部门设置、独立启�
 from __future__ import annotations
 
 import copy
+import zlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -15,22 +16,21 @@ import pytest
 from fastapi.testclient import TestClient
 
 from router.api.app import create_app
-from router.jev.config import DEFAULT_INSTRUCTIONS, DEFAULT_STATE_TEMPLATE
-from router.jev.service import JevService
-from router.store.db import connect
-from router.store.jev_services import JevServiceRepo
-from router.store.repositories import ModelRepo, ProviderRepo, TimePeriodRepo
+from router.api.routes_trees import TryIn, draft_tree
 from router.routing.tree import tree_from_dict
-from router.store.routing_trees import GraphStorageError, RoutingTreeRepo
+from router.store.file_batch import replace_staged
+from router.store.routing_trees import GraphStorageError
 from tests.routing_fixtures import (
     GRAPH_CANVAS,
     core_app,
     core_app_for,
+    default_graph_dir,
     kernel_state,
     graph_dict,
     huge_chain_graph,
     runtime_dict,
     runtime_for_models,
+    peripheral_transport,
     test_settings,
     tree_dict,
 )
@@ -42,7 +42,11 @@ def app(tmp_path):
     kernel = core_app(tmp_path)
     peripheral = create_app(
         test_settings(tmp_path),
-        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"answers": {}})),
+        # 假 token-factory 按托管目录应答凭据守卫；其余请求交给 JEV/上游 mock。
+        transport=peripheral_transport(
+            httpx.MockTransport(
+                lambda request: httpx.Response(200, json={"answers": {}})),
+            default_graph_dir(tmp_path)),
         core_transport=core_app_for(tmp_path, app=kernel),
     )
     peripheral.test_kernel = kernel
@@ -55,7 +59,7 @@ def client(app):
 
 
 def create_tree(client, raw):
-    """管理 DTO 只接受 departments；生命周期 enabled/default 由服务端/启停端点写入。"""
+    """管理 DTO 只接受 root_token_id；生命周期 enabled/default 由服务端/启停端点写入。"""
     payload = {key: value for key, value in raw.items()
                if key not in ("enabled", "default")}
     return client.post("/admin/trees", json=payload)
@@ -76,20 +80,26 @@ def graph_with_model(model="qwen3-8b"):
     return root
 
 
-def configure_jev(client):
-    for model, capability in (("qwen3-8b", "简单通用请求"), ("qwen3-32b", "复杂推理和代码")):
-        response = client.put(f"/admin/models/{model}", json={"profile": {"capability": capability}})
-        assert response.status_code == 200, response.text
-    response = client.post("/admin/jev", json={
-        "id": "default", "base_url": "http://jev.test", "model": "NeoHorse-Jev-4B",
-        "timeout_seconds": 5, "instructions": DEFAULT_INSTRUCTIONS,
-        "state_template": DEFAULT_STATE_TEMPLATE,
-    })
-    assert response.status_code == 201, response.text
+def token_for(tree_id):
+    """每张测试图默认绑一个稳定且互不相同的令牌（同令牌跨启用图会被拒绝）。"""
+    return zlib.crc32(tree_id.encode("utf-8")) % 1_000_000 + 1
 
 
-def create_portable_tree(client, tree_id):
-    raw = tree_dict(tree_id, root=graph_with_model("fast"))
+def tree_doc(tree_id="main", *, root=None, root_token_id=None, **kwargs):
+    """自包含测试文档：默认绑一个按 tree_id 派生的稳定 root 令牌。
+
+    v6 启用要求每张启用图绑定一个 root 令牌，测试里普遍 create 完就 enable，
+    默认绑定让这些用例保持原意；需要空绑定时显式传 ``root_token_id=0``。
+    """
+    return tree_dict(tree_id, root=root,
+                     root_token_id=(token_for(tree_id) if root_token_id is None
+                                    else root_token_id), **kwargs)
+
+
+def create_portable_tree(client, tree_id, root_token_id=None):
+    raw = tree_doc(tree_id, root=graph_with_model("fast"),
+                    root_token_id=(token_for(tree_id) if root_token_id is None
+                                   else root_token_id))
     raw.update(runtime_dict())
     response = create_tree(client, raw)
     assert response.status_code == 201, response.text
@@ -105,171 +115,12 @@ def _canvas_state(app, tree_ids):
     }
 
 
-def _confirmation_from(response) -> dict:
-    """409 影响预览 → 携带当前画布哈希的确认载荷。"""
-    assert response.status_code == 409, response.text
-    detail = response.json()["detail"]
-    assert detail["code"] == "impact_confirmation_required", response.text
-    return {"trees": [
-        {"id": item["id"], "document_sha256": item["document_sha256"]}
-        for item in detail["affected_trees"]
-    ]}
-
-
-def test_unconfirmed_catalog_writes_do_not_rewrite_stored_canvases(client, app):
-    """未确认的目录写只改数据库行 + 审计，绝不改写已存画布。
-
-    严格自包含语义下数据库目录是管理面事实源：受影响画布必须先返回 409 影响
-    清单，确认后才同步。非画布资源（时段/JEV 窗口）的目录写仍不碰画布。
-    """
-    create_portable_tree(client, "main")
-    create_portable_tree(client, "second")
-    assert client.post("/admin/trees/main/enable").status_code == 200
-    tree_ids = ("main", "second")
-    before = _canvas_state(app, tree_ids)
-
-    conn = connect(app.state.settings.db_path)
-    try:
-        # 目录写不要求与画布一致：这里只准备后面要断言的目录行（provider 与 JEV），
-        # 特意不登记画布引用的模型，证明启用校验只读画布自身运行配置。
-        JevServiceRepo(conn).save(JevService(
-            "default", "http://jev.test", "NeoHorse-Jev-4B",
-            input_tokens=1024, context_tokens=4096))
-        ProviderRepo(conn).upsert("local", "http://database-only.test/v1")
-    finally:
-        conn.close()
-    # GET 直接返回数据库行（旧行为会投影活动 JSON 的 json-only.test）。
-    providers = client.get("/admin/providers")
-    assert providers.status_code == 200, providers.text
-    assert providers.json()["providers"][0]["base_url"] == "http://database-only.test/v1"
-
-    payload = {
-        "base_url": "http://changed.test/v1",
-        "key_env": "CHANGED_API_KEY",
-        "reasoning_format": "openai",
-    }
-    preview = client.put("/admin/providers/local", json=payload)
-    assert preview.status_code == 409, preview.text
-    assert {item["id"]
-            for item in preview.json()["detail"]["affected_trees"]} == set(tree_ids)
-    # 未确认：数据库行、画布文件、运行快照全都不变。
-    conn = connect(app.state.settings.db_path)
-    try:
-        assert ProviderRepo(conn).get("local")["base_url"] == \
-            "http://database-only.test/v1"
-    finally:
-        conn.close()
-    assert _canvas_state(app, tree_ids) == before
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["fast"].url == \
-        "http://json-only.test/v1/chat/completions"
-
-    response = client.put("/admin/providers/local", json={
-        **payload, "impact_confirmation": _confirmation_from(preview)})
-    assert response.status_code == 200, response.text
-    assert sorted(response.json()["synced_trees"]) == ["main", "second"]
-    conn = connect(app.state.settings.db_path)
-    try:
-        assert ProviderRepo(conn).get("local")["base_url"] == "http://changed.test/v1"
-    finally:
-        conn.close()
-    after_provider = _canvas_state(app, tree_ids)
-    assert all(state != old for state, old in zip(after_provider.values(), before.values()))
-    for tree_id in tree_ids:
-        provider = next(
-            entry for entry in kernel_state(app).graph_repo.get(tree_id).runtime.backends.providers
-            if entry["name"] == "local")
-        assert provider["base_url"] == "http://changed.test/v1"
-        assert provider["key_env"] == "CHANGED_API_KEY"
-    # 确认同步后活动画布被修改 → 快照按新画布配置重新发布。
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["fast"].url == \
-        "http://changed.test/v1/chat/completions"
-
-    response = client.put("/admin/time-periods", json={"periods": [
-        {"name": "DB 新时段", "days": [0], "start": "08:00", "end": "17:00"},
-    ]})
-    assert response.status_code == 200, response.text
-    conn = connect(app.state.settings.db_path)
-    try:
-        assert [row["name"] for row in TimePeriodRepo(conn).load()] == ["DB 新时段"]
-    finally:
-        conn.close()
-    assert _canvas_state(app, tree_ids) == after_provider
-    assert kernel_state(app).snapshot_set.default_snapshot.time_periods and [
-        period.name for period in kernel_state(app).snapshot_set.default_snapshot.time_periods
-    ] == ["peak", "normal", "offpeak"]
-
-    # JEV 目录同理：改窗口只改目录，画布 jev_window 不变。
-    response = client.put("/admin/jev/default", json={
-        "input_tokens": 2048, "context_tokens": 8192,
-    })
-    assert response.status_code == 200, response.text
-    conn = connect(app.state.settings.db_path)
-    try:
-        assert (JevServiceRepo(conn).get("default").input_tokens,
-                JevServiceRepo(conn).get("default").context_tokens) == (2048, 8192)
-    finally:
-        conn.close()
-    for tree_id in tree_ids:
-        runtime = kernel_state(app).graph_repo.get(tree_id).runtime
-        assert (runtime.jev_input_tokens, runtime.jev_context_tokens) == (1024, 4096)
-    assert (kernel_state(app).snapshot_set.default_snapshot.jev_input_tokens,
-            kernel_state(app).snapshot_set.default_snapshot.jev_context_tokens) == (1024, 4096)
-    assert _canvas_state(app, tree_ids) == after_provider
-
-
-def test_catalog_writes_succeed_when_active_canvas_has_no_catalog_rows(client, app):
-    """画布自包含时目录可以完全不登记画布资源：未确认目录写仍照常成功。"""
-    create_portable_tree(client, "main")
-    assert client.post("/admin/trees/main/enable").status_code == 200
-    conn = connect(app.state.settings.db_path)
-    try:
-        conn.execute("DELETE FROM models")
-        conn.commit()
-    finally:
-        conn.close()
-
-    assert client.get("/admin/models").json()["models"] == []
-    response = client.put("/admin/models/fast", json={"upstream": "edited-upstream"})
-    assert response.status_code == 404, response.text
-
-    # 画布快照仍是 JSON 事实源，不受数据库空目录影响。
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["fast"].upstream_name == "json-upstream"
-    tree = kernel_state(app).graph_repo.get("main")
-    assert tree.runtime.backends.models[0]["upstream"] == "json-upstream"
-
-    # 目录补回该模型后：写用例先 409 预览（画布运行时目录包含 fast），确认后
-    # 同步该画布运行时模型项；未确认时画布保持不变。
-    conn = connect(app.state.settings.db_path)
-    try:
-        ModelRepo(conn).create("fast", "db-upstream", "local", "{}")
-    finally:
-        conn.close()
-    before_bytes = _canvas_state(app, ("main",))
-    preview = client.put("/admin/models/fast", json={"upstream": "edited-upstream"})
-    assert preview.status_code == 409, preview.text
-    assert [item["id"]
-            for item in preview.json()["detail"]["affected_trees"]] == ["main"]
-    assert kernel_state(app).graph_repo.get("main").runtime.backends.models[0]["upstream"] == \
-        "json-upstream"
-    assert _canvas_state(app, ("main",)) == before_bytes
-
-    response = client.put("/admin/models/fast", json={
-        "upstream": "edited-upstream",
-        "impact_confirmation": _confirmation_from(preview),
-    })
-    assert response.status_code == 200, response.text
-    assert client.get("/admin/models").json()["models"][0]["upstream"] == \
-        "edited-upstream"
-    assert kernel_state(app).graph_repo.get("main").runtime.backends.models[0]["upstream"] == \
-        "edited-upstream"
-
-
 def test_stale_browser_save_returns_409_and_keeps_file(client):
-    create_payload = tree_dict()
+    create_payload = tree_doc()
     create_payload.pop("enabled")
     create_payload.pop("default")
     created = client.post("/admin/trees", json=create_payload).json()["tree"]
-    payload = tree_dict()
+    payload = tree_doc()
     payload.pop("enabled")
     payload.pop("default")
     payload["base_document_sha256"] = created["document_sha256"]
@@ -285,8 +136,7 @@ def test_stale_browser_save_returns_409_and_keeps_file(client):
 
 def test_graph_crud_roundtrip_copy_enable_disable(client, app):
     # 新画布必须自带运行快照：root 与运行目录同时构造。
-    configure_jev(client)
-    raw = tree_dict(sticky={"enabled": True, "ttl_seconds": 1800},
+    raw = tree_doc(sticky={"enabled": True, "ttl_seconds": 1800},
                     root=graph_with_model())
     raw["canvas"] = {key: dict(value) for key, value in GRAPH_CANVAS.items()}
     raw["root"]["nodes"][0]["title"] = "请求入口"
@@ -320,32 +170,47 @@ def test_graph_crud_roundtrip_copy_enable_disable(client, app):
     assert saved["canvas"]["safe"] == {"x": 400, "y": 200}
     assert client.put("/admin/trees/main", json={"enabled": True}).status_code == 422
 
+    source_before = _canvas_state(app, ("main",))
+    published_before_copy = kernel_state(app).publisher.current.snapshot_revision
+
     copied = client.post("/admin/trees/main/copy", json={"id": "copy", "name": "副本"})
     assert copied.status_code == 201, copied.text
     copied_tree = copied.json()["tree"]
     assert copied_tree["id"] == "copy"
     assert copied_tree["name"] == "副本"
-    assert copied_tree["enabled"] is False
-    assert copied_tree["root"] == saved["root"]
-    # copy 必须保留完整运行快照（不只 id/name/root）：后端/决策服务/窗口/时段
-    # 逐字段相等，副本才能立即通过启用校验并独立运行。
-    for field in ("backends", "jev", "jev_window", "time_periods"):
+    assert copied_tree["enabled"] is False and copied_tree["default"] is False
+    assert copied_tree["root_token_id"] == 0
+
+    expected_root = copy.deepcopy(saved["root"])
+    for node in expected_root["nodes"]:
+        if node["type"] == "target":
+            node["models"] = []
+    assert copied_tree["root"] == expected_root
+    assert copied_tree["root"]["error_fallback"] == saved["root"]["error_fallback"]
+    assert copied_tree["canvas"] == saved["canvas"]
+    # 复制保留 providers 和其他运行配置，但 KEY 与模型引用必须清空。
+    assert copied_tree["backends"]["models"] == []
+    assert copied_tree["backends"]["providers"] == saved["backends"]["providers"]
+    for field in ("description", "timezone", "sticky", "jev", "jev_window", "time_periods"):
         assert copied_tree[field] == saved[field], field
+
+    assert copied.json()["snapshot_revision"] == published_before_copy
+    assert _canvas_state(app, ("main",)) == source_before
 
     enabled = client.post("/admin/trees/main/enable")
     assert enabled.status_code == 200, enabled.text
-    assert kernel_state(app).snapshot_set.default_snapshot.tree_id == "main"
+    assert kernel_state(app).publisher.current.default_snapshot.tree_id == "main"
     assert [tree["id"] for tree in enabled.json()["trees"] if tree["enabled"]] == ["main"]
-    assert enabled.json()["snapshot_revision"] == kernel_state(app).snapshot_set.snapshot_revision
+    assert enabled.json()["snapshot_revision"] == kernel_state(app).publisher.current.snapshot_revision
 
     disabled = client.post("/admin/trees/main/disable")
     assert disabled.status_code == 200, disabled.text
-    assert kernel_state(app).snapshot_set.snapshots == {}
+    assert kernel_state(app).publisher.current.snapshots == {}
     assert not any(tree["enabled"] for tree in disabled.json()["trees"])
 
 
-def test_copy_rejects_invalid_source_without_file_or_audit(client, app):
-    raw = tree_dict("invalid-source")
+def test_copy_rejects_invalid_source_without_file(client, app):
+    raw = tree_doc("invalid-source")
     raw["root"] = graph_with_model("not-in-snapshot")
     # 模拟修复前允许落盘的历史数据：target 模型不在该画布运行目录里。
     # 仓储只用于播种，公开 create/update 仍必须拒绝这类新写入。
@@ -353,9 +218,6 @@ def test_copy_rejects_invalid_source_without_file_or_audit(client, app):
     source_before = _canvas_state(app, ("invalid-source",))
     target = kernel_state(app).graph_repo.graphs / "invalid-copy.json"
     assert not target.exists()
-    conn = connect(app.state.settings.db_path)
-    audit_before = conn.execute("SELECT COUNT(*) FROM changes").fetchone()[0]
-    conn.close()
 
     response = client.post("/admin/trees/invalid-source/copy", json={
         "id": "invalid-copy", "name": "无效副本",
@@ -365,14 +227,10 @@ def test_copy_rejects_invalid_source_without_file_or_audit(client, app):
     assert any(issue["code"] == "unknown_model" for issue in response.json()["detail"])
     assert not target.exists()
     assert _canvas_state(app, ("invalid-source",)) == source_before
-    conn = connect(app.state.settings.db_path)
-    assert conn.execute("SELECT COUNT(*) FROM changes").fetchone()[0] == audit_before
-    conn.close()
 
 
-def test_save_uses_full_canvas_validation_in_every_lifecycle(client, app):
-    configure_jev(client)
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+def test_save_uses_lifecycle_specific_validation(client, app):
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     before = client.get("/admin/trees/main").json()["tree"]
 
     response = save_tree(client, {"root": graph_with_model("ghost")})
@@ -385,19 +243,32 @@ def test_save_uses_full_canvas_validation_in_every_lifecycle(client, app):
         if node["type"] == "target":
             node["models"] = []
     response = save_tree(client, {"root": root})
+    assert response.status_code == 200, response.text
+    saved = client.get("/admin/trees/main").json()["tree"]
+    assert saved["enabled"] is False
+    assert all(not node["models"] for node in saved["root"]["nodes"]
+               if node["type"] == "target")
+
+    invalid_root = graph_with_model()
+    invalid_root["nodes"] = [node for node in invalid_root["nodes"]
+                             if node["type"] != "start"]
+    response = save_tree(client, {"root": invalid_root})
     assert response.status_code == 422, response.text
-    assert any(issue["code"] == "target_models_required"
-               for issue in response.json()["detail"])
-    assert client.get("/admin/trees/main").json()["tree"] == before
+    assert any(issue["code"] == "start_count" for issue in response.json()["detail"])
+    assert client.get("/admin/trees/main").json()["tree"] == saved
 
     assert save_tree(client, {"root": graph_with_model()}).status_code == 200
     assert client.post("/admin/trees/main/enable").status_code == 200
-    published = kernel_state(app).snapshot_set.snapshot_revision
+    published = kernel_state(app).publisher.current.snapshot_revision
 
     response = save_tree(client, {"root": graph_with_model("ghost")})
     assert response.status_code == 422, response.text
-    assert any(issue["code"] == "unknown_model" for issue in response.json()["detail"])
-    assert kernel_state(app).snapshot_set.snapshot_revision == published
+    # 已启用图的保存先过外围 root/JEV 守卫（TF 已配置），因此未知模型既可能被
+    # 外围判成 ``model_not_allowed``，也可能被内核判成 ``unknown_model``；两者
+    # 的共同契约是「拒绝且不改变已存文档/已发布快照」。
+    assert {issue["code"] for issue in response.json()["detail"]} & {
+        "unknown_model", "model_not_allowed"}, response.json()["detail"]
+    assert kernel_state(app).publisher.current.snapshot_revision == published
 
     root = graph_with_model()
     for node in root["nodes"]:
@@ -407,14 +278,139 @@ def test_save_uses_full_canvas_validation_in_every_lifecycle(client, app):
     assert response.status_code == 422, response.text
     assert any(issue["code"] == "target_models_required"
                for issue in response.json()["detail"])
-    assert kernel_state(app).snapshot_set.snapshot_revision == published
+    assert kernel_state(app).publisher.current.snapshot_revision == published
 
     root = graph_with_model()
     root["nodes"] = [node for node in root["nodes"] if node["type"] != "start"]
     response = save_tree(client, {"root": root})
     assert response.status_code == 422, response.text
     assert any(issue["code"] == "start_count" for issue in response.json()["detail"])
-    assert kernel_state(app).snapshot_set.snapshot_revision == published
+    assert kernel_state(app).publisher.current.snapshot_revision == published
+
+
+def blank_draft_doc(tree_id="blank-draft"):
+    """新建决策组的空草稿（spec §6.2）：start→target-1（无模型）、空 backends、
+    jev 为 null、时段来自 JSON 目录（此处为空目录）。"""
+    root = {
+        "id": "root", "type": "graph",
+        "nodes": [
+            {"id": "start", "type": "start"},
+            {"id": "target-1", "type": "target", "models": [], "priority": 1},
+        ],
+        "edges": [{
+            "id": "e-start-out-target-1-in_1", "source": "start",
+            "source_port": "out", "target": "target-1", "target_port": "in_1",
+            "condition": None,
+        }],
+        "error_fallback": "target-1",
+    }
+    raw = tree_dict(tree_id, root=root, runtime={
+        "backends": {"providers": [], "models": []},
+        "jev": None,
+        "jev_window": {"input_tokens": 1024, "context_tokens": 4096},
+        "time_periods": [],
+    })
+    raw["canvas"] = {
+        "start": {"x": 40, "y": 180},
+        "target-1": {"x": 420, "y": 180},
+    }
+    return raw
+
+
+def test_create_accepts_a_blank_disabled_draft(client):
+    """POST 空草稿合法（spec §6.2）：停用草稿允许空 target.models；
+    服务端仍然强制 enabled=False/default=False，启用校验留到 enable。"""
+    response = create_tree(client, blank_draft_doc())
+
+    assert response.status_code == 201, response.text
+    tree = response.json()["tree"]
+    assert tree["enabled"] is False
+    assert tree["default"] is False
+    target = next(node for node in tree["root"]["nodes"] if node["type"] == "target")
+    assert target["models"] == []
+    assert tree["backends"] == {"providers": [], "models": []}
+    assert tree["jev"] is None
+    assert [item["id"] for item in client.get("/admin/trees").json()["trees"]] == [
+        "blank-draft"]
+
+
+def test_update_blank_disabled_draft_allows_empty_target_models(client):
+    """停用草稿的普通保存与新建一致：允许空 KEY/target，重新读取仍为空。"""
+    raw = blank_draft_doc()
+    raw["root_token_id"] = 0
+    assert create_tree(client, raw).status_code == 201
+    current = client.get("/admin/trees/blank-draft").json()["tree"]
+
+    response = client.put("/admin/trees/blank-draft", json={
+        "base_document_sha256": current["document_sha256"],
+        "name": "改名", "root_token_id": 0,
+    })
+
+    assert response.status_code == 200, response.text
+    saved = client.get("/admin/trees/blank-draft").json()["tree"]
+    assert saved["name"] == "改名"
+    assert saved["root_token_id"] == 0
+    assert saved["enabled"] is False and saved["default"] is False
+    target = next(node for node in saved["root"]["nodes"] if node["type"] == "target")
+    assert target["models"] == []
+
+
+def test_copy_accepts_blank_disabled_draft_and_resets_binding(client):
+    """只有空 target 的合法草稿可以复制；副本统一回到未绑 KEY 状态。"""
+    raw = blank_draft_doc()
+    raw["root_token_id"] = 7
+    assert create_tree(client, raw).status_code == 201
+
+    response = client.post("/admin/trees/blank-draft/copy", json={
+        "id": "blank-copy", "name": "空草稿副本",
+    })
+
+    assert response.status_code == 201, response.text
+    copied = response.json()["tree"]
+    assert copied["root_token_id"] == 0
+    assert copied["enabled"] is False and copied["default"] is False
+    assert copied["backends"]["models"] == []
+    assert all(node["models"] == [] for node in copied["root"]["nodes"]
+               if node["type"] == "target")
+    assert copied["root"]["error_fallback"] == "target-1"
+
+
+def test_copied_draft_can_be_enabled_after_reconfiguration(client):
+    """副本重新绑定 KEY、恢复所需模型快照并配置 target 后可以启用。"""
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
+    source = client.get("/admin/trees/main").json()["tree"]
+    assert client.post("/admin/trees/main/copy", json={
+        "id": "copy", "name": "副本",
+    }).status_code == 201
+
+    response = save_tree(client, {
+        "root_token_id": token_for("copy"),
+        "root": graph_with_model(),
+        "backends": source["backends"],
+    }, tree_id="copy")
+    assert response.status_code == 200, response.text
+
+    enabled = client.post("/admin/trees/copy/enable")
+    assert enabled.status_code == 200, enabled.text
+    copied = client.get("/admin/trees/copy").json()["tree"]
+    assert copied["enabled"] is True and copied["default"] is True
+    assert copied["root_token_id"] == token_for("copy")
+    assert client.get("/admin/trees/main").json()["tree"]["enabled"] is False
+
+
+def test_enable_blank_draft_requires_target_models(client, app):
+    """启用空草稿仍被服务端拦住：target_models_required，生命周期不变。"""
+    raw = blank_draft_doc()
+    kernel_state(app).graph_repo.create(tree_from_dict(raw))
+
+    response = client.post("/admin/trees/blank-draft/enable")
+
+    assert response.status_code == 422, response.text
+    assert any(issue["code"] == "target_models_required"
+               for issue in response.json()["detail"])
+    tree = client.get("/admin/trees/blank-draft").json()["tree"]
+    assert tree["enabled"] is False
+    assert tree["default"] is False
 
 
 ISSUE_KEYS = {"code", "zh", "en", "node_id", "edge_id", "port", "level",
@@ -424,7 +420,7 @@ ISSUE_KEYS = {"code", "zh", "en", "node_id", "edge_id", "port", "level",
 def test_parse_failures_are_issue_arrays(client):
     # 必须携带完整运行字段，否则解析器在「四字段必须成组」处就拒绝，永远走不到
     # 坏 root 的图解析错误。这里断言具体的解析 detail，证明坏节点/旧类型确实被解析。
-    response = create_tree(client, tree_dict("bad", root={
+    response = create_tree(client, tree_doc("bad", root={
         "id": "root", "type": "graph",
         "nodes": [{"id": "n", "type": "bogus"}], "edges": [],
     }))
@@ -441,7 +437,7 @@ def test_parse_failures_are_issue_arrays(client):
     assert "runtime fields must appear together" not in issue["zh"]
     assert client.get("/admin/trees").json()["trees"] == []
 
-    response = create_tree(client, tree_dict("old", root={"id": "x", "type": "jev"}))
+    response = create_tree(client, tree_doc("old", root={"id": "x", "type": "jev"}))
     assert response.status_code == 422, response.text
     legacy = response.json()["detail"][0]
     assert set(legacy) == ISSUE_KEYS
@@ -454,7 +450,7 @@ def test_parse_failures_are_issue_arrays(client):
 def test_structure_failures_are_issue_arrays_with_locators(client):
     root = graph_with_model()
     root["nodes"].append({"id": "start-2", "type": "start"})
-    response = create_tree(client, tree_dict(root=root))
+    response = create_tree(client, tree_doc(root=root))
     assert response.status_code == 422, response.text
     detail = response.json()["detail"]
     assert isinstance(detail, list)
@@ -466,7 +462,7 @@ def test_structure_failures_are_issue_arrays_with_locators(client):
         "id": "e-ghost", "source": "start", "source_port": "out",
         "target": "ghost", "target_port": "in_1", "condition": None,
     })
-    response = create_tree(client, tree_dict(root=root))
+    response = create_tree(client, tree_doc(root=root))
     assert response.status_code == 422, response.text
     issue = next(item for item in response.json()["detail"]
                  if item["code"] == "edge_endpoint_missing")
@@ -475,9 +471,37 @@ def test_structure_failures_are_issue_arrays_with_locators(client):
     assert issue["port"] == "in_1"
 
 
+def test_negated_agent_edge_is_rejected_on_save(client):
+    """R1 server guard：直连 POST /trees 的取反 Agent 边必须 422（Issue 数组），
+    而不是带着 agent_edge_condition_negated 之外的静默语义落盘。"""
+    root = graph_with_model()
+    root["nodes"].append({
+        "id": "q-agent", "type": "question", "question_type": "agent",
+    })
+    root["edges"].append({
+        "id": "e-start-agent", "source": "start", "source_port": "out",
+        "target": "q-agent", "target_port": "in_1", "condition": None,
+    })
+    root["edges"].append({
+        "id": "e-agent-yes", "source": "q-agent", "source_port": "yes",
+        "target": "safe", "target_port": "in_2", "condition": {"op": "is", "value": False},
+    })
+    response = create_tree(client, tree_doc(root=root))
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert isinstance(detail, list)
+    issue = next(item for item in detail
+                 if item["code"] == "agent_edge_condition_negated")
+    assert set(issue) == ISSUE_KEYS
+    assert issue["edge_id"] == "e-agent-yes"
+    assert issue["params"]["source"] == "q-agent"
+    assert issue["params"]["source_port"] == "yes"
+    assert client.get("/admin/trees").json()["trees"] == []
+
+
 def test_huge_chain_payload_is_422_on_create_and_update(client):
     """终审 Critical 回归：POST/PUT 1200 节点链必须是 422 + Issue 数组，绝不 500。"""
-    response = create_tree(client, tree_dict("huge", root=huge_chain_graph()))
+    response = create_tree(client, tree_doc("huge", root=huge_chain_graph()))
     assert response.status_code == 422, response.text
     detail = response.json()["detail"]
     assert isinstance(detail, list) and detail
@@ -485,7 +509,7 @@ def test_huge_chain_payload_is_422_on_create_and_update(client):
     assert any(issue["code"] == "limit_exceeded" for issue in detail)
     assert client.get("/admin/trees").json()["trees"] == []
 
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     response = save_tree(client, {"root": huge_chain_graph()})
     assert response.status_code == 422, response.text
     assert any(issue["code"] == "limit_exceeded" for issue in response.json()["detail"])
@@ -493,7 +517,7 @@ def test_huge_chain_payload_is_422_on_create_and_update(client):
 
 
 def test_invalid_timezone_rejected_on_create_and_update(client):
-    raw = tree_dict(root=graph_with_model())
+    raw = tree_doc(root=graph_with_model())
     raw["timezone"] = "Mars/Olympus"
     response = create_tree(client, raw)
     assert response.status_code == 422, response.text
@@ -501,7 +525,7 @@ def test_invalid_timezone_rejected_on_create_and_update(client):
     assert set(issue) == ISSUE_KEYS
     assert client.get("/admin/trees").json()["trees"] == []
 
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     response = save_tree(client, {"timezone": "Mars/Olympus"})
     assert response.status_code == 422
     assert any(issue["code"] == "invalid_timezone" for issue in response.json()["detail"])
@@ -513,7 +537,7 @@ def test_invalid_timezone_rejected_on_create_and_update(client):
 # 退化成「继承」。以下用例锁定 base 对五个字段的原始语义。
 
 def test_update_explicit_id_null_is_tree_id_mismatch(client):
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     response = save_tree(client, {"id": None})
     assert response.status_code == 422, response.text
     assert response.json()["detail"] == "tree id mismatch"
@@ -521,7 +545,7 @@ def test_update_explicit_id_null_is_tree_id_mismatch(client):
 
 
 def test_update_explicit_name_null_clears_name(client):
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     assert client.get("/admin/trees/main").json()["tree"]["name"] == "测试图"
 
     response = save_tree(client, {"name": None})
@@ -532,7 +556,7 @@ def test_update_explicit_name_null_clears_name(client):
 
 
 def test_update_explicit_root_null_is_parse_error(client):
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     before = client.get("/admin/trees/main").json()["tree"]
 
     response = save_tree(client, {"root": None})
@@ -544,12 +568,12 @@ def test_update_explicit_root_null_is_parse_error(client):
     assert set(issue) == ISSUE_KEYS
     assert issue["code"] == "graph_parse_error"
     assert issue["zh"] == (
-        "图解析失败：root 不符合 sr-routing-graph v4 结构（graph must be an object）")
+        "图解析失败：root 不符合 sr-routing-graph v7 结构（graph must be an object）")
     assert client.get("/admin/trees/main").json()["tree"] == before
 
 
 def test_update_explicit_timezone_null_is_parse_error(client):
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     before = client.get("/admin/trees/main").json()["tree"]
 
     response = save_tree(client, {"timezone": None})
@@ -561,12 +585,12 @@ def test_update_explicit_timezone_null_is_parse_error(client):
     assert set(issue) == ISSUE_KEYS
     assert issue["code"] == "graph_parse_error"
     assert issue["zh"] == (
-        "图解析失败：root 不符合 sr-routing-graph v4 结构（timezone must be a nonempty string）")
+        "图解析失败：root 不符合 sr-routing-graph v7 结构（timezone must be a nonempty string）")
     assert client.get("/admin/trees/main").json()["tree"] == before
 
 
 def test_update_explicit_sticky_null_resets_to_default(client):
-    raw = tree_dict(
+    raw = tree_doc(
         root=graph_with_model(), sticky={"enabled": True, "ttl_seconds": 900})
     assert create_tree(client, raw).status_code == 201
 
@@ -585,7 +609,7 @@ def test_update_explicit_sticky_null_resets_to_default(client):
 ])
 def test_update_explicit_null_flat_runtime_field_is_parse_error(client, field, message):
     """四个扁平运行字段的显式 null 交给解析器，按字段类型 422，且画布不变。"""
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     before = client.get("/admin/trees/main").json()["tree"]
 
     response = save_tree(client, {field: None})
@@ -601,7 +625,7 @@ def test_update_explicit_null_flat_runtime_field_is_parse_error(client, field, m
 
 
 def test_update_explicit_jev_null_is_rejected_for_question_graph(client):
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     before = client.get("/admin/trees/main").json()["tree"]
 
     response = save_tree(client, {"jev": None})
@@ -613,7 +637,7 @@ def test_update_explicit_jev_null_is_rejected_for_question_graph(client):
 
 
 def test_create_question_graph_without_jev_is_rejected(client):
-    raw = tree_dict(root=graph_with_model())
+    raw = tree_doc(root=graph_with_model())
     raw["jev"] = None
 
     response = create_tree(client, raw)
@@ -626,7 +650,7 @@ def test_create_question_graph_without_jev_is_rejected(client):
 
 def test_update_absent_fields_inherit_existing_values(client):
     """缺失字段仍走 patch 继承（控制台按部分字段保存时依赖此语义）。"""
-    raw = tree_dict(
+    raw = tree_doc(
         root=graph_with_model(), sticky={"enabled": True, "ttl_seconds": 900})
     raw["timezone"] = "UTC"
     assert create_tree(client, raw).status_code == 201
@@ -642,32 +666,30 @@ def test_update_absent_fields_inherit_existing_values(client):
 
 def test_enable_keeps_existing_graphs_enabled_and_default(client, app):
     """多图独立启停：启用 b 不再停用 a，a 仍是默认图。"""
-    configure_jev(client)
     for tree_id in ("a", "b"):
-        assert create_tree(client, tree_dict(tree_id, root=graph_with_model())).status_code == 201
+        assert create_tree(client, tree_doc(tree_id, root=graph_with_model())).status_code == 201
 
     assert client.post("/admin/trees/a/enable").status_code == 200
-    assert kernel_state(app).snapshot_set.default_snapshot.tree_id == "a"
+    assert kernel_state(app).publisher.current.default_snapshot.tree_id == "a"
     response = client.post("/admin/trees/b/enable")
     assert response.status_code == 200, response.text
-    assert kernel_state(app).snapshot_set.default_snapshot.tree_id == "a"
-    assert sorted(kernel_state(app).snapshot_set.snapshots) == ["a", "b"]
+    assert kernel_state(app).publisher.current.default_snapshot.tree_id == "a"
+    assert sorted(kernel_state(app).publisher.current.snapshots) == ["a", "b"]
     assert [tree["id"] for tree in response.json()["trees"] if tree["enabled"]] == ["a", "b"]
     assert client.get("/admin/trees/a").json()["tree"]["enabled"] is True
     assert client.get("/admin/trees/a").json()["tree"]["default"] is True
 
     assert client.post("/admin/trees/b/disable").status_code == 200
-    assert sorted(kernel_state(app).snapshot_set.snapshots) == ["a"]
-    assert kernel_state(app).snapshot_set.default_tree_id == "a"
+    assert sorted(kernel_state(app).publisher.current.snapshots) == ["a"]
+    assert kernel_state(app).publisher.current.default_tree_id == "a"
 
 
 def test_enable_publishes_candidate_snapshot_exactly_once(app, client, monkeypatch):
     """Task 2 契约（Task 1 review carry-forward）：启用图必须且只能发布**一次**
     候选快照 —— 走真实 SnapshotPublisher，禁止提交后再 refresh 的第二次发布。"""
-    configure_jev(client)
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     publisher = kernel_state(app).publisher
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
     published = []
     real_publish = publisher.publish
 
@@ -681,17 +703,16 @@ def test_enable_publishes_candidate_snapshot_exactly_once(app, client, monkeypat
 
     assert response.status_code == 200, response.text
     assert len(published) == 1
-    assert kernel_state(app).snapshot_set.default_snapshot.tree_id == "main"
-    assert kernel_state(app).snapshot_set.snapshot_revision != before_revision
-    assert response.json()["snapshot_revision"] == kernel_state(app).snapshot_set.snapshot_revision
+    assert kernel_state(app).publisher.current.default_snapshot.tree_id == "main"
+    assert kernel_state(app).publisher.current.snapshot_revision != before_revision
+    assert response.json()["snapshot_revision"] == kernel_state(app).publisher.current.snapshot_revision
     status = publisher.status()
     assert status["default_tree_id"] == "main"
     assert status["enabled_tree_ids"] == ["main"]
     assert status["stale"] is False
-    assert status["snapshot_revision"] == kernel_state(app).snapshot_set.snapshot_revision
-    # 候选路由集指纹与文件一致：发布内容 = 刚写入的文档（内存替换，无文件操作）
-    repo = RoutingTreeRepo(app.state.settings.graph_dir)
-    assert status["route_fingerprint"] == repo.route_fingerprint()
+    assert status["snapshot_revision"] == kernel_state(app).publisher.current.snapshot_revision
+    # 候选路由集指纹与发布器一致（组合指纹 = 图路由集 + JEV 目录 revision）。
+    assert status["route_fingerprint"] == publisher.route_fingerprint()
 
 
 def test_enable_disable_unknown_tree_is_404(client):
@@ -701,9 +722,8 @@ def test_enable_disable_unknown_tree_is_404(client):
 
 def test_enable_prepares_candidate_before_writing(client, app, monkeypatch):
     """候选快照构造失败（不可构建）时绝不落盘，文档生命周期保持关闭。"""
-    configure_jev(client)
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
-    repo = RoutingTreeRepo(app.state.settings.graph_dir)
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
+    repo = kernel_state(app).graph_repo
     before = (repo.graphs / "main.json").read_bytes()
 
     def failing_prepare(_trees, _fingerprint):
@@ -716,17 +736,17 @@ def test_enable_prepares_candidate_before_writing(client, app, monkeypatch):
     assert response.json()["detail"]["code"] == "graph_storage_error"
     assert (repo.graphs / "main.json").read_bytes() == before
     assert kernel_state(app).publisher.status()["enabled_tree_ids"] == []
+    assert kernel_state(app).publisher.status()["last_load_error"] == ""
 
 
 def test_update_enabled_prepares_candidate_before_writing(client, app, monkeypatch):
     """启用图更新的候选快照构造失败时，文件与已发布快照都不变。"""
-    configure_jev(client)
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     assert client.post("/admin/trees/main/enable").status_code == 200
-    repo = RoutingTreeRepo(app.state.settings.graph_dir)
+    repo = kernel_state(app).graph_repo
     saved = client.get("/admin/trees/main").json()["tree"]
     before = (repo.graphs / "main.json").read_bytes()
-    revision = kernel_state(app).snapshot_set.snapshot_revision
+    revision = kernel_state(app).publisher.current.snapshot_revision
 
     def failing_prepare(_trees, _fingerprint):
         raise GraphStorageError("candidate snapshot is unbuildable")
@@ -739,7 +759,147 @@ def test_update_enabled_prepares_candidate_before_writing(client, app, monkeypat
 
     assert response.status_code == 503, response.text
     assert (repo.graphs / "main.json").read_bytes() == before
-    assert kernel_state(app).snapshot_set.snapshot_revision == revision
+    assert kernel_state(app).publisher.current.snapshot_revision == revision
+    assert kernel_state(app).publisher.status()["last_load_error"] == ""
+
+
+# --------------------------------------------------------------------------- #
+# 提交协议故障矩阵：暂存 / 提交 / 装配 / 指纹 / 发布
+#
+# 每条故障都断言同一组事实：目标字节是否落盘、旧字节是否保留、已发布路由集
+# 是否变化、``last_load_error``、HTTP 返回码。Graph 的启用集合写入不传
+# ``keep_rejection``（默认）：任何发布失败都回滚并抛出原异常。
+# --------------------------------------------------------------------------- #
+def _stored_bytes(app, *tree_ids):
+    repo = kernel_state(app).graph_repo
+    return {tree_id: (repo.graphs / f"{tree_id}.json").read_bytes()
+            for tree_id in tree_ids}
+
+
+def test_stage_failure_keeps_bytes_and_published_route_set(client, app, monkeypatch):
+    """暂存失败：目标字节不落盘、旧字节不变、发布集不动、无加载错误。"""
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
+    repo = kernel_state(app).graph_repo
+    publisher = kernel_state(app).publisher
+    before = _stored_bytes(app, "main")
+    published = publisher.current
+
+    def failing_stage(_writes):
+        raise GraphStorageError("stage failed")
+
+    monkeypatch.setattr(repo, "stage_updates", failing_stage)
+    response = client.post("/admin/trees/main/enable")
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"]["code"] == "graph_storage_error"
+    assert _stored_bytes(app, "main") == before
+    assert repo.get("main").enabled is False       # 目标字节从未出现
+    assert publisher.current is published
+    assert publisher.status()["enabled_tree_ids"] == []
+    assert publisher.status()["last_load_error"] == ""
+
+
+def test_commit_failure_restores_the_bytes_replaced_before_it(client, app, monkeypatch):
+    """commit 中途失败：已替换的字节回滚成旧值，发布集与加载错误都不动。"""
+    for tree_id in ("main", "finance"):
+        create_portable_tree(client, tree_id)
+    assert client.post("/admin/trees/main/enable").status_code == 200
+    assert client.post("/admin/trees/finance/enable").status_code == 200
+    repo = kernel_state(app).graph_repo
+    publisher = kernel_state(app).publisher
+    before = _stored_bytes(app, "main", "finance")
+    published = publisher.current
+    real_stage = repo.stage_updates
+    replaced = []
+
+    class FailingCommit:
+        """替换第一份文件后就失败的批次：验证调用方回滚已提交字节。"""
+
+        def __init__(self, batch):
+            self.batch = batch
+
+        def commit(self):
+            entry = self.batch.entries[0]
+            replace_staged(entry.staged_path, entry.path)
+            self.batch.committed_paths.add(entry.path)
+            replaced.append(entry.path)
+            raise GraphStorageError("commit failed")
+
+        def rollback(self):
+            self.batch.rollback()
+
+        def discard(self):
+            self.batch.discard()
+
+        def __getattr__(self, name):
+            return getattr(self.batch, name)
+
+    monkeypatch.setattr(repo, "stage_updates",
+                        lambda writes: FailingCommit(real_stage(writes)))
+    response = client.post("/admin/trees/finance/default")
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"]["code"] == "graph_storage_error"
+    assert replaced                                  # 故障前确实写过目标字节
+    assert _stored_bytes(app, "main", "finance") == before
+    assert repo.get("finance").default is False
+    assert publisher.current is published
+    assert publisher.status()["last_load_error"] == ""
+
+
+def test_fingerprint_change_during_publish_rolls_back(client, app, monkeypatch):
+    """装配后组合指纹变化：整批回滚（``GraphChangedDuringLoad`` → 503）。"""
+    create_portable_tree(client, "main")
+    assert client.post("/admin/trees/main/enable").status_code == 200
+    repo = kernel_state(app).graph_repo
+    publisher = kernel_state(app).publisher
+    saved = client.get("/admin/trees/main").json()["tree"]
+    before = _stored_bytes(app, "main")
+    published = publisher.current
+    real_fingerprint = publisher.route_fingerprint
+    calls = []
+
+    def drifting_fingerprint():
+        calls.append(1)
+        value = real_fingerprint()
+        return "0" * 64 if len(calls) == 2 else value
+
+    monkeypatch.setattr(publisher, "route_fingerprint", drifting_fingerprint)
+    response = client.put("/admin/trees/main", json={
+        "sticky": {"enabled": True, "ttl_seconds": 60},
+        "base_document_sha256": saved["document_sha256"],
+    })
+
+    assert response.status_code == 503, response.text
+    assert "changed during publish" in response.json()["detail"]["message"]
+    assert len(calls) == 2          # prepare 之后必须复核一次组合指纹
+    assert _stored_bytes(app, "main") == before
+    assert repo.get("main").sticky.ttl_seconds == saved["sticky"]["ttl_seconds"]
+    assert publisher.current is published
+    assert publisher.status()["last_load_error"] == ""
+
+
+def test_publish_success_writes_bytes_and_publishes_the_route_set(client, app):
+    """发布成功：目标字节落盘、旧字节被替换、路由集替换、无加载错误。"""
+    create_portable_tree(client, "main")
+    repo = kernel_state(app).graph_repo
+    publisher = kernel_state(app).publisher
+    before = _stored_bytes(app, "main")
+    revision = publisher.current.snapshot_revision
+
+    response = client.post("/admin/trees/main/enable")
+
+    assert response.status_code == 200, response.text
+    assert _stored_bytes(app, "main") != before
+    stored = repo.get("main")
+    assert stored.enabled is True and stored.default is True
+    published = publisher.current
+    assert sorted(published.snapshots) == ["main"]
+    assert published.default_tree_id == "main"
+    assert published.snapshot_revision != revision
+    assert response.json()["snapshot_revision"] == published.snapshot_revision
+    assert publisher.status()["enabled_tree_ids"] == ["main"]
+    assert publisher.status()["last_load_error"] == ""
 
 
 def test_tree_dtos_reject_unknown_fields(client):
@@ -747,7 +907,7 @@ def test_tree_dtos_reject_unknown_fields(client):
 
     旧实现用 ``dict`` body 并在路由里挑字段，未知字段被静默忽略（dry-run 甚至
     照常返回 200）；现在必须在进入 GraphService 之前 422。"""
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     cases = [
         ("post", "/admin/trees", {"id": "extra-tree", "name": "X", "root": graph_with_model()}),
         ("put", "/admin/trees/main", {"name": "X"}),
@@ -769,7 +929,7 @@ SECRET_KEY_SPELLINGS = ["api_key", "API-KEY", "authorization", "key_present", "k
 
 
 def _graph_bytes(app):
-    graph_dir = Path(app.state.settings.graph_dir, "graphs")
+    graph_dir = Path(kernel_state(app).settings.graph_dir, "graphs")
     return {path.name: path.read_bytes() for path in graph_dir.glob("*.json")}
 
 
@@ -780,7 +940,7 @@ def test_tree_writes_reject_nested_profile_secrets(client, app, key):
     before_tree = client.get("/admin/trees/main").json()["tree"]
     before_files = _graph_bytes(app)
 
-    payload = tree_dict("nested", root=graph_with_model("fast"))
+    payload = tree_doc("nested", root=graph_with_model("fast"))
     payload.update(runtime_dict())
     payload.pop("enabled")
     payload.pop("default")
@@ -800,11 +960,11 @@ def test_tree_writes_reject_nested_profile_secrets(client, app, key):
 
     assert client.get("/admin/trees/main").json()["tree"] == before_tree
     assert _graph_bytes(app) == before_files
-    assert not (Path(app.state.settings.graph_dir) / "graphs" / "nested.json").exists()
+    assert not (Path(kernel_state(app).settings.graph_dir) / "graphs" / "nested.json").exists()
 
 
 def test_update_jev_service_change_requires_matching_window(client):
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     before = client.get("/admin/trees/main").json()["tree"]
     new_jev = copy.deepcopy(before["jev"])
     new_jev["id"] = "other-service"
@@ -819,7 +979,7 @@ def test_update_jev_service_change_requires_matching_window(client):
 
 
 def test_update_jev_service_change_accepts_service_and_matching_window(client):
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     before = client.get("/admin/trees/main").json()["tree"]
     new_jev = copy.deepcopy(before["jev"])
     new_jev["id"] = "other-service"
@@ -833,20 +993,20 @@ def test_update_jev_service_change_accepts_service_and_matching_window(client):
 
 
 def test_update_same_jev_without_window_keeps_stored_window(client):
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     before = client.get("/admin/trees/main").json()["tree"]
     changed = copy.deepcopy(before["jev"])
-    changed["instructions"] = "只修改同一服务的提示词"
+    changed["state_template"] = "只修改同一服务的模板：{request}"
 
     response = save_tree(client, {"jev": changed})
 
     assert response.status_code == 200, response.text
-    assert response.json()["tree"]["jev"]["instructions"] == "只修改同一服务的提示词"
+    assert response.json()["tree"]["jev"]["state_template"] == "只修改同一服务的模板：{request}"
     assert response.json()["tree"]["jev_window"] == before["jev_window"]
 
 
 def test_clear_jev_without_questions_does_not_require_window(client):
-    assert create_tree(client, tree_dict(root=_direct_graph("fast"))).status_code == 201
+    assert create_tree(client, tree_doc(root=_direct_graph("fast"))).status_code == 201
 
     response = save_tree(client, {"jev": None})
 
@@ -872,7 +1032,7 @@ def _direct_graph(model_id):
 
 
 def _portable_payload(tree_id, model_id):
-    raw = tree_dict(tree_id, root=_direct_graph(model_id))
+    raw = tree_doc(tree_id, root=_direct_graph(model_id))
     raw.update(runtime_for_models([model_id]))
     raw.pop("enabled")
     raw.pop("default")
@@ -923,21 +1083,21 @@ def test_update_with_full_flat_runtime_fields_replaces_snapshot(client):
     assert _model_ids(response.json()["tree"]) == ["replaced-model"]
 
 
-# ── v4：departments 可写、生命周期不可写 ───────────────────────────────
+# ── v6：root_token_id 可写、生命周期不可写 ───────────────────────────
 
 
-def test_put_accepts_departments_but_lifecycle_is_not_writable(client):
-    create_tree(client, tree_dict(root=graph_with_model()))
+def test_put_accepts_root_token_id_but_lifecycle_is_not_writable(client):
+    create_tree(client, tree_doc(root=graph_with_model(), root_token_id=0))
     created = client.get("/admin/trees/main").json()["tree"]
-    assert created["departments"] == []
+    assert created["root_token_id"] == 0
     assert created["enabled"] is False and created["default"] is False
 
     updated = client.put("/admin/trees/main", json={
-        "departments": ["财务部", "法务部"],
+        "root_token_id": 2,
         "base_document_sha256": created["document_sha256"],
     })
     assert updated.status_code == 200, updated.text
-    assert updated.json()["tree"]["departments"] == ["法务部", "财务部"]
+    assert updated.json()["tree"]["root_token_id"] == 2
     assert updated.json()["tree"]["enabled"] is False
     assert updated.json()["tree"]["default"] is False
 
@@ -949,40 +1109,40 @@ def test_put_accepts_departments_but_lifecycle_is_not_writable(client):
         }).status_code == 422
 
 
-def test_create_accepts_departments_and_forces_lifecycle_off(client):
-    raw = tree_dict(root=graph_with_model())
+def test_create_accepts_root_token_id_and_forces_lifecycle_off(client):
+    raw = tree_doc(root=graph_with_model(), root_token_id=2)
     raw.pop("enabled")
     raw.pop("default")
-    raw["departments"] = ["财务部"]
     created = client.post("/admin/trees", json=raw)
     assert created.status_code == 201, created.text
-    assert created.json()["tree"]["departments"] == ["财务部"]
+    assert created.json()["tree"]["root_token_id"] == 2
     assert created.json()["tree"]["enabled"] is False
     assert created.json()["tree"]["default"] is False
 
-    duplicate = tree_dict("dupe", root=graph_with_model())
-    duplicate.pop("enabled")
-    duplicate.pop("default")
-    duplicate["departments"] = ["财务部", "财务部"]
-    response = client.post("/admin/trees", json=duplicate)
+    # root_token_id 只接受 JSON 整数：字符串在唯一解析入口被拒绝。
+    invalid = tree_doc("dupe", root=graph_with_model())
+    invalid.pop("enabled")
+    invalid.pop("default")
+    invalid["root_token_id"] = "2"
+    response = client.post("/admin/trees", json=invalid)
     assert response.status_code == 422, response.text
     assert any(issue["code"] == "graph_parse_error" for issue in response.json()["detail"])
 
 
 def test_enable_disable_persists_lifecycle_in_document(client, app):
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     assert client.post("/admin/trees/main/enable").status_code == 200
     enabled = client.get("/admin/trees/main").json()["tree"]
     assert enabled["enabled"] is True and enabled["default"] is True
     document = json.loads(
-        (Path(app.state.settings.graph_dir) / "graphs" / "main.json").read_text(encoding="utf-8"))
+        (Path(kernel_state(app).settings.graph_dir) / "graphs" / "main.json").read_text(encoding="utf-8"))
     assert document["enabled"] is True and document["default"] is True
 
     assert client.post("/admin/trees/main/disable").status_code == 200
     disabled = client.get("/admin/trees/main").json()["tree"]
     assert disabled["enabled"] is False and disabled["default"] is False
     document = json.loads(
-        (Path(app.state.settings.graph_dir) / "graphs" / "main.json").read_text(encoding="utf-8"))
+        (Path(kernel_state(app).settings.graph_dir) / "graphs" / "main.json").read_text(encoding="utf-8"))
     assert document["enabled"] is False and document["default"] is False
 
 
@@ -994,25 +1154,25 @@ def test_lifecycle_writes_stamp_published_route_set_fingerprint(client, app):
 
     GraphService 在写盘前用占位指纹装配候选路由集，``_publish_candidate()``
     只给外层 ``PreparedRouteSet`` 换标签；发布点必须把同一个指纹同步盖到
-    ``RoutingSnapshotSet`` 上，否则 ``kernel_state(app).snapshot_set.fingerprint`` 会
+    ``RoutingSnapshotSet`` 上，否则 ``kernel_state(app).publisher.current.fingerprint`` 会
     一直停在占位空串，而 ``status()["route_fingerprint"]`` 却是正确值。
     """
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
-    repo = kernel_state(app).graph_repo
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
+    publisher = kernel_state(app).publisher
 
     response = client.post("/admin/trees/main/enable")
     assert response.status_code == 200, response.text
-    published = kernel_state(app).snapshot_set
+    published = kernel_state(app).publisher.current
     assert published.fingerprint
-    assert published.fingerprint == repo.route_fingerprint()
-    assert kernel_state(app).publisher.status()["route_fingerprint"] == repo.route_fingerprint()
+    assert published.fingerprint == publisher.route_fingerprint()
+    assert publisher.status()["route_fingerprint"] == publisher.route_fingerprint()
 
     response = client.post("/admin/trees/main/disable")
     assert response.status_code == 200, response.text
-    published = kernel_state(app).snapshot_set
+    published = kernel_state(app).publisher.current
     assert published.snapshots == {}
-    assert published.fingerprint == repo.route_fingerprint()
-    assert kernel_state(app).publisher.status()["route_fingerprint"] == repo.route_fingerprint()
+    assert published.fingerprint == publisher.route_fingerprint()
+    assert publisher.status()["route_fingerprint"] == publisher.route_fingerprint()
 
 
 def _install_enabled_tree_without_default(app, tree_id):
@@ -1030,7 +1190,7 @@ def _install_enabled_tree_without_default(app, tree_id):
 def test_update_on_invalid_route_set_is_422_issue_not_500(client, app):
     """手装 standalone JSON 造成「有启用图但没有默认图」时，启用图保存必须在
     写盘前拒绝候选路由集：Task 5 起映射为 422 Issue（不再走 503 存储错误）。"""
-    assert create_tree(client, tree_dict(root=graph_with_model())).status_code == 201
+    assert create_tree(client, tree_doc(root=graph_with_model())).status_code == 201
     assert client.post("/admin/trees/main/enable").status_code == 200
     _install_enabled_tree_without_default(app, "main")
     current = client.get("/admin/trees/main").json()["tree"]
@@ -1054,11 +1214,11 @@ def test_disable_default_while_other_enabled_is_structured_409(client, app):
     """
     for tree_id in ("a", "b"):
         assert create_tree(
-            client, tree_dict(tree_id, root=graph_with_model())).status_code == 201
+            client, tree_doc(tree_id, root=graph_with_model())).status_code == 201
     assert client.post("/admin/trees/a/enable").status_code == 200
     assert client.post("/admin/trees/b/enable").status_code == 200
     before = _canvas_state(app, ("a", "b"))
-    revision = kernel_state(app).snapshot_set.snapshot_revision
+    revision = kernel_state(app).publisher.current.snapshot_revision
 
     response = client.post("/admin/trees/a/disable")
 
@@ -1066,14 +1226,14 @@ def test_disable_default_while_other_enabled_is_structured_409(client, app):
     assert response.json() == {
         "detail": {"code": "default_graph_required", "tree_id": "a"}}
     assert _canvas_state(app, ("a", "b")) == before
-    assert kernel_state(app).snapshot_set.snapshot_revision == revision
+    assert kernel_state(app).publisher.current.snapshot_revision == revision
 
 
 def test_disable_non_default_with_invalid_remaining_route_set_is_422(client, app):
     """非默认图停用后若剩余集合缺默认图（手装损坏），拒绝为 422 Issue。"""
     for tree_id in ("a", "b"):
         assert create_tree(
-            client, tree_dict(tree_id, root=graph_with_model())).status_code == 201
+            client, tree_doc(tree_id, root=graph_with_model())).status_code == 201
     # 手装：a、b 都启用且都非默认（集合不变量已损坏）。
     _install_enabled_tree_without_default(app, "a")
     _install_enabled_tree_without_default(app, "b")
@@ -1087,31 +1247,57 @@ def test_disable_non_default_with_invalid_remaining_route_set_is_422(client, app
     assert _canvas_state(app, ("a", "b")) == before
 
 
-def test_confirmed_catalog_write_on_invalid_route_set_is_503_not_500(client, app):
-    """Finding 2 回归：``commit_catalog_write()`` 发布门的直接索引同样映射为 503。"""
-    create_portable_tree(client, "main")
+# --------------------------------------------------------------------------- #
+# Task 5：主 KEY 绑定与多图生命周期（独立启停 / 默认图事务）
+# --------------------------------------------------------------------------- #
+def test_enable_requires_root_token(client):
+    """每张启用图都必须绑定一个主 KEY：停用草稿允许 0，启用前被拒绝。"""
+    assert create_tree(client, tree_doc(
+        root=graph_with_model(), root_token_id=0)).status_code == 201
+    response = client.post("/admin/trees/main/enable")
+    assert response.status_code == 422, response.text
+    issue = response.json()["detail"][0]
+    assert issue["code"] == "root_token_id_required"
+    assert issue["params"]["tree_ids"] == ["main"]
+    assert issue["zh"] and issue["en"]
+    assert client.get("/admin/trees/main").json()["tree"]["enabled"] is False
+
+
+def test_set_root_token_route_and_conflict(client, app):
+    """PUT /root-token 绑定后启用成功；启用图换绑成已占用的 root 被拒绝。"""
+    for tree_id in ("main", "finance"):
+        assert create_tree(client, tree_doc(
+            tree_id, root=graph_with_model("fast"),
+            root_token_id=0)).status_code == 201
+    main = client.get("/admin/trees/main").json()["tree"]
+    bound = client.put("/admin/trees/main/root-token", json={
+        "root_token_id": 2, "base_document_sha256": main["document_sha256"]})
+    assert bound.status_code == 200, bound.text
+    assert bound.json()["tree"]["root_token_id"] == 2
+    assert bound.json()["warnings"] == []
     assert client.post("/admin/trees/main/enable").status_code == 200
-    _install_enabled_tree_without_default(app, "main")
 
-    payload = {"base_url": "http://changed.test/v1"}
-    preview = client.put("/admin/providers/local", json=payload)
-    confirmation = _confirmation_from(preview)
+    finance = client.get("/admin/trees/finance").json()["tree"]
+    assert client.put("/admin/trees/finance/root-token", json={
+        "root_token_id": token_for("finance"),
+        "base_document_sha256": finance["document_sha256"]}).status_code == 200
+    assert client.post("/admin/trees/finance/enable").status_code == 200
+    before = _canvas_state(app, ("main", "finance"))
 
-    response = client.put("/admin/providers/local", json={
-        **payload, "impact_confirmation": confirmation})
+    finance = client.get("/admin/trees/finance").json()["tree"]
+    response = client.put("/admin/trees/finance/root-token", json={
+        "root_token_id": 2, "base_document_sha256": finance["document_sha256"]})
 
-    assert response.status_code == 503, response.text
-    assert response.json()["detail"] == {
-        "code": "graph_storage_error",
-        "message": "invalid route set: no_default_tree",
-    }
+    assert response.status_code == 422, response.text
+    issue = response.json()["detail"][0]
+    assert issue["code"] == "root_token_conflict"
+    assert issue["params"]["root_token_id"] == 2
+    assert sorted(issue["params"]["tree_ids"]) == ["finance", "main"]
+    assert _canvas_state(app, ("main", "finance")) == before
 
 
-# --------------------------------------------------------------------------- #
-# Task 5：部门设置与多图生命周期（独立启停 / 默认图事务）
-# --------------------------------------------------------------------------- #
-def test_departments_multi_enable_default_and_disable_rules(client):
-    """多图同时启用、部门冲突、默认切换与默认图停用限制的完整场景。"""
+def test_root_token_multi_enable_default_and_disable_rules(client):
+    """多图同时启用、主 KEY 换绑、默认切换与默认图停用限制的完整场景。"""
     create_portable_tree(client, "main")
     create_portable_tree(client, "finance")
     assert client.post("/admin/trees/main/enable").status_code == 200
@@ -1121,19 +1307,19 @@ def test_departments_multi_enable_default_and_disable_rules(client):
     assert trees["main"]["default"] is True
     assert trees["finance"]["enabled"] is True and trees["finance"]["default"] is False
 
-    response = client.put("/admin/trees/finance/departments", json={
-        "departments": ["财务部"],
+    response = client.put("/admin/trees/finance/root-token", json={
+        "root_token_id": 2,
         "base_document_sha256": trees["finance"]["document_sha256"],
     })
     assert response.status_code == 200, response.text
-    assert response.json()["tree"]["departments"] == ["财务部"]
+    assert response.json()["tree"]["root_token_id"] == 2
 
-    response = client.put("/admin/trees/main/departments", json={
-        "departments": ["财务部"],
+    response = client.put("/admin/trees/main/root-token", json={
+        "root_token_id": 2,
         "base_document_sha256": trees["main"]["document_sha256"],
     })
     assert response.status_code == 422, response.text
-    assert response.json()["detail"][0]["code"] == "department_conflict"
+    assert response.json()["detail"][0]["code"] == "root_token_conflict"
 
     assert client.post("/admin/trees/main/disable").status_code == 409
     assert client.post("/admin/trees/finance/default").status_code == 200
@@ -1146,14 +1332,14 @@ def test_departments_multi_enable_default_and_disable_rules(client):
     assert client.get("/admin/trees").json()["graph_status"]["enabled_tree_ids"] == []
 
 
-def test_department_hash_conflict_keeps_file(client, app):
+def test_root_token_hash_conflict_keeps_file(client, app):
     """过期 base_document_sha256 → 409 graph_conflict，文件字节保持原样。"""
     create_portable_tree(client, "main")
     assert client.post("/admin/trees/main/enable").status_code == 200
     before = _canvas_state(app, ("main",))
 
-    response = client.put("/admin/trees/main/departments", json={
-        "departments": ["财务部"], "base_document_sha256": "0" * 64})
+    response = client.put("/admin/trees/main/root-token", json={
+        "root_token_id": 2, "base_document_sha256": "0" * 64})
 
     assert response.status_code == 409, response.text
     detail = response.json()["detail"]
@@ -1162,65 +1348,66 @@ def test_department_hash_conflict_keeps_file(client, app):
     assert _canvas_state(app, ("main",)) == before
 
 
-def test_departments_update_returns_route_set_payload(client, app):
+def test_root_token_update_returns_route_set_payload(client, app):
     create_portable_tree(client, "main")
     create_portable_tree(client, "finance")
     assert client.post("/admin/trees/main/enable").status_code == 200
     assert client.post("/admin/trees/finance/enable").status_code == 200
     finance = client.get("/admin/trees/finance").json()["tree"]
 
-    response = client.put("/admin/trees/finance/departments", json={
-        "departments": ["财务部", " 法务部 "],
+    response = client.put("/admin/trees/finance/root-token", json={
+        "root_token_id": 2,
         "base_document_sha256": finance["document_sha256"],
     })
 
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["tree"]["departments"] == ["法务部", "财务部"]
-    assert body["snapshot_revision"] == kernel_state(app).snapshot_set.snapshot_revision
+    assert body["tree"]["root_token_id"] == 2
+    assert body["snapshot_revision"] == kernel_state(app).publisher.current.snapshot_revision
     assert body["graph_status"] == kernel_state(app).publisher.status()
     assert body["warnings"] == []
-    assert kernel_state(app).snapshot_set.department_tree_ids == {"财务部": "finance", "法务部": "finance"}
+    root_tree_ids = kernel_state(app).publisher.current.root_tree_ids
+    assert root_tree_ids[2] == "finance"
 
 
-def test_department_conflict_on_ordinary_update_keeps_files(client, app):
-    """普通 PUT 同样可以改部门，但跨启用图冲突必须在写盘前拒绝。"""
+def test_root_token_conflict_on_ordinary_update_keeps_files(client, app):
+    """普通 PUT 同样可以改主 KEY 绑定，但跨启用图冲突必须在写盘前拒绝。"""
     create_portable_tree(client, "main")
     create_portable_tree(client, "finance")
     assert client.post("/admin/trees/main/enable").status_code == 200
     assert client.post("/admin/trees/finance/enable").status_code == 200
     finance = client.get("/admin/trees/finance").json()["tree"]
-    assert client.put("/admin/trees/finance/departments", json={
-        "departments": ["财务部"],
+    assert client.put("/admin/trees/finance/root-token", json={
+        "root_token_id": 2,
         "base_document_sha256": finance["document_sha256"],
     }).status_code == 200
     before = _canvas_state(app, ("main", "finance"))
 
     response = client.put("/admin/trees/main", json={
-        "departments": ["财务部"],
+        "root_token_id": 2,
         "base_document_sha256": before["main"][1],
     })
 
     assert response.status_code == 422, response.text
     issue = response.json()["detail"][0]
-    assert issue["code"] == "department_conflict"
-    assert issue["params"]["department"] == "财务部"
+    assert issue["code"] == "root_token_conflict"
+    assert issue["params"]["root_token_id"] == 2
     assert sorted(issue["params"]["tree_ids"]) == ["finance", "main"]
     assert issue["zh"] and issue["en"]
     assert _canvas_state(app, ("main", "finance")) == before
 
 
-def test_departments_draft_may_repeat_but_enable_rejects_conflict(client, app):
-    """草稿之间允许部门重复；启用时与已启用图冲突必须在写盘前拒绝。"""
+def test_root_token_draft_may_repeat_but_enable_rejects_conflict(client, app):
+    """停用草稿之间允许主 KEY 重复；启用时与已启用图冲突必须在写盘前拒绝。"""
     create_portable_tree(client, "main")
     assert client.post("/admin/trees/main/enable").status_code == 200
     main = client.get("/admin/trees/main").json()["tree"]
-    assert client.put("/admin/trees/main/departments", json={
-        "departments": ["财务部"],
+    assert client.put("/admin/trees/main/root-token", json={
+        "root_token_id": 2,
         "base_document_sha256": main["document_sha256"],
     }).status_code == 200
 
-    raw = tree_dict("finance", root=graph_with_model("fast"), departments=["财务部"])
+    raw = tree_doc("finance", root=graph_with_model("fast"), root_token_id=2)
     raw.update(runtime_dict())
     assert create_tree(client, raw).status_code == 201
     before = _canvas_state(app, ("finance",))
@@ -1229,26 +1416,26 @@ def test_departments_draft_may_repeat_but_enable_rejects_conflict(client, app):
 
     assert response.status_code == 422, response.text
     issue = response.json()["detail"][0]
-    assert issue["code"] == "department_conflict"
-    assert issue["params"]["department"] == "财务部"
+    assert issue["code"] == "root_token_conflict"
+    assert issue["params"]["root_token_id"] == 2
     assert _canvas_state(app, ("finance",)) == before
     finance = client.get("/admin/trees/finance").json()["tree"]
     assert finance["enabled"] is False and finance["default"] is False
 
 
-def test_departments_payload_rejects_unknown_fields_and_invalid_values(client):
+def test_root_token_payload_rejects_unknown_fields_and_invalid_values(client):
     create_portable_tree(client, "main")
     current = client.get("/admin/trees/main").json()["tree"]
 
-    extra = client.put("/admin/trees/main/departments", json={
-        "departments": [], "base_document_sha256": current["document_sha256"],
+    extra = client.put("/admin/trees/main/root-token", json={
+        "root_token_id": 0, "base_document_sha256": current["document_sha256"],
         "bogus": 1,
     })
     assert extra.status_code == 422, extra.text
     assert any(item["type"] == "extra_forbidden" for item in extra.json()["detail"])
 
-    invalid = client.put("/admin/trees/main/departments", json={
-        "departments": "财务部", "base_document_sha256": current["document_sha256"],
+    invalid = client.put("/admin/trees/main/root-token", json={
+        "root_token_id": "财务部", "base_document_sha256": current["document_sha256"],
     })
     assert invalid.status_code == 422, invalid.text
     assert invalid.json()["detail"][0]["code"] == "graph_parse_error"
@@ -1264,8 +1451,8 @@ def test_first_enable_becomes_default_and_later_enables_keep_it(client, app):
     assert trees["first"]["enabled"] is True and trees["first"]["default"] is True
     assert trees["second"]["enabled"] is True and trees["second"]["default"] is False
     assert trees["third"]["enabled"] is True and trees["third"]["default"] is False
-    assert kernel_state(app).snapshot_set.default_tree_id == "first"
-    assert sorted(kernel_state(app).snapshot_set.snapshots) == ["first", "second", "third"]
+    assert kernel_state(app).publisher.current.default_tree_id == "first"
+    assert sorted(kernel_state(app).publisher.current.snapshots) == ["first", "second", "third"]
     assert kernel_state(app).publisher.status()["enabled_tree_ids"] == ["first", "second", "third"]
 
 
@@ -1327,7 +1514,7 @@ def test_disable_default_while_other_enabled_is_409_and_keeps_files(client, app)
     assert client.post("/admin/trees/main/enable").status_code == 200
     assert client.post("/admin/trees/finance/enable").status_code == 200
     before = _canvas_state(app, ("main", "finance"))
-    revision = kernel_state(app).snapshot_set.snapshot_revision
+    revision = kernel_state(app).publisher.current.snapshot_revision
 
     response = client.post("/admin/trees/main/disable")
 
@@ -1335,7 +1522,7 @@ def test_disable_default_while_other_enabled_is_409_and_keeps_files(client, app)
     assert response.json() == {
         "detail": {"code": "default_graph_required", "tree_id": "main"}}
     assert _canvas_state(app, ("main", "finance")) == before
-    assert kernel_state(app).snapshot_set.snapshot_revision == revision
+    assert kernel_state(app).publisher.current.snapshot_revision == revision
 
 
 def test_set_default_switches_default_and_enables_target(client, app):
@@ -1352,9 +1539,9 @@ def test_set_default_switches_default_and_enables_target(client, app):
     assert trees["draft"]["enabled"] is True and trees["draft"]["default"] is True
     assert trees["main"]["enabled"] is True and trees["main"]["default"] is False
     assert trees["finance"]["enabled"] is True and trees["finance"]["default"] is False
-    assert kernel_state(app).snapshot_set.default_tree_id == "draft"
-    assert sorted(kernel_state(app).snapshot_set.snapshots) == ["draft", "finance", "main"]
-    assert response.json()["snapshot_revision"] == kernel_state(app).snapshot_set.snapshot_revision
+    assert kernel_state(app).publisher.current.default_tree_id == "draft"
+    assert sorted(kernel_state(app).publisher.current.snapshots) == ["draft", "finance", "main"]
+    assert response.json()["snapshot_revision"] == kernel_state(app).publisher.current.snapshot_revision
 
 
 def test_set_default_already_default_is_noop_without_write(client, app, monkeypatch):
@@ -1387,13 +1574,13 @@ def test_lifecycle_unknown_tree_is_404(client):
     assert client.post("/admin/trees/missing/enable").status_code == 404
     assert client.post("/admin/trees/missing/disable").status_code == 404
     assert client.post("/admin/trees/missing/default").status_code == 404
-    response = client.put("/admin/trees/missing/departments",
-                          json={"departments": []})
+    response = client.put("/admin/trees/missing/root-token",
+                          json={"root_token_id": 0})
     assert response.status_code == 404, response.text
 
 
 def test_enable_invalid_graph_is_422_and_keeps_file(client, app):
-    raw = tree_dict("broken", root=graph_with_model("ghost"))
+    raw = tree_doc("broken", root=graph_with_model("ghost"))
     raw.update(runtime_dict())
     kernel_state(app).graph_repo.create(tree_from_dict(raw))
     before = _canvas_state(app, ("broken",))
@@ -1421,7 +1608,7 @@ def test_last_disable_publishes_empty_route_set_and_public_v1_is_503(client, app
     assert kernel_ready.status_code == 200, kernel_ready.text
     assert kernel_ready.json()["enabled_tree_ids"] == []
     assert kernel_ready.json()["default_tree_id"] is None
-    assert kernel_state(app).snapshot_set.snapshots == {}
+    assert kernel_state(app).publisher.current.snapshots == {}
     response = client.post("/v1/chat/completions", json={
         "messages": [{"role": "user", "content": "你好"}]})
     assert response.status_code == 503, response.text
@@ -1434,78 +1621,182 @@ def test_update_enabled_graph_republishes_whole_enabled_set(client, app):
         create_portable_tree(client, tree_id)
     assert client.post("/admin/trees/main/enable").status_code == 200
     assert client.post("/admin/trees/finance/enable").status_code == 200
-    revision = kernel_state(app).snapshot_set.snapshot_revision
+    revision = kernel_state(app).publisher.current.snapshot_revision
 
-    assert save_tree(
-        client, {"departments": ["财务部"]}, tree_id="finance").status_code == 200
-    assert kernel_state(app).snapshot_set.snapshot_revision != revision
-    assert kernel_state(app).snapshot_set.department_tree_ids == {"财务部": "finance"}
+    bindings = client.put("/admin/trees/finance/root-token", json={
+        "root_token_id": 2,
+        "base_document_sha256":
+            client.get("/admin/trees/finance").json()["tree"]["document_sha256"],
+    })
+    assert bindings.status_code == 200, bindings.text
+    assert kernel_state(app).publisher.current.snapshot_revision != revision
+    root_tree_ids = kernel_state(app).publisher.current.root_tree_ids
+    assert root_tree_ids[2] == "finance"
 
     create_portable_tree(client, "draft")
-    draft_revision = kernel_state(app).snapshot_set.snapshot_revision
+    draft_revision = kernel_state(app).publisher.current.snapshot_revision
     draft_row = client.get("/admin/trees/draft").json()["tree"]
     assert client.put("/admin/trees/draft", json={
         "name": "纯草稿改名",
         "base_document_sha256": draft_row["document_sha256"],
     }).status_code == 200
-    assert kernel_state(app).snapshot_set.snapshot_revision == draft_revision
-    assert kernel_state(app).snapshot_set.default_tree_id == "main"
+    assert kernel_state(app).publisher.current.snapshot_revision == draft_revision
+    assert kernel_state(app).publisher.current.default_tree_id == "main"
 
 
 # --------------------------------------------------------------------------- #
-# 终审修复：审计行记录提交后的真实 tree_revision
+# Task 1: description 元数据（不进入 tree_revision）
 # --------------------------------------------------------------------------- #
-def test_update_audit_records_committed_tree_revision(client):
-    """启用图保存 / 部门设置 / 草稿保存的审计行带真实 tree_revision。
+def test_create_saves_description_and_defaults_to_empty(client):
+    assert create_tree(client, tree_doc("plain", root=graph_with_model())).status_code == 201
+    raw = tree_doc("described", root=graph_with_model())
+    raw["description"] = "财务部门专用路由"
+    assert create_tree(client, raw).status_code == 201
 
-    回归：启用分支曾把 ``_envelope()`` 预写对象的 ``tree_revision``（恒为 ""）
-    写进审计，``GET /admin/changes`` 里启用保存的 revision 是空串；草稿分支
-    （以及 /departments 复用的同一条路径）记录的是重读后的真实 revision。
-    """
+    trees = {item["id"]: item for item in client.get("/admin/trees").json()["trees"]}
+    assert trees["plain"]["description"] == ""
+    assert trees["described"]["description"] == "财务部门专用路由"
+
+
+def test_create_explicit_null_description_normalizes_to_empty(client):
+    raw = tree_doc(root=graph_with_model())
+    raw["description"] = None
+    assert create_tree(client, raw).status_code == 201
+    assert client.get("/admin/trees/main").json()["tree"]["description"] == ""
+
+
+def test_update_description_inherits_overrides_and_null_clears(client):
+    raw = tree_doc(root=graph_with_model())
+    raw["description"] = "旧描述"
+    assert create_tree(client, raw).status_code == 201
+    before = client.get("/admin/trees/main").json()["tree"]
+
+    inherited = save_tree(client, {"name": "改名"})
+    assert inherited.status_code == 200, inherited.text
+    assert inherited.json()["tree"]["description"] == "旧描述"
+
+    overridden = save_tree(client, {"description": "新描述"})
+    assert overridden.status_code == 200, overridden.text
+    assert overridden.json()["tree"]["description"] == "新描述"
+    # 描述只改文档哈希，不改变路由行为 revision。
+    assert overridden.json()["tree"]["tree_revision"] == before["tree_revision"]
+    assert overridden.json()["tree"]["document_sha256"] != before["document_sha256"]
+
+    cleared = save_tree(client, {"description": None})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["tree"]["description"] == ""
+    assert cleared.json()["tree"]["tree_revision"] == before["tree_revision"]
+
+
+def test_description_survives_export_and_import(client):
+    raw = tree_doc(root=graph_with_model())
+    raw["description"] = "可导入的图"
+    assert create_tree(client, raw).status_code == 201
+    exported = client.get("/admin/trees/main").json()["tree"]
+    assert exported["description"] == "可导入的图"
+    # 前端导入：把导出的 envelope 投影成 POST 载荷（去掉服务端字段与生命周期）。
+    imported = dict(exported, id="imported", name="导入副本")
+    for field in ("enabled", "default", "tree_revision", "updated_at",
+                  "document_sha256"):
+        imported.pop(field)
+    response = client.post("/admin/trees", json=imported)
+    assert response.status_code == 201, response.text
+    assert response.json()["tree"]["description"] == "可导入的图"
+
+
+def test_draft_tree_inherits_stored_description(client, app):
+    raw = tree_doc(root=graph_with_model())
+    raw["description"] = "试算继承"
+    assert create_tree(client, raw).status_code == 201
+    stored = kernel_state(app).graph_repo.get("main")
+    draft = draft_tree(TryIn(tree_id="main", text="你好"), stored)
+    assert draft.description == "试算继承"
+    # root-only 草稿没有已存图：描述取默认空串。
+    root_only = draft_tree(
+        TryIn(root=graph_dict(), text="你好", **runtime_for_models(["fast"])), None)
+    assert root_only.description == ""
+
+
+# --------------------------------------------------------------------------- #
+# Task 1: DELETE /admin/trees/{tree_id}
+# --------------------------------------------------------------------------- #
+def _delete_tree(client, tree_id, base_document_sha256):
+    return client.request(
+        "DELETE", f"/admin/trees/{tree_id}",
+        json={"base_document_sha256": base_document_sha256})
+
+
+def test_delete_disabled_non_default_tree(client, app):
     create_portable_tree(client, "main")
+    tree = client.get("/admin/trees/main").json()["tree"]
+    response = _delete_tree(client, "main", tree["document_sha256"])
+    assert response.status_code == 200, response.text
+    assert response.json() == {"deleted": "main"}
+    assert kernel_state(app).graph_repo.get("main") is None
+    assert client.get("/admin/trees/main").status_code == 404
+    assert client.get("/admin/trees").json()["trees"] == []
+    # 重复删除：404（无审计存储，也不再留下第二行）。
+    assert _delete_tree(client, "main", tree["document_sha256"]).status_code == 404
+
+
+def test_delete_unknown_tree_is_404(client):
+    assert _delete_tree(client, "ghost", "0" * 64).status_code == 404
+
+
+def test_delete_stale_or_invalid_sha_is_409_and_keeps_the_file(client, app):
+    create_portable_tree(client, "main")
+    tree = client.get("/admin/trees/main").json()["tree"]
+    path = kernel_state(app).graph_repo.graphs / "main.json"
+    before = path.read_bytes()
+    stale = _delete_tree(client, "main", "0" * 64)
+    assert stale.status_code == 409
+    assert stale.json()["detail"] == {
+        "code": "graph_conflict", "actual_document_sha256": tree["document_sha256"]}
+    for bad in (None, "", "not-a-sha"):
+        response = _delete_tree(client, "main", bad)
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "graph_conflict"
+    assert path.read_bytes() == before
+    assert client.get("/admin/trees/main").status_code == 200
+
+
+def test_delete_rejects_enabled_and_default_trees(client, app):
+    create_portable_tree(client, "main")
+    create_portable_tree(client, "second")
     assert client.post("/admin/trees/main/enable").status_code == 200
+    assert client.post("/admin/trees/second/enable").status_code == 200
+    default_tree = client.get("/admin/trees/main").json()["tree"]
+    enabled_tree = client.get("/admin/trees/second").json()["tree"]
 
-    current = client.get("/admin/trees/main").json()["tree"]
-    saved = client.put("/admin/trees/main", json={
-        "name": "重命名后的图",
-        "base_document_sha256": current["document_sha256"],
-    })
-    assert saved.status_code == 200, saved.text
-    saved_tree = saved.json()["tree"]
-    assert saved_tree["tree_revision"]
-    row = client.get("/admin/changes").json()["changes"][0]
-    assert row["kind"] == "tree"
-    assert row["detail"] == {
-        "action": "update", "id": "main",
-        "tree_revision": saved_tree["tree_revision"],
-    }
+    blocked_default = _delete_tree(client, "main", default_tree["document_sha256"])
+    assert blocked_default.status_code == 409
+    assert blocked_default.json() == {"detail": {
+        "code": "tree_delete_not_allowed", "tree_id": "main", "reason": "default"}}
+    blocked_enabled = _delete_tree(client, "second", enabled_tree["document_sha256"])
+    assert blocked_enabled.status_code == 409
+    assert blocked_enabled.json() == {"detail": {
+        "code": "tree_delete_not_allowed", "tree_id": "second", "reason": "enabled"}}
+    assert kernel_state(app).graph_repo.get("main") is not None
+    assert kernel_state(app).graph_repo.get("second") is not None
 
-    current = client.get("/admin/trees/main").json()["tree"]
-    departments = client.put("/admin/trees/main/departments", json={
-        "departments": ["财务部"],
-        "base_document_sha256": current["document_sha256"],
-    })
-    assert departments.status_code == 200, departments.text
-    departments_tree = departments.json()["tree"]
-    assert departments_tree["tree_revision"]
-    row = client.get("/admin/changes").json()["changes"][0]
-    assert row["detail"] == {
-        "action": "update", "id": "main",
-        "tree_revision": departments_tree["tree_revision"],
-    }
 
-    # 停用草稿分支本来就记录重读后的 revision；一并锁住。
-    create_portable_tree(client, "draft")
-    draft = client.get("/admin/trees/draft").json()["tree"]
-    saved = client.put("/admin/trees/draft", json={
-        "name": "草稿改名",
-        "base_document_sha256": draft["document_sha256"],
-    })
-    assert saved.status_code == 200, saved.text
-    saved_draft = saved.json()["tree"]
-    assert saved_draft["tree_revision"]
-    row = client.get("/admin/changes").json()["changes"][0]
-    assert row["detail"] == {
-        "action": "update", "id": "draft",
-        "tree_revision": saved_draft["tree_revision"],
-    }
+def test_delete_body_requires_only_the_base_document_sha(client, app):
+    create_portable_tree(client, "main")
+    tree = client.get("/admin/trees/main").json()["tree"]
+    extra = client.request(
+        "DELETE", "/admin/trees/main",
+        json={"base_document_sha256": tree["document_sha256"], "force": True})
+    assert extra.status_code == 422
+    assert client.request("DELETE", "/admin/trees/main").status_code == 422
+    assert client.get("/admin/trees/main").status_code == 200
+
+
+def test_create_rejects_multi_model_target_with_explicit_error(client):
+    raw = tree_doc()
+    raw["root"]["nodes"][-1]["models"] = [
+        {"model": "fast", "reasoning": None},
+        {"model": "slow", "reasoning": None},
+    ]
+    response = create_tree(client, raw)
+    assert response.status_code == 422
+    assert "target.models must contain at most one model" in response.text

@@ -22,7 +22,12 @@ from fastapi.testclient import TestClient
 
 from router.api.core_app import create_core_app
 from router.core_config import CoreSettings, LogSinkSettings
-from tests.routing_fixtures import test_settings, tree_dict
+from tests.routing_fixtures import (
+    default_graph_dir,
+    token_factory_handler,
+    tree_dict,
+    write_managed_jev_catalog,
+)
 
 
 def direct_tree(model):
@@ -39,12 +44,18 @@ def direct_tree(model):
         }],
         "error_fallback": "target",
     }
-    return tree_dict(root=root)
+    return tree_dict(root=root, root_token_id=5)
 
 
 def kernel_replica(graph_dir):
-    return create_core_app(CoreSettings(
-        graph_dir=graph_dir, logging=LogSinkSettings(type="disabled")))
+    """共享图目录的内核副本：托管目录与 token-factory mock 与生产装配一致。"""
+    write_managed_jev_catalog(graph_dir)
+    return create_core_app(
+        CoreSettings(
+            graph_dir=graph_dir, logging=LogSinkSettings(type="disabled"),
+            token_factory_base_url="http://token-factory.test",
+            token_factory_admin_token="test-admin-token"),
+        token_factory_transport=token_factory_handler())
 
 
 def create_payload(raw):
@@ -55,17 +66,20 @@ def create_payload(raw):
 
 
 def test_reader_loads_writer_change_and_survives_failures(tmp_path):
-    settings = test_settings(tmp_path)
+    graph_dir = default_graph_dir(tmp_path)
     # writer/reader 是共享同一图目录的两个内核副本（图目录是唯一事实源）。
-    writer = kernel_replica(settings.graph_dir)
-    reader = kernel_replica(settings.graph_dir)
+    writer = kernel_replica(graph_dir)
+    reader = kernel_replica(graph_dir)
     with TestClient(reader) as reader_client:
         with TestClient(writer) as writer_client:
             assert writer_client.post(
                 "/internal/v1/trees", json=create_payload(direct_tree("qwen3-8b"))
             ).status_code == 201
+            created = writer_client.get("/internal/v1/trees/main").json()["tree"]
             assert writer_client.post(
-                "/internal/v1/trees/main/enable").status_code == 200
+                "/internal/v1/trees/main/enable",
+                json={"base_document_sha256": created["document_sha256"]},
+            ).status_code == 200
             asyncio.run(reader.state.graph_reloader.poll_once())
             saved = writer_client.get("/internal/v1/trees/main").json()["tree"]
             updated = create_payload(direct_tree("qwen3-32b"))
@@ -74,27 +88,28 @@ def test_reader_loads_writer_change_and_survives_failures(tmp_path):
                 "/internal/v1/trees/main", json=updated).status_code == 200
             asyncio.run(reader.state.graph_reloader.poll_once())
             response = reader_client.post(
-                "/internal/v1/route-decision", json={
-                    "messages": [{"role": "user", "content": "hello"}]})
+                "/internal/v1/route-decision",
+                json={"text": "hello",
+                      "request_facts": {"has_tool_history": False}})
             assert response.status_code == 200, response.text
             assert response.json()["model"] == "qwen3-32b"
 
         # writer 的内核 lifespan 已关闭，reader 仍使用内存中的新快照。
         response = reader_client.post(
-            "/internal/v1/route-decision", json={
-                "messages": [{"role": "user", "content": "hello"}]})
+            "/internal/v1/route-decision",
+            json={"text": "hello", "request_facts": {"has_tool_history": False}})
         assert response.status_code == 200
         assert response.json()["model"] == "qwen3-32b"
 
-        path = Path(settings.graph_dir) / "graphs" / "main.json"
+        path = Path(graph_dir) / "graphs" / "main.json"
         good = path.read_bytes()
         path.with_suffix(".test-tmp").write_bytes(b"{broken")
         os.replace(path.with_suffix(".test-tmp"), path)
         asyncio.run(reader.state.graph_reloader.poll_once())
         assert reader_client.get("/readyz").json()["stale"] is True
         assert reader_client.post(
-            "/internal/v1/route-decision", json={
-                "messages": [{"role": "user", "content": "hello"}]}
+            "/internal/v1/route-decision",
+            json={"text": "hello", "request_facts": {"has_tool_history": False}},
         ).status_code == 200
         path.with_suffix(".test-tmp").write_bytes(good)
         os.replace(path.with_suffix(".test-tmp"), path)
@@ -113,8 +128,8 @@ def test_reader_loads_writer_change_and_survives_failures(tmp_path):
         assert unavailable.json()["stale"] is True
         assert "no_default_tree" in unavailable.json()["last_load_error"]
         assert reader_client.post(
-            "/internal/v1/route-decision", json={
-                "messages": [{"role": "user", "content": "hello"}]}
+            "/internal/v1/route-decision",
+            json={"text": "hello", "request_facts": {"has_tool_history": False}},
         ).status_code == 200
 
         path.with_suffix(".test-tmp").write_bytes(good)
@@ -126,6 +141,6 @@ def test_reader_loads_writer_change_and_survives_failures(tmp_path):
         assert recovered.json()["last_load_error"] == ""
 
         # 盘上遗留的 current 指针不再被读取：垃圾内容也不影响就绪状态。
-        (Path(settings.graph_dir) / "current").write_text("garbage!\n", encoding="utf-8")
+        (Path(graph_dir) / "current").write_text("garbage!\n", encoding="utf-8")
         asyncio.run(reader.state.graph_reloader.poll_once())
         assert reader_client.get("/readyz").json()["stale"] is False

@@ -363,3 +363,24 @@ def apply_reasoning(body: dict, capability: dict, level: str) -> dict:
     out = _strip_client_fields(copy.deepcopy(body))
     writer.apply(out, level, wire, sre)
     return out
+
+
+def reasoning_support_warning(capability: dict | None,
+                              level: str | None) -> str | None:
+    """内核侧推理兼容性告警码；不写请求体、不暴露内部原因。
+
+    ``level is None``（本次请求没有推理档位）→ ``None``；否则用空请求体试跑
+    一次 ``apply_reasoning()``：能写入 → ``None``，任何 ``ReasoningError``
+    （能力未声明/明确不支持、档位未声明或未知）→ ``"unsupported"``。
+
+    只返回稳定告警码：异常文案可能带模型声明细节，且空 body 不含任何调用方
+    数据，凭据与请求正文永远不经过这里。上游请求体的实际写入仍由外围执行侧
+    调用 ``apply_reasoning()`` 完成，本函数不复制任何方言规则。
+    """
+    if level is None:
+        return None
+    try:
+        apply_reasoning({}, capability, level)
+    except ReasoningError:
+        return "unsupported"
+    return None

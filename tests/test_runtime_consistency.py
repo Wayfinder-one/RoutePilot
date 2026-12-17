@@ -1,71 +1,123 @@
-"""画布快照 vs 数据库目录：只读差异提示（spec「保存、启用与检查」）。
+"""画布运行快照 vs 运行时目录：只读差异提示（spec §4.2/§6.3）。
+
+目录分成两处事实源：
+
+* provider / 时段来自外围的 ``core.json``（``app.state.catalog``）；
+* JEV 服务来自 **Core 托管**的 ``jev-services.json``（``/admin/jev`` 代理）。
 
 覆盖：
-1. 空目录时 ``/admin/try`` 仍 200，只对「画布声明了」的资源逐字段报告
-   ``runtime_mismatch`` hint，执行完全来自画布（mock JEV 请求）；
-2. 数据库里多出来的 provider/model/JEV 不算冲突；
-3. 逐字段精确比较（JEV base_url / input_tokens、provider base_url、model upstream、
-   model profile.capability / 多叶子 profile）以及 ``database: null`` 的缺失项；
-4. 有/无差异执行结果一致；
-5. 真实密钥不出现在响应、差异 params 或画布文件字节里；
-6. ``issues_payload`` 暴露 ``params``，差异永远是 hint；
-7. 旧库里的非 JSON 值（``NaN``/``Infinity``）不能把 ``/admin/try`` 打成 500：
-   ``_safe_value``/``mismatch`` 输出 JSON 安全，比较段意外异常只跳过该段 hint；
-8. 无 ``tree_id`` 的完整草稿同样报告草稿运行资源的差异并严格从草稿执行。
+
+1. 外围目录缺失（core.json 不存在）时，``/admin/try`` 仍 200，只对「画布声明
+   了」的 provider/时段逐个报告 ``runtime_mismatch`` hint（``catalog: null``），
+   执行完全来自画布；
+2. 目录里多出来的 provider/时段不算冲突；**模型不比较**（JSON 没有模型目录）；
+3. 逐字段精确比较 provider（base_url/key_env/reasoning_format）、JEV
+   （base_url/model/timeout_seconds/…/state_template）、JEV 窗口与时段；缺失
+   资源只报一条定位 hint。JEV **不比较** ``key_env``（不再是凭据来源）与目录
+   专有的 ``token_id``（它根本不在图里）；
+4. provider 的 ``key_env`` 仍作为**字段**参与画布/目录比较（兼容存量文档），
+   但不再解析其环境变量；
+5. 提示不改变执行配置（试算仍严格用画布快照 + 目录凭据，目录只读、不物化）；
+6. 真实密钥值不出现在响应、差异 params 或画布文件字节里；
+7. 图引用的 JEV 服务不在托管目录 → 试算 fail closed（422 ``unknown_jev_service``）。
 """
 from __future__ import annotations
 
 import json
-import logging
-import os
-from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
-import router.control.consistency as consistency
 from router.api.issue_presenter import issues_payload
-from router.control.consistency import _safe_value, mismatch, runtime_mismatch_issues
-from router.jev.service import JevService
+from router.control.consistency import runtime_mismatch_issues
+from router.jev.config import DEFAULT_STATE_TEMPLATE
 from router.routing.graph.validate import Issue
-from router.store.db import connect
-from router.store.jev_services import JevServiceRepo
-from router.store.repositories import ModelRepo, ProviderRepo
-from tests.routing_fixtures import kernel_state, default_tree, portable_tree_dict
-from tests.test_self_contained_e2e import json_only, self_contained_root
+from tests.routing_fixtures import (
+    default_graph_dir,
+    default_tree,
+    kernel_state,
+    portable_tree_dict,
+    test_settings,
+    write_managed_jev_catalog,
+)
+from tests.test_self_contained_e2e import (
+    ENV_SECRET,
+    JEV_ORIGIN,
+    UPSTREAM_ORIGIN,
+    _install_document,
+    _portable_document,
+    _split_app,
+    self_contained_root,
+)
 
 TRY_BODY = {
     "tree_id": "portable",
     "text": "帮我分析这段复杂代码",
     "now": "2026-11-20T10:00:00+08:00",
+    "request_facts": {"has_tool_history": False},
+}
+
+#: 画布快照声明的 provider（来自 ``tests.routing_fixtures.runtime_dict``）。
+CANVAS_PROVIDER = {
+    "name": "local",
+    "base_url": UPSTREAM_ORIGIN + "/v1",
+    "key_env": "JSON_PROVIDER_API_KEY",
+    "reasoning_format": "openai",
 }
 
 
-def _runtime(app):
-    return default_tree(kernel_state(app).graph_repo).runtime
+def canvas_catalog() -> dict:
+    """与画布快照逐字段一致的外围 core.json（provider + 时段，无 JEV 段）。"""
+    return {
+        "providers": [dict(CANVAS_PROVIDER)],
+        "time_periods": [
+            {"name": "peak", "days": [0, 1, 2, 3, 4], "start": "09:00", "end": "18:00"},
+            {"name": "normal", "days": [0, 1, 2, 3, 4, 5, 6], "start": "00:00", "end": "00:00"},
+            {"name": "offpeak", "days": [0, 1, 2, 3, 4, 5, 6], "start": "18:00", "end": "09:00"},
+        ],
+    }
 
 
-def _seed_catalog(conn, runtime) -> None:
-    """把数据库目录写成与画布快照完全一致（此后不应有任何 mismatch）。"""
-    for provider in runtime.backends.providers:
-        ProviderRepo(conn).upsert(
-            provider["name"], provider["base_url"],
-            key_env=provider["key_env"],
-            reasoning_format=provider["reasoning_format"])
-    for model in runtime.backends.models:
-        ModelRepo(conn).create(
-            model["id"], model["upstream"], model["provider"],
-            json.dumps(model["profile"], ensure_ascii=False))
-    if runtime.jev is not None:
-        JevServiceRepo(conn).save(runtime.jev)
+def managed_jev_rows() -> list[dict]:
+    """与画布 JEV 快照逐字段一致的托管目录行（token_id 只属于目录）。"""
+    return [{
+        "id": "json-jev-service",
+        "token_id": 2,
+        "base_url": JEV_ORIGIN,
+        "model": "json-jev",
+        "timeout_seconds": 5.0,
+        "state_template": DEFAULT_STATE_TEMPLATE,
+        "input_tokens": 1024,
+        "context_tokens": 4096,
+    }]
 
 
-def _seed_providers(conn, runtime) -> None:
-    for provider in runtime.backends.providers:
-        ProviderRepo(conn).upsert(
-            provider["name"], provider["base_url"],
-            key_env=provider["key_env"],
-            reasoning_format=provider["reasoning_format"])
+def _instance(path, monkeypatch, *, catalog=None, document=None, jev_rows=None):
+    """外围 app + 进程内内核：core.json（可缺省）+ 一份自包含画布 + 托管目录。"""
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("JSON_PROVIDER_API_KEY", ENV_SECRET)
+    config_path = path / "core.json"
+    if catalog is not None:
+        config_path.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+    settings = test_settings(path, config_path=str(config_path))
+    graph_dir = default_graph_dir(path)
+    _install_document(
+        graph_dir, document if document is not None else _portable_document())
+    rows = managed_jev_rows() if jev_rows is None else jev_rows
+    calls = {"jev": [], "upstream": []}
+    app = _split_app(settings, graph_dir, calls, [json.loads(
+        json.dumps(document if document is not None else _portable_document()))],
+        jev_rows=rows)
+    return SimpleNamespace(
+        settings=settings, graph_dir=graph_dir,
+        app=app, client=TestClient(app), calls=calls)
+
+
+def _runtime(instance):
+    return default_tree(kernel_state(instance.app).graph_repo).runtime
 
 
 def _drift_issues(body) -> list[dict]:
@@ -73,209 +125,208 @@ def _drift_issues(body) -> list[dict]:
 
 
 def _issue_keys(issues) -> set[tuple[str, str, str]]:
-    """兼容机器 Issue（.params）与 /admin/try 的 JSON 载荷（["params"]）。"""
-    params_list = [issue if isinstance(issue, dict) else {"params": issue.params}
-                   for issue in issues]
     return {
-        (item["params"]["resource_kind"], item["params"]["resource_id"],
-         item["params"]["field"])
-        for item in params_list
+        (issue.params["resource"], issue.params["id"], issue.params["field"])
+        for issue in issues
     }
 
 
-# ── 1. 空目录：提示缺失项，执行仍来自画布 ────────────────────────────────
+# ── 1. 外围目录缺失：逐资源提示，执行仍来自画布 ──────────────────────────
 
-def test_empty_catalog_reports_canvas_only_drift_and_uses_canvas(json_only):
-    app, client, _settings, calls = json_only
-    response = client.post("/admin/try", json=TRY_BODY)
+def test_empty_catalog_reports_canvas_only_drift_and_uses_canvas(tmp_path, monkeypatch):
+    instance = _instance(tmp_path, monkeypatch, catalog=None)
+    response = instance.client.post("/admin/try", json=TRY_BODY)
     assert response.status_code == 200, response.text
     body = response.json()
 
     assert {item["code"] for item in body["warnings"]} == {"runtime_mismatch"}
     drifts = _drift_issues(body)
     assert all(item["level"] == "hint" for item in drifts)
-    # 只报告画布声明过的三个资源，且空目录里每个被比较字段都是 database: null。
-    assert {item["params"]["resource_id"] for item in drifts} == {
-        "local", "fast", "json-jev-service"}
-    assert all(item["params"]["database"] is None for item in drifts)
-    assert _issue_keys(drifts) == {
+    # 画布声明的每个资源只报一条定位 hint：provider base_url + 三个时段名。
+    # JEV 服务在托管目录里存在，因此不报 id 提示。
+    assert {
+        (item["params"]["resource"], item["params"]["id"], item["params"]["field"])
+        for item in drifts
+    } == {
         ("provider", "local", "base_url"),
-        ("provider", "local", "key_env"),
-        ("provider", "local", "reasoning_format"),
-        ("model", "fast", "upstream"),
-        ("model", "fast", "provider"),
-        ("model", "fast", "profile"),
-        ("jev", "json-jev-service", "id"),
-        ("jev", "json-jev-service", "base_url"),
-        ("jev", "json-jev-service", "model"),
-        ("jev", "json-jev-service", "key_env"),
-        ("jev", "json-jev-service", "timeout_seconds"),
-        ("jev", "json-jev-service", "instructions"),
-        ("jev", "json-jev-service", "state_template"),
-        ("jev", "json-jev-service", "input_tokens"),
-        ("jev", "json-jev-service", "context_tokens"),
+        ("period", "peak", "name"),
+        ("period", "normal", "name"),
+        ("period", "offpeak", "name"),
     }
+    assert len(drifts) == 4
+    # 空目录：目录侧值全部是 null；模型不比较（没有 model 资源）。
+    assert all(item["params"]["catalog"] is None for item in drifts)
+    assert not [item for item in drifts if item["params"]["resource"] == "model"]
 
-    # 执行仍严格来自画布：模型引用 fast 与 JSON JEV，dry-run 不调用模型上游。
+    # 执行仍严格来自画布：模型引用 fast 与目录 JEV，dry-run 不调用模型上游。
     assert body["outcome"]["model"] == "fast"
     assert body["outcome"]["target_id"] == "fast-target"
-    assert calls["jev"] and calls["jev"][0]["model"] == "json-jev"
-    assert calls["upstream"] == []
-    # 提示不改变画布本身，也不物化目录。
-    conn = connect(_settings.db_path)
-    try:
-        assert conn.execute("SELECT COUNT(*) FROM providers").fetchone()[0] == 0
-        assert conn.execute("SELECT COUNT(*) FROM models").fetchone()[0] == 0
-        assert conn.execute("SELECT COUNT(*) FROM jev_services").fetchone()[0] == 0
-    finally:
-        conn.close()
+    assert instance.calls["jev"] and instance.calls["jev"][0]["model"] == "json-jev"
+    assert instance.calls["upstream"] == []
 
 
-# ── 2. 数据库额外资源不误报 ────────────────────────────────────────────
+# ── 2. 目录额外资源不误报；模型不比较 ────────────────────────────────────
 
-def test_extra_database_resources_do_not_warn(json_only):
-    _app, client, settings, _calls = json_only
-    conn = connect(settings.db_path)
-    try:
-        ProviderRepo(conn).upsert("extra", "http://extra.test/v1")
-        ModelRepo(conn).create("unused-model", "unused", "extra", "{}")
-        JevServiceRepo(conn).save(JevService(
-            id="extra-jev", base_url="http://extra-jev.test", model="extra-jev"))
-    finally:
-        conn.close()
+def test_extra_catalog_resources_do_not_warn(tmp_path, monkeypatch):
+    catalog = canvas_catalog()
+    catalog["providers"].append({
+        "name": "extra", "base_url": "http://extra.test/v1",
+        "key_env": "", "reasoning_format": "openai",
+    })
+    catalog["time_periods"].append({
+        "name": "weekend", "days": [5, 6], "start": "00:00", "end": "00:00",
+    })
+    instance = _instance(tmp_path, monkeypatch, catalog=catalog)
 
-    response = client.post("/admin/try", json=TRY_BODY)
+    response = instance.client.post("/admin/try", json=TRY_BODY)
     assert response.status_code == 200, response.text
-    warnings = response.json()["warnings"]
-    assert not [
-        item for item in warnings
-        if item["code"] == "runtime_mismatch"
-        and item["params"]["resource_id"] in {"extra", "unused-model", "extra-jev"}
-    ]
-    # 画布资源仍然缺失 → 仍然提示（过滤掉额外资源后集合与空目录一致）。
-    assert {item["params"]["resource_id"] for item in _drift_issues(response.json())} == {
-        "local", "fast", "json-jev-service"}
+    assert response.json()["warnings"] == []
 
 
-# ── 3. 逐字段精确比较 ─────────────────────────────────────────────────
-
-def _mutate(conn, runtime, resource_kind, field, database_value) -> None:
-    if resource_kind == "jev":
-        service = runtime.jev
-        if field == "base_url":
-            JevServiceRepo(conn).save(replace(service, base_url=database_value))
-        elif field == "input_tokens":
-            JevServiceRepo(conn).save(replace(service, input_tokens=database_value))
-        else:  # pragma: no cover - 参数化用例之外没有别的 JEV 变更
-            raise AssertionError(field)
-        return
-    if resource_kind == "provider":
-        provider = runtime.backends.providers[0]
-        ProviderRepo(conn).upsert(
-            provider["name"], database_value,
-            key_env=provider["key_env"],
-            reasoning_format=provider["reasoning_format"])
-        return
-    # model
-    if field == "upstream":
-        ModelRepo(conn).update("fast", upstream=database_value)
-        return
-    if field == "profile.capability":
-        row = ModelRepo(conn).get("fast")
-        profile = json.loads(row["profile"])
-        profile["capability"] = database_value
-        ModelRepo(conn).update(
-            "fast", profile=json.dumps(profile, ensure_ascii=False))
-        return
-    raise AssertionError(field)  # pragma: no cover
-
+# ── 3. 逐字段精确比较 ────────────────────────────────────────────────────
 
 @pytest.mark.parametrize(
-    ("resource_kind", "resource_id", "field", "canvas_value", "database_value"),
+    ("resource", "rid", "field", "canvas_value", "catalog_value"),
     [
-        ("jev", "json-jev-service", "base_url",
-         "http://jev-json.test", "http://database-jev.test"),
-        ("jev", "json-jev-service", "input_tokens", 1024, 2048),
         ("provider", "local", "base_url",
-         "http://json-only.test/v1", "http://database.test/v1"),
-        ("model", "fast", "upstream", "json-upstream", "database-upstream"),
-        ("model", "fast", "profile.capability", "来自 JSON 的能力", "数据库能力"),
+         "http://json-only.test/v1", "http://catalog.test/v1"),
+        ("provider", "local", "key_env",
+         "JSON_PROVIDER_API_KEY", "OTHER_PROVIDER_KEY"),
+        ("provider", "local", "reasoning_format", "openai", "deepseek"),
+        ("jev", "json-jev-service", "base_url",
+         "http://jev-json.test", "http://catalog-jev.test"),
+        ("jev", "json-jev-service", "model", "json-jev", "other-model"),
+        ("jev", "json-jev-service", "timeout_seconds", 5.0, 7.5),
+        ("jev", "json-jev-service", "state_template",
+         DEFAULT_STATE_TEMPLATE, "【请求】{request}"),
+        ("jev_window", "json-jev-service", "input_tokens", 1024, 2048),
+        ("jev_window", "json-jev-service", "context_tokens", 4096, 8192),
+        ("period", "peak", "start", "09:00", "10:00"),
+        ("period", "normal", "days", [0, 1, 2, 3, 4, 5, 6], [0, 1, 2, 3, 4]),
     ],
 )
 def test_mismatch_reports_exact_field_values(
-        json_only, resource_kind, resource_id, field, canvas_value, database_value):
-    app, _client, settings, _calls = json_only
-    runtime = _runtime(app)
-    conn = connect(settings.db_path)
-    try:
-        _seed_catalog(conn, runtime)
-        # 基线：数据库目录与画布完全一致 → 无任何差异提示。
-        assert runtime_mismatch_issues(conn, runtime) == []
+        tmp_path, monkeypatch, resource, rid, field, canvas_value, catalog_value):
+    catalog = canvas_catalog()
+    rows = managed_jev_rows()
+    if resource == "provider":
+        catalog["providers"][0][field] = catalog_value
+    elif resource in ("jev", "jev_window"):
+        rows[0][field] = catalog_value
+    else:
+        row = next(
+            item for item in catalog["time_periods"] if item["name"] == rid)
+        row[field] = catalog_value
+    instance = _instance(tmp_path, monkeypatch, catalog=catalog, jev_rows=rows)
 
-        _mutate(conn, runtime, resource_kind, field, database_value)
-        issues = runtime_mismatch_issues(conn, runtime)
-        # 只有一个字段被改，提示必须精确到这一条，不多不少。
-        assert len(issues) == 1, [
-            (issue.params["resource_id"], issue.params["field"]) for issue in issues]
-        issue = issues[0]
-        assert issue.code == "runtime_mismatch"
-        assert issue.level == "hint"
-        assert issue.params["resource_kind"] == resource_kind
-        assert issue.params["resource_id"] == resource_id
-        assert issue.params["field"] == field
-        assert issue.params["canvas"] == canvas_value
-        assert issue.params["database"] == database_value
-    finally:
-        conn.close()
+    issues = runtime_mismatch_issues(
+        instance.app.state.catalog, _runtime(instance), rows)
+    # 只有一个字段被改，提示必须精确到这一条，不多不少。
+    assert len(issues) == 1, [
+        (issue.params["resource"], issue.params["id"], issue.params["field"])
+        for issue in issues
+    ]
+    issue = issues[0]
+    assert issue.code == "runtime_mismatch"
+    assert issue.level == "hint"
+    assert issue.params["resource"] == resource
+    assert issue.params["id"] == rid
+    assert issue.params["field"] == field
+    assert issue.params["canvas"] == canvas_value
+    assert issue.params["catalog"] == catalog_value
 
 
-# ── 4. 缺失 JEV 服务 / 模型 → database: null，仍从画布执行 ───────────────
+def test_missing_resources_report_one_locating_hint_each(tmp_path, monkeypatch):
+    instance = _instance(tmp_path, monkeypatch, catalog=None, jev_rows=[])
 
-def test_missing_service_and_model_are_null_drift_hints(json_only):
-    app, client, settings, calls = json_only
-    runtime = _runtime(app)
-    conn = connect(settings.db_path)
-    try:
-        _seed_providers(conn, runtime)   # provider 一致 → 只剩 model/JEV 缺失
-        issues = runtime_mismatch_issues(conn, runtime)
-    finally:
-        conn.close()
-
-    assert _issue_keys([issue for issue in issues
-                        if issue.params["resource_kind"] == "model"]) == {
-        ("model", "fast", "upstream"),
-        ("model", "fast", "provider"),
-        ("model", "fast", "profile"),
+    issues = runtime_mismatch_issues(
+        instance.app.state.catalog, _runtime(instance), [])
+    assert len(issues) == 5
+    assert _issue_keys(issues) == {
+        ("provider", "local", "base_url"),
+        ("jev", "json-jev-service", "id"),
+        ("period", "peak", "name"),
+        ("period", "normal", "name"),
+        ("period", "offpeak", "name"),
     }
-    jev_issues = [issue for issue in issues if issue.params["resource_kind"] == "jev"]
-    assert len(jev_issues) == 9
-    assert all(issue.params["database"] is None for issue in issues)
     assert all(issue.level == "hint" for issue in issues)
+    assert all(issue.params["catalog"] is None for issue in issues)
 
-    response = client.post("/admin/try", json=TRY_BODY)
+
+def test_unreadable_catalog_skips_jev_comparison(tmp_path, monkeypatch):
+    """读不到目录（None）必须跳过 JEV 比较，不能被当成「目录为空」造假 hint。"""
+    instance = _instance(tmp_path, monkeypatch, catalog=canvas_catalog(),
+                         jev_rows=managed_jev_rows())
+    readable = runtime_mismatch_issues(
+        instance.app.state.catalog, _runtime(instance), managed_jev_rows())
+    unreadable = runtime_mismatch_issues(
+        instance.app.state.catalog, _runtime(instance), None)
+    assert unreadable == [], unreadable
+    assert readable == []
+    # 目录确实为空（[]）时才报 jev.id hint。
+    empty = runtime_mismatch_issues(
+        instance.app.state.catalog, _runtime(instance), [])
+    assert [issue.params["resource"] for issue in empty] == ["jev"]
+
+
+def test_provider_base_url_trailing_slash_is_normalized(tmp_path, monkeypatch):
+    catalog = canvas_catalog()
+    catalog["providers"][0]["base_url"] = UPSTREAM_ORIGIN + "/v1/"
+    instance = _instance(tmp_path, monkeypatch, catalog=catalog)
+
+    assert runtime_mismatch_issues(
+        instance.app.state.catalog, _runtime(instance),
+        managed_jev_rows()) == []
+
+
+def test_jev_comparison_ignores_key_env_and_token_id(tmp_path, monkeypatch):
+    """``key_env`` 不再是凭据来源，``token_id`` 只属于目录：两者都不参与比较。"""
+    rows = managed_jev_rows()
+    instance = _instance(tmp_path, monkeypatch, catalog=canvas_catalog(),
+                         jev_rows=rows)
+    rows[0]["token_id"] = 999
+    assert runtime_mismatch_issues(
+        instance.app.state.catalog, _runtime(instance), rows) == []
+    # 目录行里的 key_env（旧文档可能残留）也不参与比较。
+    rows[0]["key_env"] = "OLD_ROUTER_JEV_KEY"
+    assert runtime_mismatch_issues(
+        instance.app.state.catalog, _runtime(instance), rows) == []
+
+
+# ── 4. provider key_env：只是兼容字段，环境变量不再被解析 ────────────────
+
+@pytest.mark.parametrize("present", [True, False])
+def test_provider_key_env_is_never_resolved(tmp_path, monkeypatch, present):
+    """Setting or clearing the declared env var changes nothing at all."""
+    document = _portable_document()
+    document["backends"]["providers"][0]["key_env"] = "ROUTER_UNSET_PROVIDER_KEY"
+    catalog = canvas_catalog()
+    catalog["providers"][0]["key_env"] = "ROUTER_UNSET_PROVIDER_KEY"
+    if present:
+        monkeypatch.setenv("ROUTER_UNSET_PROVIDER_KEY", "sk-peripheral-secret")
+    else:
+        monkeypatch.delenv("ROUTER_UNSET_PROVIDER_KEY", raising=False)
+    instance = _instance(tmp_path, monkeypatch, catalog=catalog, document=document)
+
+    response = instance.client.post("/admin/try", json=TRY_BODY)
     assert response.status_code == 200, response.text
     body = response.json()
+    assert body["warnings"] == []
+    # 执行仍用画布快照。
     assert body["outcome"]["model"] == "fast"
-    assert calls["jev"] and calls["jev"][0]["model"] == "json-jev"
+    assert instance.calls["jev"] and instance.calls["jev"][0]["model"] == "json-jev"
 
 
-# ── 5. 提示不改变执行 ─────────────────────────────────────────────────
+# ── 5. 提示不改变执行 ────────────────────────────────────────────────────
 
-def test_drift_does_not_change_execution(json_only):
-    app, client, settings, calls = json_only
-    drift_response = client.post("/admin/try", json=TRY_BODY)
-    assert drift_response.status_code == 200, drift_response.text
-    drift_body = drift_response.json()
+def test_drift_does_not_change_execution(tmp_path, monkeypatch):
+    drift = _instance(tmp_path / "drift", monkeypatch, catalog=None)
+    drift_body = drift.client.post("/admin/try", json=TRY_BODY).json()
     assert _drift_issues(drift_body), "empty catalog must report drift"
-    assert calls["jev"], "drifted run did not call the canvas JEV"
+    assert drift.calls["jev"], "drifted run did not call the canvas JEV"
 
-    runtime = _runtime(app)
-    conn = connect(settings.db_path)
-    try:
-        _seed_catalog(conn, runtime)
-    finally:
-        conn.close()
-    clean_response = client.post("/admin/try", json=TRY_BODY)
+    clean = _instance(tmp_path / "clean", monkeypatch, catalog=canvas_catalog())
+    clean_response = clean.client.post("/admin/try", json=TRY_BODY)
     assert clean_response.status_code == 200, clean_response.text
     clean_body = clean_response.json()
     assert clean_body["warnings"] == []
@@ -283,285 +334,81 @@ def test_drift_does_not_change_execution(json_only):
     assert drift_body["outcome"]["model"] == clean_body["outcome"]["model"] == "fast"
     assert drift_body["outcome"]["target_id"] == clean_body["outcome"]["target_id"]
     assert drift_body["outcome"]["candidates"] == clean_body["outcome"]["candidates"]
-    assert len(calls["jev"]) == 2
-    assert [call["model"] for call in calls["jev"]] == ["json-jev", "json-jev"]
-    assert calls["jev"][0]["state"] == calls["jev"][1]["state"]
+    assert len(drift.calls["jev"]) == 1
+    assert len(clean.calls["jev"]) == 1
+    assert drift.calls["jev"][0]["model"] == clean.calls["jev"][0]["model"] == "json-jev"
 
 
-# ── 6. 真实密钥永不进入响应 / params / 画布文件 ─────────────────────────
+# ── 6. 真实密钥值永不进入响应 / params / 画布文件 ────────────────────────
 
-def test_secrets_never_leak_into_drift_payloads(json_only):
-    app, client, settings, _calls = json_only
-    runtime = _runtime(app)
-    provider = runtime.backends.providers[0]
-    env_secret = os.environ["JSON_PROVIDER_API_KEY"]
-
-    conn = connect(settings.db_path)
-    try:
-        # 差异 + 已存 Provider 真实密钥：provider 的 api_key 与环境变量同值。
-        # JEV 目录 v7 起没有任何密钥列/参数，真实 JEV Key 只在核心环境里。
-        ProviderRepo(conn).upsert(
-            provider["name"], "http://drifted-provider.test/v1",
-            key_env=provider["key_env"],
-            reasoning_format=provider["reasoning_format"],
-            api_key=env_secret)
-        JevServiceRepo(conn).save(
-            replace(runtime.jev, base_url="http://drifted-jev.test"))
-    finally:
-        conn.close()
-
-    response = client.post("/admin/try", json=TRY_BODY)
+def test_secret_values_never_leak_into_drift_payloads(tmp_path, monkeypatch):
+    instance = _instance(tmp_path, monkeypatch, catalog=None)
+    response = instance.client.post("/admin/try", json=TRY_BODY)
     assert response.status_code == 200, response.text
-    text = response.text
-    assert env_secret not in text
+    assert ENV_SECRET not in response.text
 
     drifts = _drift_issues(response.json())
-    assert drifts, "drifted catalog must produce hints"
+    assert drifts, "empty catalog must produce hints"
     for item in drifts:
         dumped = json.dumps(item, ensure_ascii=False)
-        assert env_secret not in dumped
-        assert "api_key" not in dumped
-        assert "key_present" not in dumped
-        assert "key_source" not in dumped
+        assert ENV_SECRET not in dumped
+        for needle in ("api_key", "authorization", "key_present", "key_source"):
+            assert needle not in dumped
 
-    graph_files = list(Path(settings.graph_dir, "graphs").glob("*.json"))
+    graph_files = list(Path(instance.graph_dir, "graphs").glob("*.json"))
     assert graph_files, "no canvas file was written"
     for path in graph_files:
-        raw = path.read_bytes()
-        assert env_secret.encode() not in raw
+        assert ENV_SECRET.encode() not in path.read_bytes()
+    catalog = (Path(instance.graph_dir) / "jev-services.json").read_bytes()
+    assert ENV_SECRET.encode() not in catalog
+    assert b"api_key" not in catalog
 
 
-# ── 7. 呈现层：params 透出，level 永远是 hint ──────────────────────────
+# ── 7. 呈现层：params 透出，level 永远是 hint；新 hint 双语文案 ──────────
 
 def test_issues_payload_exposes_params_and_drift_is_hint():
     issue = Issue(
         code="runtime_mismatch", level="hint",
         params={
-            "resource_kind": "provider", "resource_id": "local",
-            "field": "base_url",
-            "canvas": "http://canvas.test/v1",
-            "database": None,
+            "resource": "provider", "id": "local", "field": "base_url",
+            "canvas": "http://canvas.test/v1", "catalog": None,
         })
     payload = issues_payload([issue])
     assert len(payload) == 1
     presented = payload[0]
-    # 既有字段保持原样，只新增 params。
     assert presented["code"] == "runtime_mismatch"
     assert presented["level"] == "hint"
     assert presented["node_id"] == ""
     assert presented["edge_id"] == ""
     assert presented["port"] == ""
-    assert presented["zh"] and presented["en"]
     assert "local" in presented["zh"] and "base_url" in presented["zh"]
     assert "local" in presented["en"] and "base_url" in presented["en"]
+    assert "全局 JSON" in presented["zh"]
+    assert "global JSON" in presented["en"]
     assert presented["params"] == {
-        "resource_kind": "provider", "resource_id": "local",
-        "field": "base_url",
-        "canvas": "http://canvas.test/v1",
-        "database": None,
+        "resource": "provider", "id": "local", "field": "base_url",
+        "canvas": "http://canvas.test/v1", "catalog": None,
     }
 
 
-# ── 8. 非 JSON 合规的旧库值：hint 必须归一化，不能把 /admin/try 打成 500 ────
-
-@pytest.mark.parametrize(
-    ("profile_text", "normalized"),
-    [
-        # Python json.loads 接受这三种扩展字面量：旧库/直接写库都能制造非 JSON 值。
-        ('{"tier":"large","domains":NaN}', "NaN"),
-        ('{"tier":"large","domains":Infinity}', "Infinity"),
-        ('{"tier":"large","domains":-Infinity}', "-Infinity"),
-    ],
-)
-def test_non_json_database_profile_does_not_break_try(
-        json_only, profile_text, normalized):
-    app, client, settings, calls = json_only
-    runtime = _runtime(app)
-    provider = runtime.backends.providers[0]
-    env_secret = os.environ["JSON_PROVIDER_API_KEY"]
-    conn = connect(settings.db_path)
-    try:
-        _seed_catalog(conn, runtime)
-        # 目录值与画布完全一致，只把模型 profile 改成非 JSON 值；provider 再存一个
-        # 真实密钥，验证归一化路径不会把密钥带进响应。
-        ProviderRepo(conn).upsert(
-            provider["name"], provider["base_url"],
-            key_env=provider["key_env"],
-            reasoning_format=provider["reasoning_format"],
-            api_key=env_secret)
-        ModelRepo(conn).update("fast", profile=profile_text)
-    finally:
-        conn.close()
-
-    response = client.post("/admin/try", json=TRY_BODY)
-    # 关键判别：不归一化时 FastAPI 的 JSONResponse 在序列化 params.database 时
-    # 抛 ValueError → 500（或在 TestClient 里直接抛出），根本走不到这里。
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["outcome"]["model"] == "fast"
-    assert body["outcome"]["target_id"] == "fast-target"
-    # 执行仍严格来自画布：问题节点调用了画布 JEV，dry-run 不调用模型上游。
-    assert calls["jev"] and calls["jev"][0]["model"] == "json-jev"
-    assert calls["upstream"] == []
-
-    drifts = _drift_issues(body)
-    assert drifts and all(item["level"] == "hint" for item in drifts)
-    domains = [
-        item for item in drifts
-        if item["params"]["resource_id"] == "fast"
-        and item["params"]["field"] == "profile.domains"
-    ]
-    assert len(domains) == 1, domains
-    assert domains[0]["params"]["canvas"] == ["json"]
-    assert domains[0]["params"]["database"] == normalized
-    assert normalized in response.text
-
-    dumped = json.dumps(body, ensure_ascii=False, allow_nan=False)
-    assert env_secret not in dumped
-    for item in drifts:
-        payload = json.dumps(item, ensure_ascii=False)
-        assert env_secret not in payload
-        assert "api_key" not in payload
+def test_issues_payload_renders_jev_key_unavailable_bilingual():
+    """启用校验 fail-closed 的文案：让用户知道是哪个服务的凭据不可用。"""
+    issue = Issue(code="jev_key_unavailable",
+                  params={"service_id": "json-jev-service"})
+    presented = issues_payload([issue])[0]
+    assert presented["code"] == "jev_key_unavailable"
+    assert "json-jev-service" in presented["zh"]
+    assert "json-jev-service" in presented["en"]
+    assert presented["zh"] != "jev_key_unavailable"
+    assert presented["en"] != "jev_key_unavailable"
+    assert presented["zh"] != presented["en"]
+    assert presented["params"] == {"service_id": "json-jev-service"}
 
 
-# ── 9. `_safe_value` / `mismatch` 输出 JSON 安全（单元钉） ──────────────────
+# ── 8. 无 tree_id 的完整草稿：提示引用草稿运行资源，执行严格来自草稿 ────
 
-def test_safe_value_normalizes_to_json_safe_primitives():
-    raw = {
-        "domains": [float("nan"), float("inf"), float("-inf")],
-        "bytes": b"\x00\x01",
-        "tuple": ("a", 1),
-        "ratio": 1.5,
-        "api_key": "sk-canvas-secret",
-        "nested": {"authorization": "Bearer canvas-secret", "value": 1},
-        1: "int-key",
-    }
-    safe = _safe_value(raw)
-
-    encoded = json.dumps(safe, ensure_ascii=False, allow_nan=False)
-    assert safe["domains"] == ["NaN", "Infinity", "-Infinity"]
-    assert safe["bytes"] == str(b"\x00\x01")
-    assert safe["tuple"] == ["a", 1]
-    assert safe["ratio"] == 1.5
-    assert safe["1"] == "int-key"
-    # 脱敏规则保持：嵌套密钥键在归一化前被剔除，敏感值不出现在编码结果里。
-    assert "api_key" not in safe
-    assert safe["nested"] == {"value": 1}
-    assert "canvas-secret" not in encoded
-
-    # 深嵌套不会让归一化递归爆栈（超深部分退化为固定标记）。
-    deep = "leaf"
-    for _ in range(200):
-        deep = [deep]
-    json.dumps(_safe_value(deep), allow_nan=False)
-
-
-def test_mismatch_issue_params_are_json_safe_and_redacted():
-    issue = mismatch(
-        "model", "fast", "profile",
-        {"capability": "canvas", "scores": [float("nan")]},
-        {"domains": [float("inf")], "api_key": "sk-db-secret"})
-    assert issue.code == "runtime_mismatch"
-    assert issue.level == "hint"
-    # 不归一化时 json.dumps(allow_nan=False) 会抛 ValueError，正好钉住修复。
-    encoded = json.dumps(issue.params, ensure_ascii=False, allow_nan=False)
-    assert issue.params["canvas"] == {"capability": "canvas", "scores": ["NaN"]}
-    assert issue.params["database"] == {"domains": ["Infinity"]}
-    assert "sk-db-secret" not in encoded
-    assert "api_key" not in encoded
-
-
-# ── 10. `mismatch()` 字段白名单：密钥路径拒绝，普通字段允许 ────────────────
-
-@pytest.mark.parametrize(
-    ("resource_kind", "field"),
-    [
-        ("provider", "api_key"),
-        ("provider", "authorization"),
-        ("provider", "key_present"),
-        ("provider", "key_source"),
-        ("model", "profile.api_key"),
-        ("model", "profile.reasoning.key_source"),
-        ("jev", "api_key"),
-        ("model", "unknown_field"),
-        ("unknown-kind", "base_url"),
-    ],
-)
-def test_mismatch_rejects_secret_or_unknown_fields(resource_kind, field):
-    with pytest.raises(ValueError):
-        mismatch(resource_kind, "local", field, "canvas-secret", "database-secret")
-
-
-@pytest.mark.parametrize(
-    ("resource_kind", "field"),
-    [
-        ("provider", "base_url"),
-        ("provider", "key_env"),
-        ("provider", "reasoning_format"),
-        ("model", "upstream"),
-        ("model", "provider"),
-        ("model", "profile"),
-        ("model", "profile.capability"),
-        ("model", "profile.reasoning.efforts.high"),
-        ("jev", "instructions"),
-        ("jev", "state_template"),
-        ("jev", "input_tokens"),
-        ("jev", "context_tokens"),
-    ],
-)
-def test_mismatch_allows_whitelisted_non_secret_fields(resource_kind, field):
-    issue = mismatch(resource_kind, "id-1", field, "canvas-value", None)
-    assert issue.params["field"] == field
-    assert issue.params["canvas"] == "canvas-value"
-    assert issue.params["database"] is None
-
-
-def test_mismatch_never_places_sensitive_values_in_params():
-    issue = mismatch(
-        "model", "fast", "profile",
-        {"capability": "ok", "api_key": "sk-canvas-secret",
-         "nested": {"authorization": "Bearer canvas-secret", "value": 1}},
-        {"key_source": "env", "key_present": True, "domains": [float("nan")]})
-    dumped = json.dumps(issue.params, ensure_ascii=False, allow_nan=False)
-    for needle in ("sk-canvas-secret", "Bearer canvas-secret",
-                   "api_key", "authorization", "key_present", "key_source"):
-        assert needle not in dumped
-    assert issue.params["canvas"] == {"capability": "ok", "nested": {"value": 1}}
-    assert issue.params["database"] == {"domains": ["NaN"]}
-
-
-# ── 11. 意外比较异常：只跳过该段 hint，/admin/try 仍 200 且执行不变 ──────────
-
-def test_unexpected_comparison_error_skips_only_that_section(
-        json_only, monkeypatch, caplog):
-    _app, client, _settings, _calls = json_only
-
-    def boom(conn, runtime):
-        raise RuntimeError("corrupt comparison")
-
-    monkeypatch.setattr(consistency, "_model_issues", boom)
-    caplog.set_level(logging.WARNING, logger="router.control.consistency")
-    for _ in range(2):
-        response = client.post("/admin/try", json=TRY_BODY)
-        assert response.status_code == 200, response.text
-        body = response.json()
-        # 坏掉的分段被跳过，其余分段照常提示；执行仍来自画布。
-        assert {item["params"]["resource_kind"]
-                for item in _drift_issues(body)} == {"provider", "jev"}
-        assert body["outcome"]["model"] == "fast"
-        assert body["outcome"]["target_id"] == "fast-target"
-
-    failures = [
-        record for record in caplog.records
-        if "failed; skipping its hints" in record.getMessage()
-    ]
-    assert len(failures) == 1, "同一比较分段只应告警一次"
-
-
-# ── 12. 无 tree_id 的完整草稿：提示引用草稿运行资源，执行严格来自草稿 ────────
-
-def test_full_draft_without_tree_id_reports_draft_runtime_drift(json_only):
-    _app, client, _settings, calls = json_only
+def test_full_draft_without_tree_id_reports_draft_runtime_drift(tmp_path, monkeypatch):
+    instance = _instance(tmp_path, monkeypatch, catalog=None)
     document = portable_tree_dict("portable", root=self_contained_root())
     # 不传 tree_id，也不依赖已存画布：四个运行字段完整给出（自包含草稿）。
     body = {
@@ -574,50 +421,41 @@ def test_full_draft_without_tree_id_reports_draft_runtime_drift(json_only):
         "time_periods": document["time_periods"],
         "text": "帮我分析这段复杂代码",
         "now": "2026-11-20T10:00:00+08:00",
+        "request_facts": {"has_tool_history": False},
     }
-    response = client.post("/admin/try", json=body)
+    response = instance.client.post("/admin/try", json=body)
     assert response.status_code == 200, response.text
     payload = response.json()
 
     assert payload["draft"] is True
     assert payload["tree_id"] == "draft"
     drifts = _drift_issues(payload)
-    assert drifts and all(item["level"] == "hint" for item in drifts)
-    # 空数据库：草稿声明的三个运行资源全部以 database: null 报告。
-    assert {item["params"]["resource_id"] for item in drifts} == {
-        "local", "fast", "json-jev-service"}
-    assert all(item["params"]["database"] is None for item in drifts)
+    assert len(drifts) == 4
+    assert {
+        (item["params"]["resource"], item["params"]["id"], item["params"]["field"])
+        for item in drifts
+    } == {
+        ("provider", "local", "base_url"),
+        ("period", "peak", "name"),
+        ("period", "normal", "name"),
+        ("period", "offpeak", "name"),
+    }
+    assert all(item["params"]["catalog"] is None for item in drifts)
+    assert all(item["level"] == "hint" for item in drifts)
 
     # 执行严格来自草稿：模型/JEV/目标都使用草稿运行字段，dry-run 不调用上游。
     assert payload["outcome"]["model"] == "fast"
     assert payload["outcome"]["target_id"] == "fast-target"
-    assert calls["jev"] and calls["jev"][0]["model"] == "json-jev"
-    assert calls["upstream"] == []
+    assert instance.calls["jev"] and instance.calls["jev"][0]["model"] == "json-jev"
+    assert instance.calls["upstream"] == []
 
 
-# ── 13. 多叶子 profile 差异：每条叶子都要独立提示 ──────────────────────────
+# ── 9. 目录里没有该服务：试算 fail closed ────────────────────────────────
 
-def test_multi_leaf_profile_mutation_reports_every_leaf(json_only):
-    app, _client, settings, _calls = json_only
-    runtime = _runtime(app)
-    conn = connect(settings.db_path)
-    try:
-        _seed_catalog(conn, runtime)
-        assert runtime_mismatch_issues(conn, runtime) == []
-        row = ModelRepo(conn).get("fast")
-        profile = json.loads(row["profile"])
-        # 同时改两个不同层级的叶子：capability 与 reasoning.efforts.high。
-        profile["capability"] = "数据库能力"
-        profile["reasoning"]["efforts"]["high"] = "数据库-high"
-        ModelRepo(conn).update(
-            "fast", profile=json.dumps(profile, ensure_ascii=False))
-        issues = runtime_mismatch_issues(conn, runtime)
-    finally:
-        conn.close()
-
-    assert {(issue.params["field"], issue.params["canvas"],
-             issue.params["database"]) for issue in issues} == {
-        ("profile.capability", "来自 JSON 的能力", "数据库能力"),
-        ("profile.reasoning.efforts.high", "high", "数据库-high"),
-    }
-    assert all(issue.level == "hint" for issue in issues)
+def test_try_fails_closed_when_the_jev_service_is_not_in_the_catalog(
+        tmp_path, monkeypatch):
+    instance = _instance(tmp_path, monkeypatch, catalog=None, jev_rows=[])
+    response = instance.client.post("/admin/try", json=TRY_BODY)
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == "unknown_jev_service"
+    assert instance.calls["jev"] == []
