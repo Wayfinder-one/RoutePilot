@@ -2,7 +2,8 @@
 scripts/
 package.json
 package-lock.json
-docs/
+docs/*
+!docs/superpowers/
 .workbuddy/
 .superpowers/
 .kimi-code/
