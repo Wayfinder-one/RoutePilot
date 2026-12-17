@@ -20,6 +20,8 @@ Everything here is a projection of the store's recent window:
 * ``GET /admin/requests/{id}/replay`` returns ``tree``/``trace``/``request`` all
   read from the same stored event;
 * ``GET /admin/overview`` counts the retained window events only;
+* ``GET /admin/changes`` keeps reading the peripheral change repository (it is
+  the open-source audit ledger, spec §4.3.2/§4.3.4 — not a decision log);
 * ``POST /admin/requests/export`` exports canonical VictoriaLogs NDJSON lines
   from one retained-window snapshot at the configured detail level;
   selection/eviction never triggers readback.
@@ -42,12 +44,14 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
 from datetime import datetime, timezone
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from router.api.deps import get_conn
 from router.api.request_presenter import present_record, stage_summary
 from router.decision_events import (
     DecisionEventTooLarge,
@@ -58,6 +62,7 @@ from router.decision_events import (
 )
 from router.decision_log_limits import MAX_CACHE_LIMIT, MAX_DECISION_EVENT_BYTES
 from router.decision_log_store_victoria import encode_victoria_event
+from router.store.repositories import ChangeRepo
 
 router = APIRouter()
 #: 内核 → 外围的事件接收口；由外围应用单独挂载到 ``/internal/v1``（不在 /admin 管理面，也不做身份校验）。
@@ -234,6 +239,13 @@ async def request_replay(request_id: str, request: Request):
 async def request_stats(request: Request):
     snapshot = await request.app.state.decision_logs.snapshot()
     return snapshot.stats()
+
+
+#: 开源保留（spec §4.3.2/§4.3.4）：``changes`` 审计账本的读侧。它不属于决策日志
+#: （决策日志只读内存窗口），而是 Peripheral SQLite 的目录/用户/JEV 代理写审计。
+@router.get("/changes")
+def get_changes(limit: int = 50, conn: sqlite3.Connection = Depends(get_conn)):
+    return {"changes": ChangeRepo(conn).list(limit)}
 
 
 @router.get("/overview")

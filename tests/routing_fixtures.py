@@ -584,9 +584,12 @@ def split_app(base=None, *, kernel=None, settings=None, transport=None,
     settings = settings if settings is not None else test_settings(base)
     if core_transport is None:
         if graph_dir is None:
-            if base is None:
-                raise TypeError("split_app needs `base` or `graph_dir`")
-            graph_dir = default_graph_dir(base)
+            if base is not None:
+                graph_dir = default_graph_dir(base)
+            else:
+                # 基线契约：显式 ``settings`` 自带图目录（test_settings 落在
+                # tmp_path 下），无需再传 base/graph_dir。
+                graph_dir = settings.graph_dir
         core_transport = core_app_for(graph_dir=graph_dir, app=kernel)
     # Mirror the production wiring: the public console app and the internal
     # event receiver are two apps sharing one decision-log store.
@@ -617,9 +620,11 @@ def split_app_for(base=None, *, settings=None, transport=None,
     """
     settings = settings if settings is not None else test_settings(base)
     if graph_dir is None:
-        if base is None:
-            raise TypeError("split_app_for needs `base` or `graph_dir`")
-        graph_dir = default_graph_dir(base)
+        if base is not None:
+            graph_dir = default_graph_dir(base)
+        else:
+            # 基线契约：显式 ``settings`` 自带图目录（与 ``split_app`` 一致）。
+            graph_dir = settings.graph_dir
     kernel = core_app(graph_dir=graph_dir, transport=kernel_transport)
     return split_app(
         settings=settings, kernel=kernel, transport=transport,

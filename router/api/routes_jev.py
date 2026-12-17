@@ -11,20 +11,30 @@ Console 保持**无持久状态**：目录只存在于 Core PVC，这里每个�
 * 模型不在该 Key 的 ``systemone`` 集合 → 422 ``jev_model_not_allowed``；
 * 不要求 ``auto`` 权限，也不把子 KEY 映射到主 KEY：用实际选中的那份凭据。
 
-浏览器 ``Authorization`` 永不转发：管理面鉴权在 ingress/集群层。
+管理角色门（admin/viewer）由 ``create_app`` 的 ``/admin`` 中间件统一执行：
+viewer 的目录写/删/试连一律 403，到不了 Core。Core 提交成功的目录写同时落一条
+外围 ``changes`` 审计行（开源保留，spec §4.3.4；best-effort，绝不影响已提交的
+写入）：只记 action/id/model/token_id/changed_fields/synced_trees 这些非密钥
+事实，**绝不**把 token-factory 管理 token 或任何明文 Key 写进审计。
+
+浏览器 ``Authorization`` 永不转发给 Core（Core 只信集群边界）；``/admin/jev*``
+的会话/角色门在外围 ``/admin`` 中间件（见上），代理本身不再做第二套鉴权。
 """
 from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from router.api.deps import get_conn
 from router.api.issue_presenter import issues_payload
 from router.api.root_token_guard import guard_jev_service
 from router.routing.graph.validate import Issue
+from router.store.repositories import ChangeRepo, now_iso
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -40,21 +50,47 @@ async def _payload(request: Request):
         raise HTTPException(400, detail="invalid_json") from None
 
 
-def _issues_response(issues: list[Issue], status: int = 422) -> JSONResponse:
-    return JSONResponse(status_code=status, content={"detail": issues_payload(issues)})
+async def _forward(request: Request, method: str, path: str, payload=None, *,
+                   conn: sqlite3.Connection | None = None, audit=None):
+    """原样转发到 Core；非对象回包包在 ``detail`` 下，传输失败统一 503。
 
-
-async def _forward(request: Request, method: str, path: str, payload=None):
-    """原样转发到 Core；非对象回包包在 ``detail`` 下，传输失败统一 503。"""
+    ``audit`` 非空且 Core 返回 2xx 时，把 ``audit(payload, body)`` 给出的
+    ``(action, detail)`` 写成一条外围 ``changes`` 行（kind ``jev``）。
+    """
     try:
         status, body = await request.app.state.core.admin_json(method, path, payload)
     except httpx.HTTPError:
         logger.exception("kernel JEV catalog request failed: %s %s", method, path)
         return JSONResponse(
             status_code=503, content={"detail": {"code": "core_unavailable"}})
+    if audit is not None and 200 <= status < 300:
+        action, detail = audit(payload, body)
+        _record_audit(conn, action, detail)
     if not isinstance(body, dict):
         body = {"detail": body}
     return JSONResponse(status_code=status, content=body)
+
+
+def _record_audit(conn: sqlite3.Connection | None, action: str, detail: dict) -> None:
+    """Append one peripheral ``changes`` row (kind ``jev``), best-effort.
+
+    The kernel already committed the catalog write: an audit failure must never
+    turn the proxied write into an error (same policy as the graph proxy's
+    ``_record_audit``).  Callers pass non-secret facts only — never the
+    token-factory admin token and never a plaintext service key.
+    """
+    if conn is None:
+        return
+    try:
+        ChangeRepo(conn).record(now_iso(), "jev", {"action": action, **detail})
+    except Exception:  # noqa: BLE001 - best-effort audit, never fail the write
+        logger.exception(
+            "proxied JEV change committed but peripheral audit write failed: %s",
+            action)
+
+
+def _issues_response(issues: list[Issue], status: int = 422) -> JSONResponse:
+    return JSONResponse(status_code=status, content={"detail": issues_payload(issues)})
 
 
 def _service_body(payload) -> dict | None:
@@ -63,6 +99,43 @@ def _service_body(payload) -> dict | None:
         return None
     service = payload.get("service")
     return service if isinstance(service, dict) else None
+
+
+def _committed_service(payload, body) -> dict:
+    """Core 写响应里的服务条目（删除响应为 ``None``）；缺省回退请求体。"""
+    service = body.get("service") if isinstance(body, dict) else None
+    if isinstance(service, dict):
+        return service
+    requested = _service_body(payload)
+    return requested if requested is not None else {}
+
+
+def _synced_trees(body) -> list:
+    """Core 响应里实际同步改写的图 id（新增/删除恒为空列表）。"""
+    updated = body.get("updated_trees") if isinstance(body, dict) else None
+    return list(updated) if isinstance(updated, list) else []
+
+
+def _audit_create(payload, body):
+    service = _committed_service(payload, body)
+    return "create", {
+        "id": service.get("id", ""),
+        "model": service.get("model", ""),
+        "token_id": service.get("token_id"),
+        "synced_trees": _synced_trees(body),
+    }
+
+
+def _audit_update(payload, body):
+    service = _committed_service(payload, body)
+    changed = body.get("changed_fields") if isinstance(body, dict) else None
+    return "update", {
+        "id": service.get("id", ""),
+        "model": service.get("model", ""),
+        "token_id": service.get("token_id"),
+        "changed_fields": list(changed) if isinstance(changed, list) else [],
+        "synced_trees": _synced_trees(body),
+    }
 
 
 @router.get("/jev")
@@ -79,16 +152,20 @@ async def jev_impact(service_id: str, request: Request):
 
 
 @router.post("/jev", status_code=201)
-async def create_jev(request: Request):
+async def create_jev(request: Request,
+                     conn: sqlite3.Connection = Depends(get_conn)):
     payload = await _payload(request)
     guard = await guard_jev_service(request, _service_body(payload))
     if guard is not None:
         return guard
-    return await _forward(request, "POST", "/jev-services", payload)
+    return await _forward(
+        request, "POST", "/jev-services", payload, conn=conn,
+        audit=_audit_create)
 
 
 @router.put("/jev/{service_id}")
-async def update_jev(service_id: str, request: Request):
+async def update_jev(service_id: str, request: Request,
+                     conn: sqlite3.Connection = Depends(get_conn)):
     from urllib.parse import quote
 
     payload = await _payload(request)
@@ -100,17 +177,22 @@ async def update_jev(service_id: str, request: Request):
     if guard is not None:
         return guard
     return await _forward(
-        request, "PUT", "/jev-services/" + quote(service_id, safe=""), payload)
+        request, "PUT", "/jev-services/" + quote(service_id, safe=""), payload,
+        conn=conn, audit=_audit_update)
 
 
 @router.delete("/jev/{service_id}")
-async def delete_jev(service_id: str, request: Request):
+async def delete_jev(service_id: str, request: Request,
+                     conn: sqlite3.Connection = Depends(get_conn)):
     """删除只做转发：Core 才是引用保护的判定方（不需要模型拉取）。"""
     from urllib.parse import quote
 
     payload = await _payload(request)
     return await _forward(
-        request, "DELETE", "/jev-services/" + quote(service_id, safe=""), payload)
+        request, "DELETE", "/jev-services/" + quote(service_id, safe=""), payload,
+        conn=conn,
+        audit=lambda payload, body: (
+            "delete", {"id": service_id, "synced_trees": _synced_trees(body)}))
 
 
 @router.post("/jev/test")

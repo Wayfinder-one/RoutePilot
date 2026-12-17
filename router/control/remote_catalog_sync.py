@@ -1,7 +1,10 @@
 """跨服务目录写：SQLite 单写事务 + 内核条件图批次的原子补偿。
 
-生产拓扑下目录（模型 / provider / JEV）在 SQLite，画布 JSON 在内核；一笔目录写
-不再拥有「本地单事务」覆盖两侧。本服务实现设计 §6.2 的提交顺序：
+生产拓扑下目录（模型 / provider）在 SQLite，画布 JSON 在内核；一笔目录写
+不再拥有「本地单事务」覆盖两侧。JEV 不在此列（Task 8 / schema v8）：JEV 目录
+只存在于 Core 托管仓储，写路径是 ``/admin/jev*`` → Core ``/internal/v1/
+jev-services*`` 的显式代理，不再经过这里的 SQLite 补偿。本服务实现设计 §6.2
+的提交顺序：
 
 1. 先在 SQLite 写事务里执行 ``recheck``（事务内、写目录行之前重算最新引用）、
    严格校验每份候选画布，再执行 ``db_write``；随后把一份条件批次交给内核：每份候选画布携带它在影响预览/扫描
@@ -190,7 +193,7 @@ async def _run_recheck(recheck, conn) -> None:
 
 
 class RemoteCatalogSyncService:
-    """目录写 + 内核画布批次 + SQLite 失败补偿（模型 / provider / JEV 共用）。"""
+    """目录写 + 内核画布批次 + SQLite 失败补偿（模型 / provider 共用）。"""
 
     def __init__(self, conn, client):
         self.conn = conn

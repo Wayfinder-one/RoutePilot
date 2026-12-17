@@ -474,10 +474,17 @@ def test_overview_only_counts_the_retained_events(tmp_path):
     assert stats["ring_limit"] == 20
 
 
-def test_changes_endpoint_is_gone(tmp_path):
-    """审计存储随 SQLite 一起删除：``/admin/changes`` 不再存在（404）。"""
+def test_changes_endpoint_reads_the_peripheral_audit_ledger(tmp_path):
+    """开源保留（spec §4.3.2/§4.3.4）：``/admin/changes`` 读 SQLite 审计账本。
+
+    企业版没有 SQLite、也就没有这个端点；但合并后的开源外围必须保留审计读侧
+    （基线 README 的公开 API 表与 test_admin_models 的审计断言都依赖它）。
+    决策日志（/admin/requests/*）只读内存窗口，与本端点互不相干。
+    """
     _, _, public_client, _ = _clients(tmp_path)
-    assert public_client.get("/admin/changes").status_code == 404
+    response = public_client.get("/admin/changes")
+    assert response.status_code == 200, response.text
+    assert isinstance(response.json()["changes"], list)
 
 
 def test_receiver_is_isolated_on_the_internal_listener(tmp_path):

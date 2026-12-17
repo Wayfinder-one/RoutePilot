@@ -53,7 +53,8 @@ def test_time_periods_validate_and_roundtrip(conn):
 def test_model_references_finds_every_target_in_saved_trees(conn, tmp_path):
     repo = RoutingTreeRepo(tmp_path / "routing-graph")
     repo.initialize()
-    raw = tree_dict(root=pool_graph(("fast", "strong-a")))
+    # v7：target 最多一个模型；引用检测按单模型 target 验证。
+    raw = tree_dict(root=pool_graph(("strong-a",)))
     saved = repo.create(tree_from_dict(raw))
     refs = model_references(repo.list(), "strong-a")
     assert refs == [{"tree_id": "main", "tree_revision": saved.tree_revision, "node_id": "pool", "via": "target"}]

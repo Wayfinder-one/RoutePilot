@@ -1,13 +1,17 @@
 """Peripheral SQLite schema.
 
 v7 removed the SQLite decision-log tables (``request_logs``/``graph_snapshots``/
-``request_snapshots``) and the JEV ``api_key`` column: the peripheral keeps only
-the recent decision events in memory, and the kernel reads the JEV key from its
-environment variable.  Fresh installs create the v7 schema directly.  Existing
-installations are upgraded in place through the continuous sequential chain
-v1→v2→…→v6 followed by the destructive v6→v7 cleanup, so an old database never
-has to be reset.  Historical decision logs are not migrated anywhere (design §9)
-and the stored JEV key is discarded.
+``request_snapshots``) and the JEV ``api_key`` column.  v8 removes the JEV
+dual source of truth entirely: the ``jev_services`` catalog and the persistent
+``breaker`` table are dropped — JEV administration lives in the kernel's
+managed catalog (``/internal/v1/jev-services*``) and keys resolve only through
+token-factory, so the peripheral keeps neither JEV rows nor breaker state.
+Fresh installs create the v8 schema directly.  Existing installations are
+upgraded in place through the continuous sequential chain v1→v2→…→v7→v8, so an
+old database never has to be reset.  Historical decision logs are not migrated
+anywhere (design §9); the stored JEV key was discarded at v7 and the retired
+tables are dropped at v8 (design §7.2: only after the offline SQLite→Core JEV
+migration produced the new catalog).
 """
 from __future__ import annotations
 
@@ -22,8 +26,9 @@ from router.jev.window import (
     MIN_INPUT_TOKENS,
 )
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
+#: 重建历史 ``jev_services`` 用的 v7 模板（仅 v6→v7 升级步骤引用）。
 _JEV_SERVICES_TEMPLATE = """
     CREATE TABLE {table} (
         id TEXT PRIMARY KEY,
@@ -38,9 +43,6 @@ _JEV_SERVICES_TEMPLATE = """
         updated_at TEXT NOT NULL
     )
     """
-
-# v7：多 JEV 服务目录的非密钥字段。密钥只由内核环境变量读取，不进入数据库。
-JEV_SERVICES_DDL = _JEV_SERVICES_TEMPLATE.format(table="jev_services")
 
 #: 重建 ``jev_services`` 时显式复制的非密钥列（绝不含旧 ``api_key``）。
 JEV_SERVICES_COLUMNS = (
@@ -77,7 +79,6 @@ SCHEMA = (
         end TEXT NOT NULL
     )
     """,
-    JEV_SERVICES_DDL,
     """
     CREATE TABLE changes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -115,19 +116,12 @@ SCHEMA = (
     """
     CREATE INDEX idx_user_sessions_exp ON user_sessions(expires_at)
     """,
-    """
-    CREATE TABLE breaker (
-        model TEXT PRIMARY KEY,
-        failures INTEGER NOT NULL DEFAULT 0,
-        opened_at REAL
-    )
-    """,
 )
 
 # --------------------------------------------------------------------------- #
-# Historical (v1–v6) DDL, kept only so existing databases can be upgraded in
-# place.  A fresh install never creates these tables; they are dropped by the
-# v6→v7 cleanup step.
+# Historical (v1–v7) DDL, kept only so existing databases can be upgraded in
+# place.  A fresh install never creates these tables; the decision-log tables
+# are dropped by the v6→v7 cleanup and ``jev_services`` by the v7→v8 cleanup.
 # --------------------------------------------------------------------------- #
 
 # v5：请求图快照。图按内容 SHA-256 去重，trace 单独按请求 ID 保存；
@@ -302,7 +296,7 @@ def _clamped_legacy_window(
 
     旧运行时在读路径上容忍越界值（按 MIN/MAX 收口并保证 input <= context）；
     v6 的 ``JevService`` 对每一行严格校验。若迁移直接落库越界值，旧表被删后
-    ``JevServiceRepo.list()`` 会永久 ValueError，所以这里用与旧读路径相同的
+    旧 JEV 读路径会永久 ValueError，所以这里用与旧读路径相同的
     收口规则先规范化。
     """
     context_tokens = min(
@@ -356,10 +350,11 @@ def _upgrade_v5_to_v6(conn: sqlite3.Connection) -> None:
 def _upgrade_v6_to_v7(conn: sqlite3.Connection) -> None:
     """Drop the SQLite decision logs and rebuild ``jev_services`` without a key.
 
-    Destructive by design (design §9): historical decision logs/snapshots are not
-    migrated anywhere, and the stored JEV key is discarded — deployers set the
-    kernel's ``ROUTER_JEV_API_KEY`` explicitly.  Only the explicit non-secret
-    columns are copied, so no old key value can survive the rebuild.
+    Destructive by design (design §9): historical decision logs/snapshots are
+    not migrated anywhere, and the stored JEV key is discarded.  Only the
+    explicit non-secret columns are copied, so no old key value can survive the
+    rebuild.  (The rebuilt table itself is retired again by v7→v8: JEV keys now
+    resolve only through the kernel catalog's token-factory ``token_id``.)
     """
     conn.execute("DROP INDEX IF EXISTS idx_request_logs_ts")
     conn.execute("DROP INDEX IF EXISTS idx_request_snapshots_graph")
@@ -372,7 +367,28 @@ def _upgrade_v6_to_v7(conn: sqlite3.Connection) -> None:
             f"INSERT INTO jev_services_v7 ({columns}) SELECT {columns} FROM jev_services")
         conn.execute("DROP TABLE jev_services")
         conn.execute("ALTER TABLE jev_services_v7 RENAME TO jev_services")
-    conn.execute("INSERT INTO schema_migrations VALUES (?)", (SCHEMA_VERSION,))
+    # 字面量版本行：本步骤永远记 7，不随后续 SCHEMA_VERSION 漂移。
+    conn.execute("INSERT INTO schema_migrations VALUES (?)", (7,))
+
+
+# --------------------------------------------------------------------------- #
+# Destructive v7 → v8 cleanup: the JEV dual source of truth is gone
+# --------------------------------------------------------------------------- #
+def _upgrade_v7_to_v8(conn: sqlite3.Connection) -> None:
+    """Drop the retired ``jev_services`` catalog and persistent ``breaker``.
+
+    JEV administration is kernel-managed (``/internal/v1/jev-services*`` →
+    ``jev-services.json``; keys only via token-factory ``token_id``) and the
+    execution breaker is in-process only, so neither table has a reader left.
+    Everything else — accounts, Provider/Model catalog, time periods, audit
+    ledger — is preserved untouched (design §7.2/§4.3).  Run only after the
+    offline ``scripts/migrate_sqlite_jev_to_core.py`` migration produced the
+    new Core catalog; the old rows (including any legacy key column) are
+    discarded here, never copied forward.
+    """
+    conn.execute("DROP TABLE IF EXISTS jev_services")
+    conn.execute("DROP TABLE IF EXISTS breaker")
+    conn.execute("INSERT INTO schema_migrations VALUES (?)", (8,))
 
 
 #: One entry per historical step: target version → (function, tables that must
@@ -387,6 +403,8 @@ _UPGRADE_STEPS = {
     4: (_upgrade_v3_to_v4, {"request_logs", "settings"}, False),
     5: (_upgrade_v4_to_v5, {"request_logs"}, False),
     6: (_upgrade_v5_to_v6, set(), False),
+    7: (_upgrade_v6_to_v7, {"jev_services"}, False),
+    8: (_upgrade_v7_to_v8, set(), False),
 }
 
 
@@ -420,9 +438,10 @@ def migrate(conn: sqlite3.Connection) -> None:
             raise RuntimeError("unsupported database contents; use a new database")
         _in_transaction(conn, lambda: _create_current_schema(conn))
         return
-    # Continuous chain: v(applied)→…→v6 one transaction (and one
-    # ``schema_migrations`` row) per step, then the destructive v6→v7 cleanup.
-    for version in range(applied + 1, SCHEMA_VERSION):
+    # Continuous chain: v(applied)→…→v8, one transaction (and one
+    # ``schema_migrations`` row) per step; the destructive cleanups (v6→v7,
+    # v7→v8) are ordinary registered steps, never a special case after the loop.
+    for version in range(applied + 1, SCHEMA_VERSION + 1):
         step, required, reject_legacy_trees = _UPGRADE_STEPS[version]
         if not required <= tables:
             raise RuntimeError("unsupported database contents; use a new database")
@@ -430,6 +449,3 @@ def migrate(conn: sqlite3.Connection) -> None:
             _reject_legacy_routing_trees(conn)
         _in_transaction(conn, lambda step=step: step(conn))
         tables = _table_names(conn)
-    if "jev_services" not in tables:
-        raise RuntimeError("unsupported database contents; use a new database")
-    _in_transaction(conn, lambda: _upgrade_v6_to_v7(conn))

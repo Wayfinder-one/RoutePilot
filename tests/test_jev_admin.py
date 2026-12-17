@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -448,3 +450,113 @@ def test_enable_without_a_jev_declaration_needs_no_token_factory(tmp_path):
     assert created.status_code == 201, created.text
     enabled = client.post("/admin/trees/guarded/enable")
     assert enabled.status_code == 200, enabled.text
+
+
+# --------------------------------------------------------------------------- #
+# 外围审计与角色门（spec §4.3.4）：代理写成功后记录 changes，绝不落密钥
+# --------------------------------------------------------------------------- #
+def _jev_audit(app) -> list[dict]:
+    """外围 SQLite ``changes`` 里 kind=jev 的审计行（最新在前）。"""
+    from router.store.db import connect as db_connect
+    from router.store.repositories import ChangeRepo
+    conn = db_connect(app.state.settings.db_path)
+    try:
+        return [row for row in ChangeRepo(conn).list(limit=200)
+                if row["kind"] == "jev"]
+    finally:
+        conn.close()
+
+
+def test_successful_jev_writes_are_audited_without_secrets(tmp_path):
+    client, app = make_jev_admin_client(
+        tmp_path, tokens=[_token(2)], models_by_token={2: [
+            _model("d1-2b", ["systemone"])]})
+    assert _jev_audit(app) == []
+
+    revision = client.get("/admin/jev").json()["revision"]
+    created = client.post("/admin/jev", json={
+        "service": service_body(), "base_revision": revision})
+    assert created.status_code == 201, created.text
+
+    rows = _jev_audit(app)
+    assert len(rows) == 1
+    detail = rows[0]["detail"]
+    assert detail["action"] == "create"
+    assert detail["id"] == "jev-a"
+    assert detail["model"] == "d1-2b"
+    assert detail["token_id"] == 2
+    assert detail["synced_trees"] == []
+    # 审计只记非密钥事实：token-factory 管理 token 与明文 Key 绝不落库。
+    text = json.dumps(detail, ensure_ascii=False)
+    assert "sk-live" not in text
+    assert "admin-secret" not in text
+
+    updated = client.put("/admin/jev/jev-a", json={
+        "service": service_body(timeout_seconds=20),
+        "base_revision": created.json()["revision"]})
+    assert updated.status_code == 200, updated.text
+    rows = _jev_audit(app)
+    assert len(rows) == 2
+    update_detail = rows[0]["detail"]
+    assert update_detail["action"] == "update"
+    assert update_detail["id"] == "jev-a"
+    assert "timeout_seconds" in update_detail["changed_fields"]
+    assert "sk-live" not in json.dumps(update_detail, ensure_ascii=False)
+
+    deleted = client.request("DELETE", "/admin/jev/jev-a", json={
+        "base_revision": updated.json()["revision"]})
+    assert deleted.status_code == 200, deleted.text
+    rows = _jev_audit(app)
+    assert len(rows) == 3
+    assert rows[0]["detail"]["action"] == "delete"
+    assert rows[0]["detail"]["id"] == "jev-a"
+
+
+def test_failed_jev_writes_do_not_audit(tmp_path):
+    """422/409/503 的失败写不产生审计行：目录没变就没有「变更」可记。"""
+    client, app = make_jev_admin_client(
+        tmp_path, tokens=[_token(2)], models_by_token={2: [
+            _model("d1-2b", ["systemone"])]})
+    revision = client.get("/admin/jev").json()["revision"]
+    rejected = client.post("/admin/jev", json={
+        "service": service_body(instructions="legacy prompt"),
+        "base_revision": revision})
+    assert rejected.status_code == 422, rejected.text
+    assert _jev_audit(app) == []
+
+    created = client.post("/admin/jev", json={
+        "service": service_body(), "base_revision": revision})
+    assert created.status_code == 201, created.text
+    audit_before = len(_jev_audit(app))
+    stale = client.put("/admin/jev/jev-a", json={
+        "service": service_body(), "base_revision": "stale-revision"})
+    assert stale.status_code == 409, stale.text
+    assert len(_jev_audit(app)) == audit_before
+
+
+def test_viewer_can_read_but_not_write_jev_catalog(tmp_path):
+    """viewer 角色门在代理之前生效：读目录可以，写/删一律 403。"""
+    client, app = make_jev_admin_client(
+        tmp_path, tokens=[_token(2)], models_by_token={2: [
+            _model("d1-2b", ["systemone"])]})
+    created_user = client.post("/admin/users", json={
+        "email": "viewer@test.com", "password": "password-1",
+        "role": "viewer"})
+    assert created_user.status_code == 201, created_user.text
+    login = client.post("/admin/login", json={
+        "email": "viewer@test.com", "password": "password-1"})
+    assert login.status_code == 200, login.text
+    viewer = TestClient(app)
+    viewer.headers["Authorization"] = f"Bearer {login.json()['token']}"
+
+    assert viewer.get("/admin/jev").status_code == 200
+    body = {"service": service_body(), "base_revision": ""}
+    assert viewer.post("/admin/jev", json=body).status_code == 403
+    assert viewer.put("/admin/jev/jev-a", json=body).status_code == 403
+    assert viewer.request(
+        "DELETE", "/admin/jev/jev-a", json=body).status_code == 403
+    assert viewer.post("/admin/jev/test", json={
+        "service": service_body(), "text": "probe"}).status_code == 403
+    # 被拒绝的写不留下任何目录或审计副作用。
+    assert client.get("/admin/jev").json()["services"] == []
+    assert _jev_audit(app) == []

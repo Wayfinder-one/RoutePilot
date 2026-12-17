@@ -685,7 +685,7 @@ def test_refused_stale_admin_leaves_a_v6_database_untouched(tmp_path):
 
 
 def test_authorized_force_reset_still_migrates_a_v6_database(tmp_path):
-    """Important 1 正向对照：显式授权后 v6→v7 照常完成并重置旧默认口令。"""
+    """Important 1 正向对照：显式授权后 v6→v8 照常完成并重置旧默认口令。"""
     db_path = _build_v6_with_stale_admin(
         tmp_path, DEFAULT_ADMIN_PASSWORD, name="v6-reset.db")
     settings = test_settings(
@@ -696,14 +696,14 @@ def test_authorized_force_reset_still_migrates_a_v6_database(tmp_path):
     conn = sqlite3.connect(db_path)
     try:
         assert conn.execute(
-            "SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 7
+            "SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 8
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         assert not ({"request_logs", "graph_snapshots",
                      "request_snapshots"} & tables)
-        columns = {row[1] for row in conn.execute(
-            "PRAGMA table_info(jev_services)")}
-        assert "api_key" not in columns
+        # v8：JEV 目录与持久 breaker 整表退役（不再保留无 api_key 的中间态）。
+        assert "jev_services" not in tables
+        assert "breaker" not in tables
         # Residual 1b：preflight 不能写（迁移前只读），迁移后的可写连接负责把
         # 重置后的 clean 结论落进 settings 缓存。
         cached = conn.execute(
