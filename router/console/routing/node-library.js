@@ -7,15 +7,14 @@
      · 组装 context（唯一 id、画布坐标、当前语言下的默认值、画布内嵌模型）；
      · 把 create(context) 的返回值挂进草稿图。
 
-   新增节点种类 = 在这里加一条 item；新增请求事实 = 在 request-facts.js 加
-   一条定义（请求条件条目自动生成），画布装配不需要任何 per-fact / per-kind
-   分支。quick 也改为显式元数据：只有能从布尔输出端口快速创建的种类才是 true。
+   新增节点种类 = 在这里加一条 item，画布装配不需要任何 per-kind 分支
+   （v7 起请求事实条件已下线：条件 source 只有 text / periods）。quick 也改为
+   显式元数据：只有能从布尔输出端口快速创建的种类才是 true。
 
    本文件不访问 DOM、不读全局语言：所有本地化默认值由 context.defaults 注入，
    工厂返回的只是草稿图里的普通 JSON 节点。 */
 
-/* 一条节点库条目。idPrefix 默认等于 kind（与历史节点 id 完全一致），
-   请求条件条目的 idPrefix 形如 condition-request-<fact>。 */
+/* 一条节点库条目。idPrefix 默认等于 kind（与历史节点 id 完全一致）。 */
 function nodeItem(kind, options) {
   return Object.freeze({
     kind,
@@ -130,7 +129,7 @@ export const NODE_LIBRARY_GROUPS = Object.freeze([
     id: 'condition',
     tone: 'condition',
     labelKey: 'cv.group.condition',
-    /* 文本 / 时段的入槽是布尔槽位；请求条件靠 source + fact 求值。 */
+    /* 文本 / 时段的入槽是布尔槽位；v7 条件 source 只有 text / periods。 */
     items: Object.freeze([
       nodeItem('condition-text', {
         icon: 'condition',

@@ -1185,3 +1185,100 @@ body[data-page="routing"].is-embedded .shell-main {
   flex: 1;
   min-height: 0;
 }
+
+/* ══ open-source console pages: auth / user management / impact ══════
+   Restored with the open-source surface (login / users / models / test
+   chat). The enterprise shell keeps its own top bar + side nav; these
+   rules only style the restored pages and the signed-in user control. */
+
+/* [hidden] must win over the component display rules below (label.field etc.) */
+label.field[hidden],.login-form[hidden],#mePill[hidden],.userbox[hidden],.usermenu[hidden]{display:none}
+
+/* signed-in user control in the top bar (nav.js): trigger + dropdown menu */
+.userbox{position:relative;display:flex;align-items:center}
+.user-trigger{display:flex;align-items:center;gap:6px;border:1px solid var(--line);
+  background:var(--panel);border-radius:999px;padding:4px 10px;cursor:pointer;color:var(--text);font-size:12px}
+.user-trigger:hover{background:var(--panel-2)}
+.u-ico{font-size:13px;line-height:1}
+.u-caret{font-size:10px;color:var(--text-2)}
+.user-email{max-width:220px;display:inline-block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.usermenu{position:absolute;top:calc(100% + 6px);right:0;min-width:160px;z-index:60;
+  display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:10px;
+  background:var(--panel);border:1px solid var(--line);
+  box-shadow:0 8px 24px rgba(15,23,42,.12)}
+.usermenu a,.usermenu button{display:block;width:100%;text-align:left;border:0;background:none;
+  padding:8px 10px;border-radius:7px;font-size:13px;color:var(--text-2);cursor:pointer;white-space:nowrap}
+.usermenu a:hover,.usermenu button:hover{background:var(--panel-2);color:var(--text)}
+.usermenu a.on{background:var(--indigo-soft);color:var(--indigo);font-weight:650}
+#logoutBtn{white-space:nowrap}
+/* The signed-in chip lives in the deep-purple top bar: match the top-bar pill
+   treatment (translucent white + light text) instead of the light-page
+   .user-trigger/.pill defaults, or the email renders white-on-white. */
+.top .userbox .user-trigger{border-color:rgba(255,255,255,.18);background:rgba(255,255,255,.08);
+  color:rgba(255,255,255,.9)}
+.top .userbox .user-trigger:hover{background:rgba(255,255,255,.14)}
+.top .userbox .user-email{color:rgba(255,255,255,.82);background:transparent;border-color:transparent}
+.top .userbox .u-ico{color:rgba(255,255,255,.85)}
+.top .userbox .u-caret{color:rgba(255,255,255,.6)}
+
+/* login page: centered card, no main nav */
+body[data-page="login"]{min-height:100vh;display:flex;flex-direction:column}
+.login-top{height:52px;display:flex;align-items:center;gap:16px;padding:0 18px;
+  border-bottom:1px solid var(--line);background:var(--panel)}
+.login-top .spacer{flex:1}
+.login-wrap{flex:1;display:flex;align-items:center;justify-content:center;padding:32px 18px 72px}
+.login-card{width:min(400px,100%);padding:22px 22px 18px;border-radius:14px}
+.login-head{display:flex;align-items:center;gap:12px;margin-bottom:18px}
+.login-head .mark{width:34px;height:34px;border-radius:9px;font-size:13px}
+.login-head h1{font-size:18px;margin:0}
+.login-head .sub{display:block;font-size:11.5px;color:var(--text-3);font-weight:500;margin-top:3px}
+.login-form{display:flex;flex-direction:column;gap:12px}
+.login-form label.field input{width:100%}
+.login-btn{justify-content:center;width:100%;padding:9px 13px;margin-top:2px}
+.login-error{border:1px solid var(--red-line);background:var(--red-soft);color:var(--red);
+  border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.5;margin-bottom:12px}
+.login-error.warn{border-color:var(--amber-line);background:var(--amber-soft);color:var(--amber)}
+.login-error[hidden]{display:none}
+.login-hint{margin-top:18px;padding-top:13px;border-top:1px dashed var(--line);
+  font-size:11.5px;color:var(--text-3);line-height:1.6}
+.login-hint b{display:block;font-size:11px;color:var(--text-2);letter-spacing:.03em;margin-bottom:5px}
+.login-hint .cred{font-family:var(--mono);font-size:11.5px;color:var(--text-2);
+  background:var(--panel-2);border:1px solid var(--line);border-radius:6px;
+  padding:3px 7px;display:inline-block;margin-bottom:5px}
+
+/* users page table */
+.users-list{table-layout:auto}
+.users-list td:first-child,.users-list td:nth-child(2),.users-list td:nth-child(3){width:auto}
+.users-list th{white-space:nowrap}
+.users-list td{white-space:nowrap}
+.users-list td:first-child{white-space:normal;word-break:break-all;min-width:190px}
+.users-list .u-email{font-size:11.5px}
+.users-list .self .pill{margin-left:6px;font-size:10px;padding:0 6px}
+.users-list th.u-act{text-align:right}
+.users-list td.u-act{text-align:right;white-space:nowrap}
+.users-list td.u-act .btn{margin-left:4px}
+
+/* ── shared impact confirmation (models / providers / JEV) ───────────── */
+.impact-modal{z-index:95}
+.impact-card{width:min(640px,100%)}
+.impact-list{display:flex;flex-direction:column;gap:6px;margin:4px 0 10px;padding:0;list-style:none;
+  max-height:38vh;overflow:auto;padding-right:2px}
+.impact-tree{border:1px solid var(--line);border-radius:9px;background:var(--panel-2);
+  padding:7px 9px;display:flex;flex-direction:column;gap:4px;min-width:0}
+.impact-tree-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.impact-tree-head .impact-name{font-size:12.5px;font-weight:650;overflow-wrap:anywhere}
+.impact-tree-head .impact-id{font-size:10.5px;overflow-wrap:anywhere}
+.impact-tree-head .pill{margin-left:auto;font-size:10px;padding:0 7px;flex:none}
+.impact-usage{font-size:11px;color:var(--text-2);line-height:1.5;overflow-wrap:anywhere}
+.impact-sha{font-family:var(--mono);font-size:10px;color:var(--text-3);align-self:flex-start}
+.impact-replacement{border-top:1px dashed var(--line);margin-top:8px;padding-top:8px}
+.impact-replacement .field{max-width:440px}
+.impact-blocked-models{margin:0 0 8px;font-size:11.5px;color:var(--text-2);overflow-wrap:anywhere}
+.impact-conflict{margin-bottom:10px}
+@media (max-width:900px){
+  .impact-list{max-height:46vh}
+}
+@media (max-width:640px){
+  .login-card{padding:18px 15px 14px}
+  .user-email{max-width:130px}
+}

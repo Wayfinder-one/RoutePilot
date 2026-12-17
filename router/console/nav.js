@@ -1,8 +1,9 @@
 /* Shared application shell (2026-11-27 console redesign).
 
    Every console page imports this module; it injects the deep-purple top bar
-   and the fixed left navigation (路由概览 / 决策组管理 / 日志管理 / 决策服务管理),
-   then moves the page's original <body> content into <div class="shell-main">.
+   and the fixed left navigation (路由概览 / 决策组管理 / 日志管理 / 决策服务管理 /
+   测试 / 模型 / 用户管理), then moves the page's original <body> content into
+   <div class="shell-main">.
    Resulting DOM:
 
      <body data-page="…">
@@ -15,11 +16,15 @@
 
    <script>/<style>/<link>/<template> stay where they are.
 
-   No console identity: RoutePilot dev has no built-in authentication and runs
-   on a trusted internal network, so the top bar has no signed-in user chip and
-   issues no identity probe. The JEV pill and the search box use real data
-   (GET /admin/jev, GET /admin/trees); any failure only leaves a neutral,
-   honest state — no invented environment, version or status. */
+   Console identity (open-source accounts): the top bar shows the signed-in
+   user (GET /admin/me) with a 用户管理 / 退出 dropdown; the 用户管理 side item
+   is admin-only and starts hidden (fail closed — a viewer never sees admin UI
+   flash in). When user_auth is off the service identity (role=admin) is shown
+   and nothing bounces. In embed mode (?embed=1) the shell keeps the enterprise
+   behavior: no top bar and no identity probe — the parent frame owns the
+   session. The JEV pill and the search box use real data (GET /admin/jev,
+   GET /admin/trees); any failure only leaves a neutral, honest state — no
+   invented environment, version or status. */
 import { api, consoleHref } from './api.js';
 import { LANG, onLangChange, setLang, t, tf } from './i18n.js';
 
@@ -57,11 +62,17 @@ function resolveNavPage(page) {
   if (page === 'routing' || page === 'decisions') return 'decisions';
   if (page === 'logs') return 'logs';
   if (page === 'jev') return 'jev';
+  if (page === 'test') return 'test';
+  if (page === 'models') return 'models';
+  if (page === 'users') return 'users';
   if (page === 'overview' || page === 'index') return 'overview';
   const path = (window.location.pathname || '').split('/').pop() || '';
   if (path === 'routing.html' || path === 'decisions.html') return 'decisions';
   if (path === 'logs.html') return 'logs';
   if (path === 'jev.html') return 'jev';
+  if (path === 'test.html') return 'test';
+  if (path === 'models.html') return 'models';
+  if (path === 'users.html') return 'users';
   if (path === 'index.html' || path === '') return 'overview';
   return '';
 }
@@ -93,6 +104,24 @@ const SIDE_ITEMS = [
     icon: '<svg viewBox="0 0 16 16" aria-hidden="true">' +
       '<circle cx="8" cy="8" r="5.6"/><path d="M8 5.2v3l2 1.4"/></svg>',
   },
+  {
+    key: 'test', href: 'test.html', label: 'nav.test',
+    icon: '<svg viewBox="0 0 16 16" aria-hidden="true">' +
+      '<path d="M2.5 3.2h11v7.2H8.2l-3.5 2.7v-2.7H2.5z"/>' +
+      '<path d="M5.3 6.8h5.4"/></svg>',
+  },
+  {
+    key: 'models', href: 'models.html', label: 'nav.models',
+    icon: '<svg viewBox="0 0 16 16" aria-hidden="true">' +
+      '<path d="M8 1.9l5.3 3v6.2l-5.3 3-5.3-3V4.9z"/>' +
+      '<path d="M2.7 4.9L8 7.9l5.3-3M8 7.9v6.1"/></svg>',
+  },
+  {
+    key: 'users', href: 'users.html', label: 'nav.users', adminOnly: true,
+    icon: '<svg viewBox="0 0 16 16" aria-hidden="true">' +
+      '<circle cx="8" cy="5.2" r="2.5"/>' +
+      '<path d="M3.4 13.4c.5-2.3 2.4-3.6 4.6-3.6s4.1 1.3 4.6 3.6"/></svg>',
+  },
 ];
 
 /* Searchable destinations. Decision groups come from the real GET /admin/trees
@@ -102,6 +131,9 @@ const SEARCH_PAGES = [
   { href: 'decisions.html', label: 'nav.decisions' },
   { href: 'logs.html', label: 'nav.logsNav' },
   { href: 'jev.html', label: 'nav.jevNav' },
+  { href: 'test.html', label: 'nav.test' },
+  { href: 'models.html', label: 'nav.models' },
+  { href: 'users.html', label: 'nav.users' },
 ];
 
 /* Shell state (declared before buildShell runs; module-level let/const are in
@@ -112,6 +144,9 @@ let searchTrees = null;
 let searchActive = -1;
 let searchResults = [];
 let barRef = null;
+/* Signed-in identity (GET /admin/me); null until the probe answers or fails.
+   Everything identity-driven stays hidden while it is null (fail closed). */
+let me = null;
 
 buildShell();
 
@@ -144,6 +179,19 @@ function createTopBar() {
     <span class="pill top-jev is-off" id="jevPill">
       <span class="dot" aria-hidden="true"></span><span id="jevText"></span>
     </span>
+    <span class="userbox" id="userBox" hidden>
+      <button type="button" class="user-trigger" id="userTrigger"
+              aria-haspopup="true" aria-expanded="false">
+        <span class="u-ico" aria-hidden="true">👤</span>
+        <span class="pill user-email" id="userEmail"></span>
+        <span class="pill" id="userRole"></span>
+        <span class="u-caret" aria-hidden="true">▾</span>
+      </button>
+      <div class="usermenu" id="userMenu" hidden>
+        <a href="users.html" id="menuUsers" data-i18n="nav.users" hidden></a>
+        <button type="button" id="logoutBtn" data-i18n="nav.logout"></button>
+      </div>
+    </span>
     <span class="langtog">
       <button type="button" data-lang="zh">中文</button>
       <button type="button" data-lang="en">EN</button>
@@ -158,7 +206,7 @@ function createSideBar() {
     <div class="side-title" data-i18n="shell.sideTitle"></div>
     <nav class="side-nav">${SIDE_ITEMS.map(item => `
       <a class="side-item${item.key === NAV_PAGE ? ' on' : ''}"
-         href="${item.href}"${item.key === NAV_PAGE ? ' aria-current="page"' : ''}>
+         href="${item.href}"${item.key === NAV_PAGE ? ' aria-current="page"' : ''}${item.adminOnly ? ' data-admin-only hidden' : ''}>
         <span class="si-ic">${item.icon}</span>
         <span class="si-label" data-i18n="${item.label}"></span>
       </a>`).join('')}
@@ -240,6 +288,61 @@ function initJev(bar) {
   }).catch(() => {
     jevState = { ready: true, service: null };
     paintJev(bar);
+  });
+}
+
+/* ── console identity (open-source accounts): user chip + admin-only items ── */
+function paintUser() {
+  const box = document.getElementById('userBox');
+  const menuUsers = document.getElementById('menuUsers');
+  const email = document.getElementById('userEmail');
+  const role = document.getElementById('userRole');
+  if (!box || !email || !role) return;
+  if (!me) { box.hidden = true; return; }
+  const name = me.email || t('nav.service');
+  email.textContent = name;
+  email.title = name;
+  role.textContent = me.role === 'admin' ? t('users.roleAdmin') : t('users.roleViewer');
+  role.classList.toggle('indigo', me.role === 'admin');
+  box.hidden = false;
+  const admin = me.role === 'admin';
+  if (menuUsers) menuUsers.hidden = !admin;
+  /* 用户管理侧栏项只给 admin：身份未知前保持 hidden（fail closed）。 */
+  document.querySelectorAll('.side-item[data-admin-only]').forEach(item => {
+    item.hidden = !admin;
+  });
+}
+
+function toggleUserMenu(open) {
+  const menu = document.getElementById('userMenu');
+  const trigger = document.getElementById('userTrigger');
+  if (!menu || !trigger) return;
+  const show = open == null ? menu.hidden : open;
+  menu.hidden = !show;
+  trigger.setAttribute('aria-expanded', show ? 'true' : 'false');
+}
+
+function initUser() {
+  const trigger = document.getElementById('userTrigger');
+  if (trigger) trigger.addEventListener('click', event => {
+    event.stopPropagation();
+    toggleUserMenu();
+  });
+  document.addEventListener('click', event => {
+    if (!event.target.closest('.userbox')) toggleUserMenu(false);
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') toggleUserMenu(false);
+  });
+  const logout = document.getElementById('logoutBtn');
+  if (logout) logout.addEventListener('click', async () => {
+    logout.disabled = true;
+    try { await api.logout(); } catch (error) { api.setToken(''); }
+    window.location.href = consoleHref('login.html');
+  });
+  api.me().then(data => { me = data; paintUser(); }).catch(() => {
+    /* 401 → api.js 已清令牌并处理跳转（embed 下只通知父页面）；其他失败
+       保持顶栏原样（无用户芯片），不伪造身份。 */
   });
 }
 
@@ -371,9 +474,14 @@ function sideInView(side) {
 onLangChange(() => {
   paintEnv(barRef || document);
   paintJev(barRef || document);
+  paintUser();
   const input = document.getElementById('topSearch');
   const pop = document.getElementById('topSearchPop');
   if (input && pop && !pop.hidden) input.dispatchEvent(new Event('input'));
 });
 
-if (barRef) initJev(barRef);
+/* embed 模式没有顶栏：身份芯片与用户管理入口都不画（父页面负责会话）。 */
+if (barRef) {
+  initJev(barRef);
+  initUser();
+}

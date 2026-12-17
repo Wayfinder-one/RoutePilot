@@ -9,7 +9,6 @@
  ------------------------------------------------------------------ */
 import * as RTGraph from './graph.js';
 import { REASONING_UI_ENABLED } from './features.js';
-import { requestFactDefinition } from './request-facts.js';
 import { t, tf } from '../i18n.js';
 import { conditionText as conditionTextOf } from './condpop.js';
 
@@ -27,13 +26,8 @@ function snippet(text, length) {
   return value.length > length ? value.slice(0, length) + '…' : value;
 }
 
-/* 请求条件（source=request）的名称来自事实注册表；其它来源仍用 source 后缀的
-   历史 i18n key（text/periods）。 */
+/* 条件名称用 source 后缀的 i18n key（v7 封闭枚举：text / periods）。 */
 function conditionName(node) {
-  if (node.source === 'request') {
-    const definition = requestFactDefinition(node.fact);
-    return definition ? t(definition.titleKey) : t('cv.card.requestFact');
-  }
   return t('cv.name.condition.' + (node.source || 'text'));
 }
 
@@ -282,30 +276,7 @@ function logicCard(graph, node) {
     }) + slotsHTML(graph, node));
 }
 
-/* 请求条件卡（source=request）：标题 / 说明来自事实注册表，不经过时段分支，
-   也不渲染「未配置」占位 chip。未知 fact 只可能来自被拒绝的导入（防御性回退）。 */
-function requestConditionCard(graph, node) {
-  const port = RTGraph.portsOf(node, graph).find(item => item.dir === 'out');
-  const definition = requestFactDefinition(node.fact);
-  const title = definition ? t(definition.titleKey) : t('cv.card.requestFact');
-  const description = definition ? t(definition.descriptionKey) : '';
-  return nodeWrap(node, 'condition',
-    header(node, {
-      icon: 'condition',
-      textTitle: true,
-      title: title,
-      badge: t('cv.card.requestFact')
-    }) +
-    '<div class="rtc-cond-body">' +
-    '<span class="rtc-kw" data-fact="' + esc(node.fact == null ? '' : node.fact) + '">' +
-    esc(title) + '</span></div>' +
-    (description ? '<div class="rtc-cond-note">' + esc(description) + '</div>' : '') +
-    slotsHTML(graph, node) +
-    portHTML(node, port, { side: 'right' }));
-}
-
 function conditionCard(graph, node) {
-  if (node.source === 'request') return requestConditionCard(graph, node);
   const port = RTGraph.portsOf(node, graph).find(item => item.dir === 'out');
   const isText = node.source === 'text';
   const chips = isText
@@ -349,7 +320,6 @@ function targetCard(graph, node) {
     '<div class="rtc-tbody">' +
     (roles.length ? '<div class="rtc-tmeta rtc-tmeta--roles">' + roles.join('') + '</div>' : '') +
     '<div class="rtc-tmeta"><span>' + esc(models.join(' / ') || t('cv.card.noModels')) + '</span>' +
-    (models.length > 1 ? '<span>' + esc(t('cv.card.random')) + '</span>' : '') +
     '</div>' +
     '</div>' +
     slotsHTML(graph, node) +

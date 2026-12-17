@@ -913,21 +913,6 @@ body.is-try-running .rtc-stage.is-locked::after {
 }
 .rtc-trychip:hover { border-color: var(--indigo-line); color: var(--indigo); background: var(--indigo-soft); }
 
-/* 试算前的请求事实控制组（严格 /admin/try DTO 的完整向量）：一行复选框。
-   结果面板里的事实行也复用 .rtc-try-facts，这里用 id 收窄控制组的对齐方式。 */
-#cvTryFacts { align-items: center; gap: 3px 12px; padding-left: 2px; }
-#cvTryFacts:empty { display: none; }
-.rtc-try-fact-ctl {
-  display: inline-flex; align-items: center; gap: 4px;
-  font-size: 9.5px; color: var(--text-2); cursor: pointer; white-space: nowrap;
-}
-.rtc-try-fact-ctl input { margin: 0; width: 11px; height: 11px; accent-color: var(--indigo); cursor: pointer; }
-.rtc-try-fact-ctl input:disabled { cursor: default; }
-/* 决策回放：事实是持久化元数据的只读展示，不给可编辑的指针反馈。 */
-body.is-log-replay .rtc-try-fact-ctl,
-body.is-log-replay .rtc-try-fact-ctl input { cursor: default; }
-body.is-log-replay .rtc-try-fact-ctl { color: var(--text-3); }
-
 /* ── 快速创建 ─────────────────────────────────────────────────── */
 .rtc-quick {
   position: fixed; z-index: 150; width: 272px;

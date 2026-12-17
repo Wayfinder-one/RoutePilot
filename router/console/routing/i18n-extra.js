@@ -75,8 +75,6 @@ export const CANVAS_I18N = {
     'cv.ins.submittedTabs': '已提交：{tabs}',
     'cv.ins.staleBody': '画布已变更，但你有未提交的修改，面板未刷新。',
     'cv.ins.staleRefresh': '放弃修改并刷新',
-    /* 请求事实（request facts）编辑提示：false 的语义必须说清楚 */
-    'cv.requestFact.has_tool_history.falseHint': 'false 只表示没有工具历史（没有 role=tool，也没有非空 tool_calls），不代表该请求不是 Agent。',
     /* Agent 请求判断（实验）检查器：只读判定说明 + 实验提示，没有任何配置入口。 */
     'cv.ins.agentExplain': '这是概率语义判断：模型给出「是」的概率，取 argmax 作为答案，0.5 平票确定性取否；它不是插件身份认证。',
     'cv.ins.agentFixed': '判定指令由服务端固定，所有实例共用同一实验版本；这里不提供提示词、选项、判定标准、请求事实、模型或优先级配置。',
@@ -142,8 +140,6 @@ export const CANVAS_I18N = {
     'cv.ins.submittedTabs': 'Submitted: {tabs}',
     'cv.ins.staleBody': 'The canvas changed while you have unsubmitted edits; the panel was not refreshed.',
     'cv.ins.staleRefresh': 'Discard and refresh',
-    /* Request fact editor hint: the meaning of false must stay explicit */
-    'cv.requestFact.has_tool_history.falseHint': 'false only means there is no tool history (no role=tool and no non-empty tool_calls); it does not mean the request is not an Agent request.',
     /* Agent check (experimental) inspector: read-only explanation, no configuration */
     'cv.ins.agentExplain': 'Probability semantics: the model returns the probability of "yes", argmax picks the answer, and a 0.5 tie deterministically picks no. This is not plugin identity authentication.',
     'cv.ins.agentFixed': 'The judgment instruction is server-owned and every instance shares the same experimental version; no prompt, options, criteria, request facts, model or priority editing is offered here.',

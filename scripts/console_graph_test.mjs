@@ -2885,23 +2885,10 @@ test('condition cards render input slots and the out port', () => {
     'the condition card lost its out port');
 });
 
-/* ── 12. 请求事实条件（Task 8：source=request + fact） ───────────────
-   Core/服务端契约：{type:"condition", source:"request", fact} 走事实注册表；
-   校验与 Python router/routing/graph/validate.py 的四类 condition_config_invalid
-   逐一对应（params.kind / params.fact）。 */
-
-function requestConditionTree(extra) {
-  const tree = minimalTree();
-  tree.root.nodes.push(Object.assign({
-    id: 'c-agent', type: 'condition', source: 'request',
-    fact: 'has_tool_history', position: { x: 100, y: 100 },
-  }, extra || {}));
-  tree.root.edges.push({
-    id: 'e-agent', source: 'start', source_port: 'out',
-    target: 'c-agent', target_port: 'in_1', condition: null,
-  });
-  return tree;
-}
+/* ── 12. 请求事实条件已下线（v7） ───────────────
+   condition source 是封闭枚举（text / periods），节点字段不含 fact：
+   遗留 source=request 文档在解析层被拒绝（见文件顶部的 TDD 断言），
+   控制台不再提供任何事实编辑/展示入口；试算只发送注册表生成的中性向量。 */
 
 function textConditionTree(extra) {
   const tree = minimalTree();
@@ -2945,60 +2932,54 @@ test('text and period conditions never grow a default fact key', () => {
   }
 });
 
-test('request condition cards render the fact label, description and out port', () => {
+test('condition cards never expose request facts', () => {
   const graph = minimalGraph();
-  graph.nodes.push({ id: 'c-agent', type: 'condition', source: 'request',
-    fact: 'has_tool_history' });
+  graph.nodes.push({ id: 'c-text', type: 'condition', source: 'text',
+    contains_any: ['抢修'] });
   graph.edges.push({
-    id: 'e-start-c-agent', source: 'start', source_port: 'out',
-    target: 'c-agent', target_port: 'in_1', condition: null,
+    id: 'e-start-c-text', source: 'start', source_port: 'out',
+    target: 'c-text', target_port: 'in_1', condition: null,
   });
-  const html = RTCards.nodeCard(graph, graph.nodes.find(node => node.id === 'c-agent'));
-  assert.match(html, /data-fact="has_tool_history"/,
-    'the request condition card does not expose its fact');
-  assert.match(html, /工具历史/, 'the request condition card lost the translated fact title');
-  assert.match(html, /role=tool/,
-    'the request condition card lost the translated fact description');
+  const html = RTCards.nodeCard(graph, graph.nodes.find(node => node.id === 'c-text'));
+  assert.doesNotMatch(html, /data-fact=/,
+    'the condition card exposes a retired request fact');
+  assert.match(html, /data-kw="抢修"/,
+    'the text condition card lost its keyword chip');
   assert.match(html, /data-port-id="out" data-port-dir="out"/,
-    'the request condition card lost its out port');
-  assert.doesNotMatch(html, /rtc-kw is-empty/,
-    'the request condition card rendered the empty-condition chip');
-  assert.doesNotMatch(html, /data-period=/,
-    'the request condition card fell through the periods branch');
+    'the condition card lost its out port');
+  /* 遗留 request 节点只可能来自被拒绝的导入：卡片走通用条件回退，
+     绝不再渲染事实标题/说明/fact 属性。 */
+  graph.nodes.push({ id: 'c-legacy', type: 'condition', source: 'request',
+    fact: 'has_tool_history' });
+  const legacyHtml = RTCards.nodeCard(graph, graph.nodes.find(node => node.id === 'c-legacy'));
+  assert.doesNotMatch(legacyHtml, /data-fact=/,
+    'a legacy request node card still exposes its fact');
+  assert.doesNotMatch(legacyHtml, /工具历史|role=tool/,
+    'a legacy request node card still renders the retired fact copy');
 });
 
-/* ── Task 9 · 试算/回放的请求事实快照（仅控制台展示层） ───────────────
-   控制台只做「复选框 → 完整事实向量」的 UI 归一化；严格 DTO（Core 与真实
-   数据面）从不使用这个 helper，也不会接受缺省/部分事实。 */
-test('completeRequestFacts normalizes UI facts into the complete strict vector', () => {
-  const facts = RTRequestFacts.completeRequestFacts({ has_tool_history: true });
-  assert.deepEqual(facts, { has_tool_history: true });
-  assert.deepEqual(RTRequestFacts.completeRequestFacts(null),
-    { has_tool_history: false });
-  assert.deepEqual(RTRequestFacts.completeRequestFacts(undefined),
-    { has_tool_history: false });
-  /* 部分对象 / 非布尔值都按「未勾选」归一化，注册表外的事实绝不被带上。 */
-  assert.deepEqual(RTRequestFacts.completeRequestFacts({}),
-    { has_tool_history: false });
-  assert.deepEqual(RTRequestFacts.completeRequestFacts({ has_tool_history: 'true' }),
-    { has_tool_history: false });
-  assert.deepEqual(
-    RTRequestFacts.completeRequestFacts({ has_tool_history: 1, extra: true }),
-    { has_tool_history: false });
+/* ── Task 9 · 试算 DTO 的请求事实向量（v7 收口） ───────────────
+   请求事实条件已下线，控制台不再采集事实；严格 /admin/try DTO 仍要求
+   request_facts 是完整成员，试算固定发送注册表生成的中性（全 false）向量。 */
+test('the try DTO fact vector is the complete neutral vector from the registry', () => {
+  const facts = RTRequestFacts.neutralRequestFacts();
+  assert.deepEqual(facts, { has_tool_history: false });
   assert.deepEqual(Object.keys(facts).sort(),
-    RTRequestFacts.REQUEST_FACT_DEFINITIONS.map(definition => definition.id).sort(),
-    'the UI helper must be driven by the fact registry, not a hand-written list');
-  /* 纯函数：不改输入对象。 */
-  const input = { has_tool_history: true };
-  RTRequestFacts.completeRequestFacts(input);
-  assert.deepEqual(input, { has_tool_history: true });
+    RTRequestFacts.REQUEST_FACT_IDS.slice().sort(),
+    'the vector must be driven by the registry, not a hand-written list');
+  /* 纯函数：每次返回新对象，调用方修改不会污染后续向量。 */
+  const again = RTRequestFacts.neutralRequestFacts();
+  assert.notEqual(again, facts, 'neutralRequestFacts returned a shared object');
+  facts.has_tool_history = true;
+  assert.equal(RTRequestFacts.neutralRequestFacts().has_tool_history, false,
+    'a caller mutation leaked into the neutral fact vector');
 });
 
 test('replay rebuild carries request metadata without deriving graph state', () => {
   const graph = {
     nodes: [
       { id: 'start', type: 'start', position: { x: 0, y: 0 } },
-      { id: 'cond-agent', type: 'condition', source: 'request', fact: 'has_tool_history' },
+      { id: 'cond-text', type: 'condition', source: 'text', contains_any: ['抢修'] },
       { id: 'target-a', type: 'target', position: { x: 0, y: 0 } },
     ],
     edges: [],
@@ -3010,9 +2991,9 @@ test('replay rebuild carries request metadata without deriving graph state', () 
     request_facts: { has_tool_history: true },
   };
   /* 同一份 trace 下，带/不带请求元数据必须得到完全相同的图状态：
-     事实只是随请求搬运的展示元数据，绝不参与节点/边推导。 */
+     事实是决策事件（schema 5/6）携带的请求溯源，绝不参与节点/边推导。 */
   const trace = [
-    { event: 'condition', node_id: 'cond-agent', value: false, matched: [], source: 'text' },
+    { event: 'condition', node_id: 'cond-text', value: false, matched: [], source: 'text' },
   ];
   const withoutRequest = RTReplay.rebuild(trace, graph);
   const withRequest = RTReplay.rebuild(trace, graph, request);
@@ -3020,7 +3001,7 @@ test('replay rebuild carries request metadata without deriving graph state', () 
     'request facts changed node state derivation');
   assert.deepEqual(withRequest.edgeStates, withoutRequest.edgeStates);
   assert.deepEqual(withRequest.waves, withoutRequest.waves);
-  assert.equal(withRequest.nodeStates['cond-agent'].ports.out, false,
+  assert.equal(withRequest.nodeStates['cond-text'].ports.out, false,
     'the request fact overrode the trace condition value');
   assert.equal(withRequest.hasGraphEvents, true);
   assert.deepEqual(withRequest.request, request,

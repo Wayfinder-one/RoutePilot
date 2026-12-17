@@ -24,7 +24,7 @@ import { api, apiErrText } from '../api.js';
 import { t, tf } from '../i18n.js';
 import { escape as esc, nodeName as nodeNameOf } from './cards.js';
 import { close as closeCondition, conditionLabel, conditionText, isOpen as isCondPopOpen } from './condpop.js';
-import { REQUEST_FACT_DEFINITIONS, completeRequestFacts } from './request-facts.js';
+import { neutralRequestFacts } from './request-facts.js';
 
 let deps = null;
 export function configureTryRun(next) { deps = next || null; }
@@ -81,7 +81,7 @@ const MISMATCH_KIND_KEYS = {
 const MISMATCH_CODES = new Set(['runtime_mismatch']);
 
 let state = null;        /* 最近一次回放（与 App.replay 同一对象） */
-let lastRun = null;      /* {text, now, requestFacts} 供「重跑」复用固定 now 与事实快照 */
+let lastRun = null;      /* {text, now} 供「重跑」复用固定 now 与输入快照 */
 let runSeq = 0;
 let bound = false;
 let waveLayout = null;   /* 最近一次按波次整理的列信息（未触发列头用） */
@@ -220,8 +220,8 @@ function removeReplayClasses() {
 }
 
 /* Agent（实验，spec §8.3）答案只来自持久化 question 事件的机器字段：
-   selected（yes/no）优先，其次互补布尔端口。绝不从 request_facts、事实复选框或
-   请求文本推导，也不把失败/缺答案编造成「否」。 */
+   selected（yes/no）优先，其次互补布尔端口。绝不从请求文本或任何展示元数据
+   推导，也不把失败/缺答案编造成「否」。 */
 function agentAnswerOf(nodeState) {
   if (!nodeState) return null;
   if (nodeState.selected === 'yes' || nodeState.selected === 'no') return nodeState.selected;
@@ -655,65 +655,6 @@ function renderResult(replay) {
     mismatchHTML(replay);
 }
 
-/* ── 请求事实控制组（registry-driven，无 per-fact 分支） ─────────────
-   严格 /admin/try DTO 要求每次试算都带完整 request_facts：控制组由
-   request-facts.js 的注册表生成，payload 只调用 completeRequestFacts 归一化。
-   决策回放（只读）复用同一组控件，只回填事件里的持久化事实并锁定。 */
-const TRY_FACT_INPUT_PREFIX = 'cvTryFact-';
-
-function tryFactInputs() {
-  const host = byId('cvTryFacts');
-  if (!host) return [];
-  return Array.prototype.slice.call(host.querySelectorAll('[data-try-fact]'));
-}
-
-function readTryFactControls() {
-  const values = Object.create(null);
-  tryFactInputs().forEach(input => {
-    values[input.dataset.tryFact] = input.checked === true;
-  });
-  return completeRequestFacts(values);
-}
-
-function setTryFactControls(values) {
-  const facts = completeRequestFacts(values);
-  tryFactInputs().forEach(input => {
-    input.checked = facts[input.dataset.tryFact] === true;
-  });
-}
-
-function setTryFactControlsDisabled(disabled) {
-  /* 只读回放里事实控件永远是锁定展示：不提供可编辑入口。 */
-  const locked = !!disabled || isReadOnly();
-  tryFactInputs().forEach(input => { input.disabled = locked; });
-}
-
-function renderTryFactControls() {
-  const host = byId('cvTryFacts');
-  if (!host) return;
-  /* 语言切换/重绘会整块重建：先读回已勾选值，再按同一注册表生成。 */
-  const previous = tryFactInputs().length ? readTryFactControls() : null;
-  const locked = isReadOnly();
-  host.innerHTML = REQUEST_FACT_DEFINITIONS.map(definition =>
-    '<label class="rtc-try-fact-ctl" title="' + esc(t(definition.descriptionKey)) + '">' +
-      '<input type="checkbox" id="' + esc(TRY_FACT_INPUT_PREFIX + definition.id) + '"' +
-      ' data-try-fact="' + esc(definition.id) + '"' +
-      (locked ? ' disabled' : '') + '>' +
-      '<span>' + esc(t(definition.titleKey)) + '</span>' +
-    '</label>').join('');
-  if (previous) setTryFactControls(previous);
-}
-
-/* 决策回放（只读）· 请求事实：回填持久化事实、锁定控件并返回完整向量。
-   事实只做展示；条件/节点状态仍只由 replay.js 从 trace 事件推导。 */
-function showReplayFacts(values) {
-  renderTryFactControls();
-  const facts = completeRequestFacts(values);
-  setTryFactControls(facts);
-  setTryFactControlsDisabled(true);
-  return facts;
-}
-
 /* ── run 生命周期 ─────────────────────────────────────────────── */
 function setBusy(busy) {
   const runButton = byId('cvTryRun');
@@ -733,8 +674,6 @@ function setBusy(busy) {
     const buttons = chips.querySelectorAll('button');
     for (let index = 0; index < buttons.length; index += 1) buttons[index].disabled = busy;
   }
-  /* 事实控制组同样锁定：飞行中的请求不能被第二次勾选改写。 */
-  setTryFactControlsDisabled(busy);
   const kit = kitNow();
   if (kit && typeof kit.setLocked === 'function') kit.setLocked(busy);
   updateToolbarNow();
@@ -797,7 +736,7 @@ function clear() {
   return true;
 }
 
-function payloadFor(text, now, facts) {
+function payloadFor(text, now) {
   const graph = graphNow();
   const tree = treeNow();
   /* 画布坐标是内部工作状态：试算 payload 顶层只带 canvas，节点对象不带 position。 */
@@ -811,8 +750,9 @@ function payloadFor(text, now, facts) {
     session_id: ''
   };
   /* 严格 DTO：request_facts 是必需成员，缺省/部分事实都会被 422 拒绝。
-     这里只做 UI 归一化（completeRequestFacts），不是数据面解析的默认值。 */
-  payload.request_facts = completeRequestFacts(facts);
+     v7 起请求事实条件已下线，控制台不再采集事实：每次试算固定发送
+     注册表生成的完整中性（全 false）向量。 */
+  payload.request_facts = neutralRequestFacts();
   /* 完整草稿请求无条件携带四运行字段：试算严格使用画布快照，服务端不按任何
      图或数据库继承。画布不变量保证 runtime 完整；万一缺失则退回引用已存树
      （tree_id），由后端继承该树的已存快照，而不是发一个 root-only 半草稿。 */
@@ -836,11 +776,7 @@ async function run(text, options) {
   const opts = options || {};
   const inputText = String(text == null ? '' : text);
   const now = opts.now === undefined || opts.now === null ? null : String(opts.now);
-  /* 一次运行在开始时固化事实快照：显式传入（重跑）优先，否则读当前控件。 */
-  const facts = opts.requestFacts
-    ? completeRequestFacts(opts.requestFacts)
-    : readTryFactControls();
-  lastRun = { text: inputText, now: now, requestFacts: facts };
+  lastRun = { text: inputText, now: now };
   const token = ++runSeq;
   state = null;
   store.setTryRunning(true);
@@ -856,7 +792,7 @@ async function run(text, options) {
     setBusy(true);
     const input = byId('cvTryInput');
     if (input && input.value !== inputText) input.value = inputText;
-    const requestPayload = payloadFor(inputText, now, facts);
+    const requestPayload = payloadFor(inputText, now);
     const response = await api.post('/admin/try', requestPayload);
     if (token !== runSeq) return false;
     const rebuilt = rebuild(response.trace || [], graphNow());
@@ -865,8 +801,6 @@ async function run(text, options) {
     rebuilt.warnings = Array.isArray(response.warnings) ? response.warnings : [];
     rebuilt.treeId = typeof response.tree_id === 'string' ? response.tree_id : '';
     rebuilt.trace = Array.isArray(response.trace) ? response.trace : [];
-    /* 服务端返回归一化后的完整事实向量：只随回放对象展示，不参与状态推导。 */
-    rebuilt.requestFacts = completeRequestFacts(response.request_facts);
     rebuilt.text = inputText;
     rebuilt.now = now;
     rebuilt.id = token;
@@ -896,7 +830,7 @@ async function run(text, options) {
 
 function rerun() {
   if (!lastRun) return run('');
-  return run(lastRun.text, { now: lastRun.now, requestFacts: lastRun.requestFacts });
+  return run(lastRun.text, { now: lastRun.now });
 }
 
 /* ── Step 4 · 按波次整理（只写 position，一次 App.change） ──────── */
@@ -1017,7 +951,6 @@ function init() {
   if (bound) return;
   bound = true;
   renderChips();
-  renderTryFactControls();
   const input = byId('cvTryInput');
   if (input) {
     input.addEventListener('keydown', event => {
@@ -1037,8 +970,6 @@ function init() {
       if (!sample) return;
       const textInput = byId('cvTryInput');
       if (textInput) textInput.value = sample.text;
-      /* 内置样例代表「无工具历史」的普通请求：控制组同步复位为完整 false 向量。 */
-      setTryFactControls(completeRequestFacts(null));
       run(sample.text, { now: sample.now });
     });
   }
@@ -1063,7 +994,6 @@ function init() {
 
 function refresh() {
   renderChips();
-  renderTryFactControls();
   renderWaveHeader();
   if (state) apply(state);
   else renderResult(null);
@@ -1089,6 +1019,5 @@ export {
   refresh,
   samples,
   layoutByWaves,
-  current,
-  showReplayFacts
+  current
 };

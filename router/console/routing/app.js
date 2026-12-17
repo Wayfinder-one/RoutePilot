@@ -65,7 +65,6 @@ import {
   init as initTryRun,
   refresh as refreshTryRun,
   reset as resetTryRun,
-  showReplayFacts
 } from './tryrun.js';
 
 const $ = (sel, scope) => (scope || document).querySelector(sel);
@@ -1815,9 +1814,6 @@ async function bootLogReplay() {
       replay.request = Object.assign({}, replay.request || {}, { text: replayText });
     }
     applyTryRun(replay);
-    /* 请求事实来自持久化事件本身：回填只读请求面板，不重新执行也不改画布。 */
-    replay.requestFacts = showReplayFacts(
-      replay.request && replay.request.request_facts);
     app.kit.setLocked(true);
     app.booted = true;
     requestAnimationFrame(() => {

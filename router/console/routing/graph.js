@@ -20,9 +20,6 @@ import {
   RUNTIME_FIELDS,
   addRuntimeEnvelopeIssues,
 } from './runtime-schema.js';
-/* 请求事实是 Core 与画布共用的封闭注册表：条件节点的 source=request +
-   fact 只允许注册表里的 id（展示元数据同样来自这里，图契约不维护第二份）。 */
-import { REQUEST_FACT_IDS } from './request-facts.js';
 
 const VERSION = 7;
 const KIND = 'sr-routing-graph';
@@ -240,11 +237,12 @@ function nodeLabel(node) {
     return '打分问题';
   }
   if (node.type === 'logic') return LOGIC[node.operator] ? LOGIC[node.operator].name : '判断门';
-  /* 条件来源是封闭枚举：非 text 不再一律当「时间段」（request 条件显示为请求事实）。 */
+  /* 条件来源是封闭枚举（text / periods）：其它来源会被校验拒绝，
+     这里只保留防御性回退标签（v7 起没有请求事实条件）。 */
   if (node.type === 'condition') {
     if (node.source === 'text') return '文本关键词';
     if (node.source === 'periods') return '时间段';
-    return '请求事实';
+    return '条件';
   }
   if (node.type === 'target') return node.title || node.id;
   return node.type;
@@ -513,29 +511,6 @@ function hintIssues() {
     edge_id: '',
     port: ''
   }));
-}
-
-/* source=request 条件的三类配置错误文案（第四类 unexpected_request_fact 反向约束
-   由 text/periods 分支独立报出）。kind 与 Python validate.py 完全一致。 */
-function requestFactIssueMessages(kind, node) {
-  const id = node.id;
-  if (kind === 'unknown_request_fact') {
-    const fact = String(node.fact == null ? '' : node.fact);
-    return {
-      zh: '条件节点配置非法：未知请求事实 ' + fact + '（' + id + '）',
-      en: 'Invalid condition node: unknown request fact ' + fact + ' (' + id + ')'
-    };
-  }
-  if (kind === 'request_fact_config_forbidden') {
-    return {
-      zh: '条件节点配置非法：source=request 不允许 contains_any / periods（' + id + '）',
-      en: 'Invalid condition node: source=request must not carry contains_any / periods (' + id + ')'
-    };
-  }
-  return {
-    zh: '条件节点配置非法：source=request 需要 fact（' + id + '）',
-    en: 'Invalid condition node: source=request requires a fact (' + id + ')'
-  };
 }
 
 /* Agent（实验）节点的语义拒绝文案：与 Python validate.py 的
@@ -813,38 +788,6 @@ function validate(value) {
           '条件节点配置非法：source=periods 需要非空时段列表（' + node.id + '）',
           'Invalid condition node: source=periods requires a non-empty period list (' + node.id + ')',
           { node_id: node.id }
-        ));
-      }
-      /* request 条件统一走事实注册表：与 Python
-         router/routing/graph/validate.py 的四类 condition_config_invalid 逐字对齐
-         （code + params.kind / params.fact），不做 per-fact 分支。 */
-      if (node.source === 'request') {
-        let kind = null;
-        if (!node.fact) {
-          kind = 'request_fact_required';
-        } else if (REQUEST_FACT_IDS.indexOf(node.fact) < 0) {
-          kind = 'unknown_request_fact';
-        } else if ((Array.isArray(node.contains_any) && node.contains_any.length) ||
-                   (Array.isArray(node.periods) && node.periods.length)) {
-          kind = 'request_fact_config_forbidden';
-        }
-        if (kind) {
-          const messages = requestFactIssueMessages(kind, node);
-          issues.push(issue(
-            'condition_config_invalid',
-            messages.zh,
-            messages.en,
-            { node_id: node.id, params: { kind: kind, fact: node.fact || '' } }
-          ));
-        }
-      } else if (node.fact != null) {
-        /* 反向约束：text / periods 条件不得携带 fact（Python 的
-           unexpected_request_fact），同样保留 fact 参数便于客户端排序定位。 */
-        issues.push(issue(
-          'condition_config_invalid',
-          '条件节点配置非法：source=' + String(node.source) + ' 不允许携带 fact（' + node.id + '）',
-          'Invalid condition node: source=' + String(node.source) + ' must not carry a fact (' + node.id + ')',
-          { node_id: node.id, params: { kind: 'unexpected_request_fact', fact: node.fact } }
         ));
       }
     }

@@ -25,7 +25,6 @@ import * as RTGraph from './graph.js';
 import { clone, stableStringify } from './runtime-schema.js';
 import { REASONING_UI_ENABLED } from './features.js';
 import { embedRuntimeModel, refreshRuntime, selectJev } from './runtime.js';
-import { REQUEST_FACT_DEFINITIONS, REQUEST_FACT_IDS, requestFactDefinition } from './request-facts.js';
 import { t, tf } from '../i18n.js';
 import { MANUAL_ROOT_OPTION, buildRootPickerRows } from '../token-picker.js';
 import { nodeName } from './cards.js';
@@ -116,13 +115,9 @@ function reasoningOf(model) {
   return { efforts: efforts, default: reasoning.default || null };
 }
 
-/* 条件来源标签：request 用事实注册表翻译，text/periods 沿用历史 key。
-   未知来源防御性回退到「请求事实」，保证检查器永远有可读标签。 */
+/* 条件来源标签：v7 封闭枚举 text / periods；未知来源防御性回退到文本条件，
+   保证检查器永远有可读标签（请求事实条件已下线）。 */
 function conditionSourceLabel(node) {
-  if (node.source === 'request') {
-    const definition = requestFactDefinition(node.fact);
-    return definition ? t(definition.titleKey) : t('cv.card.requestFact');
-  }
   return node.source === 'periods' ? t('cv.card.periods') : t('cv.card.text');
 }
 
@@ -185,7 +180,7 @@ function tabCounts(node) {
       ? (node.contains_any || []).length
       : node.source === 'periods'
         ? (node.periods || []).length
-        : (requestFactDefinition(node.fact) ? 1 : 0);
+        : 0;
   } else if (node.type === 'target') {
     counts.body = (node.models || []).filter(item => item && item.model).length;
   }
@@ -444,9 +439,8 @@ function fieldsForNode(node) {
         esc(t('cv.op.' + operator)) + '</option>').join('') +
       '</select></label></div>';
   } else if (node.type === 'condition') {
-    const requestFact = node.source === 'request';
     html += '<div class="rtc-ins-sec"><div class="rtc-ins-sh">' +
-      esc(requestFact ? t('cv.card.requestFact') : conditionSourceLabel(node)) + '</div>';
+      esc(conditionSourceLabel(node)) + '</div>';
     if (node.source === 'text') {
       html += '<label class="field">' + esc(t('cv.ins.keywords')) +
         '<textarea rows="2" data-field="keywords" aria-label="' + esc(t('cv.ins.keywords')) + '">' +
@@ -458,21 +452,6 @@ function fieldsForNode(node) {
         names.map(name => '<label class="rtc-check"><input type="checkbox" value="' + esc(name) + '"' +
           ((node.periods || []).indexOf(name) >= 0 ? ' checked' : '') + '> ' + esc(name) + '</label>').join('') +
         '</div>';
-    } else {
-      /* request 条件：下拉项完全由事实注册表生成（selected 按 node.fact），
-         提交时只写 node.fact；false 语义提示随当前事实翻译。 */
-      const definition = requestFactDefinition(node.fact);
-      const options = REQUEST_FACT_DEFINITIONS.map(item =>
-        '<option value="' + esc(item.id) + '"' +
-        (node.fact === item.id ? ' selected' : '') + '>' +
-        esc(t(item.titleKey)) + '</option>').join('');
-      html += '<label class="field">' + esc(t('cv.ins.requestFact')) +
-        '<select data-field="fact" aria-label="' + esc(t('cv.ins.requestFact')) + '">' +
-        options + '</select></label>' +
-        (definition
-          ? '<div class="rtc-ins-note" data-fact-hint="' + esc(definition.id) + '">' +
-            esc(t(definition.falseHintKey)) + '</div>'
-          : '');
     }
     html += '</div>';
   } else if (node.type === 'target') {
@@ -1171,11 +1150,6 @@ function applyNodeValues(treeRoot, nodeId, values) {
       const periods = values.periods || [];
       if (!periods.length) return error(t('cv.ins.errPeriods'));
       node.periods = periods.slice();
-    } else {
-      /* 事实选择只能来自注册表：未知 id 在写历史项之前拒绝（probe 与真实提交
-         走同一函数，绝不会把非法 fact 写进草稿）。 */
-      if (REQUEST_FACT_IDS.indexOf(values.fact) < 0) return error(t('cv.ins.errFact'));
-      node.fact = values.fact;
     }
   } else if (node.type === 'target') {
     const models = (values.models || []).filter(item => item.model);
@@ -1204,7 +1178,6 @@ function submitNode(form) {
     criteria: fieldValue(form, 'criteria'),
     operator: fieldValue(form, 'operator'),
     keywords: fieldValue(form, 'keywords'),
-    fact: fieldValue(form, 'fact'),
     priority: fieldValue(form, 'priority'),
     options: optionRows(form),
     models: modelRows(form),
