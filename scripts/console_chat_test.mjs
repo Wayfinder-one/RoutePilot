@@ -259,6 +259,21 @@ test('SSE handles split chunks and DONE', () => {
   assert.equal(events.map(event => event.choices[0].delta.content).join(''), '你好');
 });
 
+test('routepilot.v1. decision-metadata first frame is skipped, not rendered', () => {
+  const events = [];
+  const parser = createSseParser(event => events.push(event));
+  /* 成功流首帧：空 choices + routepilot.v1. system_fingerprint 的决策元数据
+     （Task 6 交接）。它不是内容增量，解析器必须跳过、绝不进 onPayload。 */
+  parser.push('data: {"id":"routepilot-d1","object":"chat.completion.chunk",' +
+    '"created":1,"model":"fast","choices":[],' +
+    '"system_fingerprint":"routepilot.v1.eyJtb2RlbCI6ImZhc3QifQ"}\n\n');
+  parser.push('data: {"choices":[{"delta":{"content":"你"}}]}\n\n');
+  parser.push('data: [DONE]\n\n');
+  assert.equal(parser.end(), true);
+  assert.equal(events.length, 1, 'the metadata frame leaked into onPayload');
+  assert.equal(events[0].choices[0].delta.content, '你');
+});
+
 test('finish_reason is terminal even without DONE', () => {
   const parser = createSseParser(() => {});
   parser.push('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');

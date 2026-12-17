@@ -1,8 +1,9 @@
 /* RTCondPop · 输入槽位条件编辑器（规格 §6.6–§6.7）
    ------------------------------------------------------------------
-   两个入口共用同一套表单与提交路径：
-     · 槽位行条件 chip / 新建数值边 → open(edgeId, anchor)
-     · 检查器边分支 → formHTML / readForm / validateAndCommit
+   连线上下文共用同一套表单与提交路径：
+     · 新建数值边 / 校验问题定位 → open(edgeId)
+     · 连线检查器边分支 → formHTML / readForm / validateAndCommit
+   节点检查器与节点卡片只复用 conditionText 展示摘要，不打开编辑器。
    打开时保存 condition 副本；取消、Esc、点击关闭都不写草稿。
    确认时把 draft 交给 validateAndCommit：校验通过才调用 store.change('behavior', …)，
    因此一次确认只产生一个历史项。图里不存在「正在编辑的半成品条件」。
@@ -11,6 +12,7 @@
    纯函数显式接收 graph，cards.js / inspector.js 直接复用。
    ------------------------------------------------------------------ */
 import * as RTGraph from './graph.js';
+import { stableStringify } from './runtime-schema.js';
 import { t } from '../i18n.js';
 
 let deps = null;
@@ -64,6 +66,15 @@ function isStartEdge(edge, graph) {
   return !!(source && source.type === 'start');
 }
 
+/* Agent（实验）节点的源边：是/否 输出端口直接表达端口语义（spec §3.2.1
+   「输出端口与连线」），用户不需要——也不应该能够——取反。指向 Agent 节点的
+   入边 source 不是 agent 节点，天然不受影响。 */
+function isAgentSourceEdge(edge, graph) {
+  const value = graph || graphNow();
+  const source = edge && RTGraph.findNode(value, edge.source);
+  return !!(source && source.type === 'question' && source.question_type === 'agent');
+}
+
 function canEditCondition(edge, graph) {
   if (!edge) return false;
   if (edgeType(edge, graph) === 'number') return true;
@@ -102,8 +113,8 @@ function booleanValueOf(condition) {
 
 function sameCondition(edge, next, graph) {
   if (RTGraph.edgeType(edge, graph || graphNow()) === 'number') {
-    return RTGraph.stableStringify(edge.condition == null ? null : edge.condition) ===
-      RTGraph.stableStringify(next);
+    return stableStringify(edge.condition == null ? null : edge.condition) ===
+      stableStringify(next);
   }
   return booleanValueOf(edge.condition) === booleanValueOf(next);
 }
@@ -131,8 +142,19 @@ function formHTML(edge, graph) {
   }
   /* 开始节点的默认出边不可编辑，也没有条件文案可展示。 */
   if (!canEditCondition(edge, graph)) return '';
+  /* Agent 是/否 输出边直接表达端口语义（spec §3.2.1「输出端口与连线」）：
+     不提供「取反」复选框，只给只读说明；normaliseCondition 会在提交路径上
+     同样拒绝取反。 */
+  if (isAgentSourceEdge(edge, graph)) {
+    /* tabindex="-1"：只读说明不进 Tab 序列，但能被程序聚焦——Agent 边没有
+       「取反」复选框可聚焦，浮层需要一个留在 dialog 内的焦点元素（a11y）。 */
+    return '<p class="rtc-condpop-hint" data-cond-agent-note tabindex="-1">' +
+      esc(t('cv.cond.agentDirect')) + '</p>';
+  }
   const negated = booleanValueOf(condition) === false;
-  return '<label class="field rtc-cond-negate">' +
+  /* .rtc-check 是控制台既有的「复选框 + 文字同行」组件；用 .field 会被
+     label.field 的纵向布局和 input{width:100%} 拉成上下两行、复选框横跨表单。 */
+  return '<label class="rtc-check rtc-cond-negate">' +
     '<input type="checkbox" data-cond-field="negate" aria-label="' + esc(t('cv.condNegate')) + '"' +
     (negated ? ' checked' : '') + '><span>' + esc(t('cv.condNegate')) + '</span></label>';
 }
@@ -151,6 +173,8 @@ function readForm(scope, edge, graph) {
     return { ok: true, condition: result.condition };
   }
   if (!canEditCondition(edge, graph)) return { ok: true, condition: null };
+  /* Agent 是/否 边没有取反控件：表单读取永远得到直出（null）条件。 */
+  if (isAgentSourceEdge(edge, graph)) return { ok: true, condition: null };
   const negateElement = container.querySelector('[data-cond-field="negate"]');
   const negated = !!(negateElement && negateElement.checked);
   return { ok: true, condition: negated ? { op: 'is', value: false } : null };
@@ -166,6 +190,20 @@ function normaliseCondition(edge, condition, graph) {
       return error(t('cv.cond.badValue'));
     }
     return { ok: true, condition: { op: condition.op, value: value } };
+  }
+  /* Agent 是/否 输出边直接表达端口语义（spec §3.2.1「输出端口与连线」）：
+     null / {op:'is', value:true} 都归一为直出；取反一律拒绝——即使损坏草稿带着
+     {op:'is', value:false} 走唯一提交路径，也写不进图（服务端对同一条件的强制
+     拒绝见 §6.3 `agent_edge_condition_negated`）。其余畸形条件仍按非法处理。 */
+  if (isAgentSourceEdge(edge, graph)) {
+    if (condition == null) return { ok: true, condition: null };
+    if (condition && condition.op === 'is' && condition.value === true) {
+      return { ok: true, condition: null };
+    }
+    if (condition && condition.op === 'is' && condition.value === false) {
+      return error(t('cv.cond.agentNegateForbidden'));
+    }
+    return error(t('cv.cond.invalid'));
   }
   if (condition == null) return { ok: true, condition: null };
   if (condition && condition.op === 'is' && typeof condition.value === 'boolean') {
@@ -222,27 +260,6 @@ function element() {
   return document.getElementById('cvCondPop');
 }
 
-function position(pop, anchor) {
-  pop.style.left = '';
-  pop.style.top = '';
-  pop.style.transform = '';
-  if (!anchor) return;
-  let box = null;
-  if (anchor.getBoundingClientRect) box = anchor.getBoundingClientRect();
-  else if (typeof anchor.clientX === 'number') {
-    box = { left: anchor.clientX, top: anchor.clientY, right: anchor.clientX, bottom: anchor.clientY, width: 0, height: 0 };
-  } else if (anchor && typeof anchor.left === 'number') box = anchor;
-  if (!box) return;
-  const width = pop.offsetWidth || 360;
-  const height = pop.offsetHeight || 240;
-  let x = box.left + (box.width || 0) / 2 - width / 2;
-  let y = (box.bottom == null ? box.top : box.bottom) + 8;
-  if (y + height > window.innerHeight - 8) y = Math.max(8, box.top - height - 8);
-  pop.style.left = Math.max(8, Math.min(window.innerWidth - width - 8, x)) + 'px';
-  pop.style.top = Math.max(8, Math.min(window.innerHeight - height - 8, y)) + 'px';
-  pop.style.transform = 'none';
-}
-
 function paint(edge) {
   const pop = element();
   if (!pop) return;
@@ -281,31 +298,30 @@ function triggerInfo(pop) {
   const active = document.activeElement;
   if (!active || active === document.body || active === pop || typeof active.focus !== 'function') return null;
   if (active.closest && active.closest('#cvCondPop')) return null;
-  return {
-    element: active,
-    condEdge: active.dataset ? (active.dataset.condEdge || '') : ''
-  };
+  return { element: active };
 }
 
-/* 关闭后把焦点还给触发元素（a11y §6.11）。确认条件会触发 App.change →
-   renderAll 重绘卡片；按条件 edge id 重新定位可编辑 chip，静态开始边没有
-   chip 时退回该槽位行（行上带 tabindex="-1"）。 */
+/* 关闭后把焦点还给仍在文档中的触发元素（a11y §6.11）。若提交导致原元素
+   被重绘替换，不把焦点转移到节点上的只读条件摘要或槽位行。 */
 function restoreTrigger(info) {
   if (!info) return;
-  let target = info.element && info.element.isConnected ? info.element : null;
-  if (!target && info.condEdge) {
-    target = Array.from(document.querySelectorAll(
-      '[data-cond-edge], [data-edge][tabindex="-1"]'
-    )).find(element =>
-      (element.dataset.condEdge || element.dataset.edge || '') === info.condEdge
-    ) || null;
-  }
+  const target = info.element && info.element.isConnected ? info.element : null;
   if (target && typeof target.focus === 'function' && target !== document.activeElement) {
     target.focus({ preventScroll: true });
   }
 }
 
-function open(edgeId, anchor) {
+/* 浮层内的焦点目标。数值边聚焦阈值输入；布尔边聚焦「取反」复选框。Agent 源边
+   不渲染复选框（spec §3.2.1「输出端口与连线」：是/否 端口直出、不允许取反），
+   改聚焦只读说明（tabindex="-1"，可程序聚焦但不进 Tab 序列），保证 role="dialog"
+   浮层打开后焦点始终落在浮层内部。 */
+function focusTarget(pop, type) {
+  if (type === 'number') return pop.querySelector('[data-cond-field="value"]');
+  return pop.querySelector('[data-cond-field="negate"]') ||
+    pop.querySelector('[data-cond-agent-note]');
+}
+
+function open(edgeId) {
   const graph = graphNow();
   const edge = edgeOf(edgeId, graph);
   if (!edge) return false;
@@ -320,11 +336,7 @@ function open(edgeId, anchor) {
     original: clone(edge.condition == null ? null : edge.condition),
     trigger: trigger
   };
-  position(pop, anchor);
-  const type = edgeType(edge, graph);
-  const focus = pop.querySelector(
-    type === 'number' ? '[data-cond-field="value"]' : '[data-cond-field="negate"]'
-  );
+  const focus = focusTarget(pop, edgeType(edge, graph));
   if (focus) focus.focus();
   return true;
 }
@@ -355,10 +367,7 @@ function refresh() {
   const hadFocus = pop.contains(document.activeElement);
   paint(edge);
   if (hadFocus) {
-    const type = edgeType(edge, graph);
-    const focus = pop.querySelector(
-      type === 'number' ? '[data-cond-field="value"]' : '[data-cond-field="negate"]'
-    );
+    const focus = focusTarget(pop, edgeType(edge, graph));
     if (focus) focus.focus();
   }
 }
@@ -433,5 +442,6 @@ export {
   showError,
   clearError,
   numericCondition,
-  currentEdgeId
+  currentEdgeId,
+  isAgentSourceEdge
 };

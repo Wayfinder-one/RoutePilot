@@ -3,9 +3,10 @@
    纯内存状态：不读 DOM、不发请求、不碰 localStorage。所有写入都走
    change(kind, mutate)：先克隆 before，再执行 mutate，再克隆 after 入栈；
    历史上限 100，任何新编辑清空 redo。undo/redo 在运行锁 / 保存锁下拒绝。
-   dirty 分类复用 graph.js 的 changeKind（behavior / display / layout / clean）。
+   dirty 分类复用 document.js 的 changeKind（behavior / display / layout / clean）。
    ------------------------------------------------------------------ */
-import { changeKind, clone } from './graph.js';
+import { changeKind } from './document.js';
+import { clone } from './runtime-schema.js';
 
 export const HISTORY_LIMIT = 100;
 

@@ -19,6 +19,7 @@ import {
   dragNodeBy,
   ensureBaselineTree,
   expectHttpStatusError,
+  mockState,
   page,
   prepareTryCanvas,
   resetExpectedHttpStatusErrors,
@@ -26,10 +27,15 @@ import {
   runTryManual,
   runTrySample,
   screenshot,
+  serverTree,
+  setImportPayload,
   test,
+  TREE_ID,
+  treeRuntimeFields,
   trySnapshot,
   waitEdgeCondition,
   waitFor,
+  showInspectorTab,
   waitInspectorBranch,
   waitTryResult
 } from '../console_qa.mjs';
@@ -685,9 +691,9 @@ test('layout-by-waves-is-layout-only', async () => {
   await runTrySample(2);
   const before = await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
-const RTGraph = await import('/console/routing/graph.js');
+const RTDocument = await import('/console/routing/document.js');
     return (({
-    canonical: RTGraph.behaviorCanonical(app.tree),
+    canonical: RTDocument.behaviorCanonical(app.tree),
     positions: Object.fromEntries(app.graph.nodes.map(node => [node.id, {
       x: node.position.x, y: node.position.y
 }])),
@@ -725,9 +731,9 @@ const { setLang, t, tf } = await import('/console/i18n.js');
   assert.equal(moved, true, 'layoutByWaves refused to run with a replay result');
   const after = await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
-const RTGraph = await import('/console/routing/graph.js');
+const RTDocument = await import('/console/routing/document.js');
     return (({
-    canonical: RTGraph.behaviorCanonical(app.tree),
+    canonical: RTDocument.behaviorCanonical(app.tree),
     kind: app.kind(),
     replay: app.replay,
     nodes: Object.fromEntries(app.graph.nodes.map(node => [node.id, {
@@ -870,9 +876,13 @@ test('7.4-18-replay-data-from-admin-try', async () => {
     });
     assert.equal(probe.after, probe.before + 1, 'the evaluateCondition probe did not count a call');
 
-    const tryRunSource = fs.readFileSync(path.join(ROOT, 'router/console/routing/tryrun.js'), 'utf8');
-    assert.doesNotMatch(tryRunSource, /\.evaluateCondition\s*\(/,
-      'replay module calls local condition evaluation');
+    /* 回放纯函数已迁到 replay.js：源码守卫必须同时覆盖两个文件，否则
+       evaluateCondition 只在新模块里回流时这里会假绿。 */
+    for (const name of ['tryrun.js', 'replay.js']) {
+      const source = fs.readFileSync(path.join(ROOT, 'router/console/routing/' + name), 'utf8');
+      assert.doesNotMatch(source, /\.evaluateCondition\s*\(/,
+        name + ' calls local condition evaluation');
+    }
     await runTrySample(2);
     const proof = await page.evaluate(async () => {
       const { app } = await import('/console/routing/app.js');
@@ -965,6 +975,7 @@ test('try-uses-draft-timezone-and-sticky', async () => {
     return (app.kit.clearSelection());
 });
     await waitInspectorBranch('graph', 'root');
+    await showInspectorTab('body');
     await page.locator('#cvInspectorBody [data-field="timezone"]').fill('UTC');
     await page.locator('#cvInspectorBody [data-field="sticky"]').uncheck();
     await page.locator('#cvInspectorBody [data-field="stickyTtl"]').fill('600');
@@ -1147,24 +1158,26 @@ test('try result keeps the graph and verdict without an execution trace drawer',
   assert.equal(state.execHeight, false, 'the removed execution resize left a pinned height');
 });
 
-/* ── Task 16 · 画布/目录漂移是 hint-only ───────────────────────────────
-   真实 /admin/try 路径：把**画布草稿快照**里的模型 capability 改成与数据库
-   目录不同，服务端会把它作为 runtime_mismatch（level=hint）返回；控制台必须
-   渲染可见的提示行，且结论/运行态保持正常，不能升级成 routing_error。 */
+/* ── Task 16 · 画布 / 全局 JSON 目录漂移是 hint-only ──────────────────
+   真实 /admin/try 路径：把**画布草稿快照**里的 provider base_url 改成与全局
+   JSON 目录（core.json providers 段）不同，服务端会把它作为 runtime_mismatch
+   （level=hint）返回；控制台必须渲染可见的提示行（新 params 形状
+   resource/id/field/canvas/catalog，目录侧文案「全局 JSON 目录」），且结论/
+   运行态保持正常，不能升级成 routing_error。模型不再比较（JSON 没有模型目录），
+   所以漂移必须来自 provider 字段而不是 model profile。
+   注：QA 基座已收口到无状态形态——bootstrap 不再调用已移除的目录写端点，
+   三段目录（providers / jev.services / time_periods）由 core.json 启动
+   （Task 13 已落地）。因此本用例的运行时验证就是真实路径：/admin/try 按同一份
+   core.json 目录比较画布快照，下面断言的是服务端真实返回的 hint-only 漂移。 */
 test('Task 16 · catalog drift renders hint-only rows and never flips the run to an error', async () => {
   await prepareTryCanvas();
   const drift = await page.evaluate(async () => {
     const { app } = await import('/console/routing/app.js');
-    const models = app.tree.runtime.backends.models;
-    const model = models.find(item => item && item.profile) || models[0];
-    const previous = {
-      id: model.id,
-      profile: JSON.parse(JSON.stringify(model.profile || {}))
-    };
-    model.profile = Object.assign({}, model.profile || {}, {
-      capability: 'QA 画布快照里的旧能力说明（与数据库目录不同）'
-    });
-    return previous;
+    const provider = app.tree.runtime.backends.providers[0];
+    const previous = { name: provider.name, base_url: provider.base_url };
+    /* 画布侧 base_url 与 core.json providers 段的同名渠道不同 → provider 漂移。 */
+    provider.base_url = provider.base_url.replace(/\/+$/, '') + '/qa-catalog-drift';
+    return { previous, canvasBaseUrl: provider.base_url };
   });
   try {
     await runTrySample(0);
@@ -1188,7 +1201,26 @@ test('Task 16 · catalog drift renders hint-only rows and never flips the run to
       replay.warnings.filter(item => item.code === 'runtime_mismatch').map(item => item.level),
       ['hint'], 'runtime_mismatch was not reported as a hint');
 
-    /* 提示列表可见，并逐行给出画布/数据库两侧值。 */
+    /* 漂移 params 是新契约（resource/id/field/canvas/catalog），不再有 database 键。 */
+    const driftParams = await page.evaluate(async () => {
+      const { app } = await import('/console/routing/app.js');
+      const item = app.replay.warnings.find(entry => entry.code === 'runtime_mismatch');
+      return item && item.params ? item.params : null;
+    });
+    assert.ok(driftParams, 'runtime_mismatch lost its params');
+    assert.equal(driftParams.resource, 'provider', 'the drift is not a provider drift');
+    assert.equal(driftParams.id, drift.previous.name, 'the drift params do not name the provider');
+    assert.equal(driftParams.field, 'base_url', 'the drift params do not name base_url');
+    assert.equal(driftParams.canvas, drift.canvasBaseUrl,
+      'the drift params do not carry the canvas-side base_url');
+    assert.equal(typeof driftParams.catalog, 'string',
+      'the drift params do not carry the catalog-side value');
+    assert.notEqual(driftParams.catalog, driftParams.canvas,
+      'the drift params do not describe a difference');
+    assert.equal('database' in driftParams, false,
+      'the drift params still expose the old database key');
+
+    /* 提示列表可见，并逐行给出画布 / 全局 JSON 目录两侧值。 */
     const hint = await page.evaluate(() => {
       const host = document.getElementById('cvTryResult');
       const box = host.querySelector('[data-runtime-mismatch]');
@@ -1212,17 +1244,21 @@ test('Task 16 · catalog drift renders hint-only rows and never flips the run to
     assert.ok(hint, 'the runtime_mismatch hint list is missing from the result panel');
     assert.equal(hint.count, 1, 'the result panel reported the wrong hint count: ' + hint.count);
     assert.equal(hint.visible, true, 'the runtime_mismatch hint list is hidden');
-    assert.match(hint.title, /目录差异|Catalog drift/,
+    assert.match(hint.title, /目录差异|[Cc]atalog drift/,
       'the hint list has no localized title: ' + hint.title);
     assert.equal(hint.rows.length, 1, 'the hint list did not render exactly one drift row');
-    assert.match(hint.rows[0].text, new RegExp(drift.id),
-      'the drift row does not name the model: ' + hint.rows[0].text);
-    assert.match(hint.rows[0].text, /profile\.capability/,
+    assert.match(hint.rows[0].text, new RegExp(drift.previous.name),
+      'the drift row does not name the provider: ' + hint.rows[0].text);
+    assert.match(hint.rows[0].text, /base_url/,
       'the drift row does not name the differing field: ' + hint.rows[0].text);
     assert.match(hint.rows[0].text, /画布|canvas/,
       'the drift row does not show the canvas value: ' + hint.rows[0].text);
-    assert.match(hint.rows[0].text, /数据库|database/,
-      'the drift row does not show the database value: ' + hint.rows[0].text);
+    assert.match(hint.rows[0].text, /全局 JSON 目录|global JSON catalog|catalog/,
+      'the drift row does not show the catalog-side value: ' + hint.rows[0].text);
+    assert.doesNotMatch(hint.rows[0].text, /数据库|database/,
+      'the drift row still uses the old database wording: ' + hint.rows[0].text);
+    assert.ok(hint.rows[0].text.includes(drift.canvasBaseUrl),
+      'the drift row does not show the drifted canvas base_url: ' + hint.rows[0].text);
     assert.equal(hint.rows[0].warn, true, 'the drift row is not styled as a warning hint');
     assert.equal(hint.errorBadge, false, 'a hint-only drift rendered the routing-error badge');
     assert.equal(hint.errorKind, false, 'a hint-only drift rendered the error kind badge');
@@ -1232,13 +1268,301 @@ test('Task 16 · catalog drift renders hint-only rows and never flips the run to
   } finally {
     await page.evaluate(async previous => {
       const { app } = await import('/console/routing/app.js');
-      const model = app.tree.runtime.backends.models.find(item => item.id === previous.id);
-      if (model) model.profile = previous.profile;
+      const provider = app.tree.runtime.backends.providers.find(
+        item => item.name === previous.previous.name);
+      if (provider) provider.base_url = previous.previous.base_url;
       const RTTryRun = await import('/console/routing/tryrun.js');
       RTTryRun.clear();
     }, drift).catch(() => {});
     await ensureBaselineTree();
   }
 });
+
+/* ── Task 9 · 试算请求事实控制组 ───────────────────────────────────────
+   真实 /admin/try 的严格 DTO 要求每次试算都携带完整 request_facts；控制组由
+   request-facts.js 的注册表生成。断言：勾选 → payload true；重跑复用 lastRun
+   快照（不读实时控件）；内置样例复位 false；运行中控件禁用。 */
+test('Task 9 · tool-history fact controls drive the strict try payload and rerun snapshot', async () => {
+  await prepareTryCanvas();
+  const tryUrl = url => url.pathname === '/admin/try';
+  const tryPost = request => request.method() === 'POST' &&
+    new URL(request.url()).pathname === '/admin/try';
+  const replayId = () => page.evaluate(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return app.replay ? app.replay.id : null;
+  });
+  const waitNewReplay = previous => waitFor(async before => {
+    const { app } = await import('/console/routing/app.js');
+    return !!(app.replay && !app.tryRunning && app.replay.id !== before);
+  }, previous, { timeout: 15000 });
+  const replayFacts = () => page.evaluate(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return app.replay ? app.replay.requestFacts : null;
+  });
+  const factsOn = { has_tool_history: true };
+  const factsOff = { has_tool_history: false };
+  try {
+    /* 控制组由注册表生成：一条事实一个复选框，id 稳定、默认未勾选且可编辑。 */
+    const controls = await page.evaluate(async () => {
+      const { REQUEST_FACT_DEFINITIONS } = await import('/console/routing/request-facts.js');
+      const host = document.getElementById('cvTryFacts');
+      const inputs = host ? Array.from(host.querySelectorAll('[data-try-fact]')) : [];
+      return {
+        registry: REQUEST_FACT_DEFINITIONS.map(definition => definition.id),
+        ids: inputs.map(input => input.id),
+        facts: inputs.map(input => input.dataset.tryFact),
+        checked: inputs.map(input => input.checked),
+        disabled: inputs.map(input => input.disabled),
+      };
+    });
+    assert.deepEqual(controls.ids, controls.registry.map(id => 'cvTryFact-' + id),
+      'the try fact controls are not generated from the request fact registry');
+    assert.deepEqual(controls.facts, controls.registry,
+      'the try fact controls carry drifted fact ids');
+    assert.deepEqual(controls.checked, controls.registry.map(() => false),
+      'a fresh try bar starts with a checked request fact');
+    assert.deepEqual(controls.disabled, controls.registry.map(() => false),
+      'request fact controls start disabled on an editable canvas');
+
+    /* 勾选工具历史 → test payload 必须带完整事实向量（true）。 */
+    await page.locator('#cvTryFact-has_tool_history').check();
+    const beforeFirst = await replayId();
+    const firstRequest = page.waitForRequest(tryPost);
+    await page.locator('#cvTryInput').fill(TRY_SAMPLES[0].text);
+    await page.locator('#cvTryRun').click();
+    const firstPayload = (await firstRequest).postDataJSON();
+    assert.deepEqual(firstPayload.request_facts, factsOn,
+      'the try payload did not carry the complete request_facts vector');
+    await waitNewReplay(beforeFirst);
+    const firstId = await replayId();
+    assert.deepEqual(await replayFacts(), factsOn,
+      'the try result snapshot dropped the server-normalized request facts');
+
+    /* 重跑复用 lastRun 快照：控件被改回 false，payload 仍必须 true。 */
+    await page.locator('#cvTryFact-has_tool_history').uncheck();
+    const rerunRequest = page.waitForRequest(tryPost);
+    await page.locator('#cvTryRerun').click();
+    const rerunPayload = (await rerunRequest).postDataJSON();
+    assert.deepEqual(rerunPayload.request_facts, factsOn,
+      'rerun re-read the live controls instead of the last run request facts');
+    await waitNewReplay(firstId);
+    assert.deepEqual(await replayFacts(), factsOn);
+
+    /* 内置样例复位控制组：新一轮 payload 是完整 false 向量。 */
+    const beforeSample = await replayId();
+    const sampleRequest = page.waitForRequest(tryPost);
+    await page.locator('[data-try-sample="0"]').click();
+    const samplePayload = (await sampleRequest).postDataJSON();
+    assert.deepEqual(samplePayload.request_facts, factsOff,
+      'a built-in sample did not reset the request facts to the complete false vector');
+    await waitNewReplay(beforeSample);
+    assert.equal(await page.locator('#cvTryFact-has_tool_history').isChecked(), false,
+      'a built-in sample left the tool-history control checked');
+    assert.deepEqual(await replayFacts(), factsOff);
+
+    /* 样例之后的快照同样是 false：重跑不得把事实翻回 true。 */
+    const beforeSampleRerun = await replayId();
+    const sampleRerunRequest = page.waitForRequest(tryPost);
+    await page.locator('#cvTryRerun').click();
+    const sampleRerunPayload = (await sampleRerunRequest).postDataJSON();
+    assert.deepEqual(sampleRerunPayload.request_facts, factsOff,
+      'rerun of a sample run flipped the request facts snapshot');
+    await waitNewReplay(beforeSampleRerun);
+
+    /* 运行中事实控件禁用：请求在途时不能改事实。 */
+    let release = null;
+    const gate = new Promise(resolve => { release = resolve; });
+    const beforeLocked = await replayId();
+    await page.route(tryUrl, async route => { await gate; await route.continue(); });
+    try {
+      await page.locator('#cvTryRun').click();
+      await waitFor(async () => {
+        const { app } = await import('/console/routing/app.js');
+        return app.tryRunning === true;
+      }, null, { timeout: 5000 });
+      const locked = await page.evaluate(async () => {
+        const { REQUEST_FACT_DEFINITIONS } = await import('/console/routing/request-facts.js');
+        return REQUEST_FACT_DEFINITIONS.map(definition => {
+          const input = document.getElementById('cvTryFact-' + definition.id);
+          return input ? input.disabled : null;
+        });
+      });
+      assert.deepEqual(locked, locked.map(() => true),
+        'request fact controls stayed editable while the try request was in flight');
+    } finally {
+      release();
+    }
+    await waitNewReplay(beforeLocked);
+  } finally {
+    await page.unroute(tryUrl).catch(() => {});
+    await page.evaluate(async () => {
+      const RTTryRun = await import('/console/routing/tryrun.js');
+      return RTTryRun.clear();
+    }).catch(() => {});
+    await ensureBaselineTree();
+  }
+});
+
+
+/* ── Task 5 · Agent 请求判断（实验）：试算画真实答案 ─────────────────────
+   spec §7 / §8.3：试算结果显示 是/否、P(yes) 与实际目标路径；答案只来自 trace 里
+   持久化的 question 事件（selected/noul/ports），绝不从 request_facts 或事实复选框
+   推导；JEV 失败沿用既有失败波次呈现，绝不把失败画成「否」。 */
+
+/* Agent 实验试算图：start → agent → 是/否 各接一个用户自连 target，另备一个
+   兜底 target 让失败波次不与「否」路径混在一起。 */
+function agentTryDoc(runtime, agentId) {
+  const target = (id, priority) => ({
+    id: id, type: 'target', models: [{ model: 'deepseek-v3' }], priority: priority
+  });
+  const edge = (id, source, sourcePort, node, port) => ({
+    id: id, source: source, source_port: sourcePort,
+    target: node, target_port: port, condition: null
+  });
+  return {
+    kind: 'sr-routing-graph', version: 7, name: 'Agent 实验试算图',
+    root_token_id: 0, enabled: false, default: false,
+    timezone: 'Asia/Shanghai', sticky: { enabled: false, ttl_seconds: 1800 },
+    root: {
+      id: 'root', type: 'graph',
+      nodes: [
+        { id: 'start', type: 'start' },
+        { id: agentId, type: 'question', question_type: 'agent' },
+        target('agent-yes', 1), target('agent-no', 2), target('agent-fb', 3)
+      ],
+      edges: [
+        edge('e-start-agent', 'start', 'out', agentId, 'in_1'),
+        edge('e-agent-yes', agentId, 'yes', 'agent-yes', 'in_1'),
+        edge('e-agent-no', agentId, 'no', 'agent-no', 'in_1')
+      ],
+      error_fallback: 'agent-fb'
+    },
+    canvas: {
+      start: { x: 40, y: 220 },
+      [agentId]: { x: 340, y: 220 },
+      'agent-yes': { x: 660, y: 140 },
+      'agent-no': { x: 660, y: 300 },
+      'agent-fb': { x: 980, y: 220 }
+    },
+    backends: runtime.backends,
+    jev: runtime.jev,
+    jev_window: runtime.jev_window,
+    time_periods: runtime.time_periods
+  };
+}
+
+/* 一次试算后的可见事实：卡片答案位 / 是·否 行选中标记 / 边状态 / 最终目标。 */
+async function agentRunView(nodeId) {
+  return page.evaluate(async id => {
+    const { app } = await import('/console/routing/app.js');
+    const text = value => String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+    const el = document.querySelector('#cvNodes [data-node-id="' + id + '"]');
+    const edgeClass = edgeId => {
+      const path = document.querySelector('#cvEdges path.rtc-edge[data-edge-id="' + edgeId + '"]');
+      return path ? path.className.baseVal : '';
+    };
+    const nodeState = app.replay && app.replay.nodeStates ? app.replay.nodeStates[id] : null;
+    return {
+      final: app.replay && app.replay.final ? app.replay.final.target_id : null,
+      kind: app.replay && app.replay.final ? app.replay.final.kind : null,
+      state: nodeState ? {
+        status: nodeState.status,
+        selected: nodeState.selected === undefined ? null : nodeState.selected,
+        noul: nodeState.noul === undefined ? null : nodeState.noul,
+        questionType: nodeState.question_type === undefined ? null : nodeState.question_type
+      } : null,
+      cardClasses: el ? el.className : '',
+      cardResult: el ? text((el.querySelector('[data-live="agent"]') || {}).textContent) : '',
+      cardState: el ? text((el.querySelector('.rtc-card-h [data-live="state"]') || {}).textContent) : '',
+      rows: el ? Array.prototype.map.call(el.querySelectorAll('.rtc-sump[data-agent]'),
+        row => ({ key: row.dataset.agent, selected: row.classList.contains('is-sel') })) : [],
+      yesEdge: edgeClass('e-agent-yes'),
+      noEdge: edgeClass('e-agent-no'),
+      finalNodes: Array.prototype.map.call(
+        document.querySelectorAll('#cvNodes .rtc-node.is-final'),
+        node => node.dataset.nodeId)
+    };
+  }, nodeId);
+}
+
+test('Agent 请求判断（实验）· dry-run paints the actual answer', async () => {
+  const agentId = 'agent-q';
+  await prepareTryCanvas();
+  const runtime = treeRuntimeFields(await serverTree(TREE_ID));
+  assert.ok(runtime, 'the baseline tree carries no runtime snapshot');
+  await setImportPayload(agentTryDoc(runtime, agentId), 'agent-try.json');
+  await waitFor(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return app.graph.nodes.length === 5 && app.graph.edges.length === 3;
+  }, null, { timeout: 20000 });
+  const questionText = '这条请求要不要走 Agent 工作流？';
+  let jevModel = '';
+
+  try {
+    /* 是路径：P(yes)=0.91 → argmax 是 → yes 边为真、落在 agent-yes。 */
+    mockState.noulOverrides[agentId] = 0.91;
+    await runTryManual(questionText);
+    const yes = await agentRunView(agentId);
+    assert.equal(yes.state.status, 'done');
+    assert.equal(yes.state.questionType, 'agent',
+      'the replay lost the persisted agent question_type');
+    assert.equal(yes.state.selected, 'yes');
+    assert.equal(yes.state.noul, 0.91);
+    assertIncludes(yes.cardResult, '是', 'the yes answer was not painted on the card');
+    assertIncludes(yes.cardResult, '0.91', 'the card lost P(yes) for the agent answer');
+    assert.deepEqual(yes.rows.map(row => row.selected), [true, false],
+      'the selected agent port was not marked on the card');
+    assert.match(yes.yesEdge, /is-true/, 'the yes edge was not painted true');
+    assert.match(yes.noEdge, /is-false/, 'the complementary no edge was not painted false');
+    assert.equal(yes.final, 'agent-yes', 'the yes path did not reach its own target');
+    assert.deepEqual(yes.finalNodes, ['agent-yes']);
+
+    /* 否路径：P(yes)=0.09 → 否 → no 边为真、落在 agent-no（0.5 平票也确定性取否）。 */
+    mockState.noulOverrides[agentId] = 0.09;
+    await runTryManual(questionText);
+    const no = await agentRunView(agentId);
+    assert.equal(no.state.selected, 'no');
+    assert.equal(no.state.noul, 0.09);
+    assertIncludes(no.cardResult, '否', 'the no answer was not painted on the card');
+    assertIncludes(no.cardResult, '0.09', 'the card lost P(yes) for the agent answer');
+    assert.deepEqual(no.rows.map(row => row.selected), [false, true],
+      'the selected agent port was not marked on the card');
+    assert.match(no.yesEdge, /is-false/, 'the yes edge was not painted false');
+    assert.match(no.noEdge, /is-true/, 'the no edge was not painted true');
+    assert.equal(no.final, 'agent-no', 'the no path did not reach its own target');
+
+    /* 平票（0.5）确定性取否：绝不出现「是」。 */
+    mockState.noulOverrides[agentId] = 0.5;
+    await runTryManual(questionText);
+    const tie = await agentRunView(agentId);
+    assert.equal(tie.state.selected, 'no', 'a 0.5 tie did not deterministically select no');
+    assertIncludes(tie.cardResult, '否');
+    assert.equal(/是/.test(tie.cardResult), false, 'a 0.5 tie was painted as yes');
+
+    /* 失败波次：沿用既有 is-fail 呈现，绝不把失败画成「否」。 */
+    jevModel = await page.evaluate(async () => {
+      const { app } = await import('/console/routing/app.js');
+      return app.tree.runtime.jev.model;
+    });
+    assert.ok(jevModel, 'the canvas runtime declares no JEV model');
+    mockState.systemoneFailModels[jevModel] = 504;
+    await runTryManual(questionText);
+    const failed = await agentRunView(agentId);
+    assert.equal(failed.state.status, 'failed', 'a failed JEV wave did not fail the question node');
+    assert.equal(failed.cardClasses.includes('is-fail'), true,
+      'the failed agent wave did not use the existing failed-wave presentation');
+    assert.equal(failed.state.selected, null,
+      'a failed request fabricated an agent answer in the replay state');
+    assert.equal(/是|否/.test(failed.cardResult), false,
+      'a failed request was painted as an agent answer: ' + failed.cardResult);
+    assert.equal(failed.final, 'agent-fb', 'a failed wave did not fall back');
+    assert.equal(failed.kind, 'error_fallback');
+  } finally {
+    delete mockState.noulOverrides[agentId];
+    if (jevModel) delete mockState.systemoneFailModels[jevModel];
+    await ensureBaselineTree();
+  }
+});
+
 
 await runIfMain(import.meta.url);

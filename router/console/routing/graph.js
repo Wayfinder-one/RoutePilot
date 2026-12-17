@@ -1,14 +1,30 @@
-/* RTGraph · 画布 v4 纯函数层（规格 §2.2–§2.8 / §5 / §6.1）
+/* RTGraph · 画布 v7 纯函数层（规格 §2.2–§2.8 / §5 / §6.1）
    ------------------------------------------------------------------
    ES module（浏览器 <script type="module"> / Node import 同一份源码）。
 
    约束：
    · 只做纯函数（不读 DOM、不读 window.MOCK、不发请求），可被 node 直测；
    · 所有函数显式接收 graph（root：{id,type,nodes,edges,error_fallback}）
-     或完整 envelope（{name,departments,enabled,default,timezone,sticky,root}）；
-   · 算法移植自 docs/od-design/routing-canvas-2026-11-02/mock.js，但去掉了固定场景与组状态。
+     或完整 envelope（{name,root_token_id,enabled,default,timezone,sticky,root}）；
+   · 算法移植自 docs/od-design/routing-canvas-2026-11-02/mock.js，但去掉了固定场景与组状态；
+   · 运行配置 schema/规范化在 runtime-schema.js，整份 v7 文档编解码在 document.js；
+     本模块不反向导入 document.js。
    ------------------------------------------------------------------ */
-const VERSION = 4;
+
+import {
+  isRecord,
+  isNonEmptyString,
+  isFiniteNumber,
+  issue,
+  finishIssues,
+  RUNTIME_FIELDS,
+  addRuntimeEnvelopeIssues,
+} from './runtime-schema.js';
+/* 请求事实是 Core 与画布共用的封闭注册表：条件节点的 source=request +
+   fact 只允许注册表里的 id（展示元数据同样来自这里，图契约不维护第二份）。 */
+import { REQUEST_FACT_IDS } from './request-facts.js';
+
+const VERSION = 7;
 const KIND = 'sr-routing-graph';
 const LIMITS = {
   nodes: 200,
@@ -28,9 +44,8 @@ const LOGIC = {
 };
 const NODE_TYPES = ['start', 'question', 'logic', 'condition', 'target'];
 const NODE_ORDER = { start: 0, condition: 1, question: 2, logic: 3, target: 4 };
-const REJECT_MESSAGE = '只接受 sr-routing-graph v4（本期不做旧格式兼容与转换）';
-const PARSE_ERROR_ZH = '图解析失败：root 不符合 sr-routing-graph v4 结构（未知字段或类型非法）';
-const PARSE_ERROR_EN = 'Graph parse failed: root does not conform to the sr-routing-graph v4 structure (unknown fields or invalid types)';
+const PARSE_ERROR_ZH = '图解析失败：root 不符合 sr-routing-graph v7 结构（未知字段或类型非法）';
+const PARSE_ERROR_EN = 'Graph parse failed: root does not conform to the sr-routing-graph v7 structure (unknown fields or invalid types)';
 const HINTS = [
   '比较条件写在输入槽位上：数值线拖进任何布尔槽位后，点条件即可改成 > 0.75 这类阈值，不需要再放比较门。',
   '同一数值端口可以连到同一个判断门的两个槽位，分别写 > 0.3 与 < 0.8，就是区间条件。',
@@ -44,23 +59,11 @@ const HINT_EN = [
   'Thresholds 0.65 / 0.70 / 0.60 are examples: calibrate them for the real questions before enabling the graph.'
 ];
 
-const clone = value => JSON.parse(JSON.stringify(value));
 const P = (id, dir, type, extra) => Object.assign({ id, dir, type }, extra);
 /* 这些节点字段的线上契约是数组；对象/数字会让卡片渲染 .map 直接抛错，
-   因此 validate 视为结构错误（graph_parse_error），parseImport 据此拒绝。 */
+   因此 validate 视为结构错误（graph_parse_error），文档导入据此拒绝。 */
 const ARRAY_NODE_FIELDS = ['models', 'options', 'contains_any', 'periods'];
 
-function isRecord(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isNonEmptyString(value) {
-  return typeof value === 'string' && value.trim() !== '';
-}
-
-function isFiniteNumber(value) {
-  return typeof value === 'number' && Number.isFinite(value);
-}
 
 function slotIndex(port) {
   const match = /^in_([1-9][0-9]*)$/.exec(typeof port === 'string' ? port : '');
@@ -74,50 +77,6 @@ function slotSortKey(port) {
   return index === null ? Number.MAX_SAFE_INTEGER : index;
 }
 
-/* ── 0. canonical JSON（键排序、去 undefined，供行为/可编辑比较） ───── */
-
-/* Python json.dumps 用 float repr 序列化行为字段：整数值浮点输出 "1.0"，
-   而 JS 默认输出 "1"。用哨兵包装让 stableStringify 按 Python 语义输出，
-   使 RTGraph.behaviorCanonical 与 router.routing.tree.tree_revision_of 逐字节一致。 */
-const PY_FLOAT = Symbol('routepilot.pyFloat');
-const pyFloat = value => ({ [PY_FLOAT]: true, value });
-
-function pythonFloat(value) {
-  if (!Number.isFinite(value)) return 'null';
-  if (Object.is(value, -0)) return '-0.0';
-  const [mantissa, expText] = value.toExponential().split('e');
-  const exponent = Number(expText);
-  const sign = mantissa.startsWith('-') ? '-' : '';
-  const digits = mantissa.replace('-', '').replace('.', '');
-  const absolute = Math.abs(value);
-  /* Python repr 的指数切换点是 1e-4 / 1e16，且指数至少两位；与 JS 的
-     1e-6 / 1e21 不同，必须显式还原，否则 1e-5、1e20 等会与 Python 不一致。 */
-  if (absolute !== 0 && (absolute < 1e-4 || absolute >= 1e16)) {
-    const head = digits[0];
-    const tail = digits.slice(1);
-    const exponentSign = exponent < 0 ? '-' : '+';
-    const exponentDigits = String(Math.abs(exponent)).padStart(2, '0');
-    return sign + head + (tail ? '.' + tail : '') + 'e' + exponentSign + exponentDigits;
-  }
-  if (exponent >= 0) {
-    if (digits.length <= exponent + 1) {
-      return sign + digits + '0'.repeat(exponent + 1 - digits.length) + '.0';
-    }
-    return sign + digits.slice(0, exponent + 1) + '.' + digits.slice(exponent + 1);
-  }
-  return sign + '0.' + '0'.repeat(-exponent - 1) + digits;
-}
-
-function stableStringify(value) {
-  if (value === undefined) return 'null';
-  if (value !== null && typeof value === 'object' && value[PY_FLOAT] === true) {
-    return pythonFloat(value.value);
-  }
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';
-  const keys = Object.keys(value).filter(key => value[key] !== undefined).sort();
-  return '{' + keys.map(key => JSON.stringify(key) + ':' + stableStringify(value[key])).join(',') + '}';
-}
 
 /* ── 1. 图访问与端口 ───────────────────────────────────────────────── */
 
@@ -160,9 +119,11 @@ function slotPorts(node, graphValue) {
       short: id,
       slot: true,
       occupied: used.indexOf(id) >= 0,
-      desc: isOr
-        ? '布尔输入槽位（多个槽位按 OR）。数值线需要配置比较条件；布尔线默认直接通过。'
-        : '布尔输入槽位，先按条件求值，再参与 ' + (LOGIC[node.operator] ? LOGIC[node.operator].name : '逻辑') + '；数值线必须配置比较条件。'
+      desc: node.type === 'condition'
+        ? '布尔输入槽位（任一真边到达即求值）。数值线必须配置比较条件；布尔线默认直接通过。'
+        : isOr
+          ? '布尔输入槽位（多个槽位按 OR）。数值线需要配置比较条件；布尔线默认直接通过。'
+          : '布尔输入槽位，先按条件求值，再参与 ' + (LOGIC[node.operator] ? LOGIC[node.operator].name : '逻辑') + '；数值线必须配置比较条件。'
     }));
   }
   return slots;
@@ -209,6 +170,17 @@ function portsOf(node, graphValue) {
           label: 'value', short: 'value', group: 'summary',
           desc: '决策服务返回的有限数值（不归一化）'
         }));
+      } else if (node.question_type === 'agent') {
+        /* Agent（实验）：恰好两个互补布尔端口，不暴露阈值（spec §6.1）。
+           noul 的数值 yes/no 端口保持不变，只有 agent 是二值 argmax。 */
+        list.push(P('yes', 'out', 'boolean', {
+          label: 'yes · 是', short: 'yes', group: 'summary',
+          desc: '本次请求判定为 Agent 请求（argmax；0.5 平票确定性取否）'
+        }));
+        list.push(P('no', 'out', 'boolean', {
+          label: 'no · 否', short: 'no', group: 'summary',
+          desc: '与 yes 互补：本次请求不是 Agent 请求（JEV 失败不走这里）'
+        }));
       }
       return list;
     }
@@ -219,10 +191,14 @@ function portsOf(node, graphValue) {
       }));
       return list;
     }
-    case 'condition':
-      return [P('out', 'out', 'boolean', {
-        label: 'out', short: 'out', desc: '请求开始时即可求值；命中为 true'
-      })];
+    case 'condition': {
+      const list = slotPorts(node, graphValue);
+      list.push(P('out', 'out', 'boolean', {
+        label: 'out', short: 'out',
+        desc: '被真边到达时求值（每请求至多一次）；命中为 true'
+      }));
+      return list;
+    }
     case 'target':
       return slotPorts(node, graphValue);
     default:
@@ -259,10 +235,17 @@ function nodeLabel(node) {
   if (node.type === 'question') {
     if (node.question_type === 'choice') return '单选问题';
     if (node.question_type === 'noul') return '是否问题';
+    /* agent 是实验类型：不落入打分问题的兜底分支。 */
+    if (node.question_type === 'agent') return 'Agent 请求判断';
     return '打分问题';
   }
   if (node.type === 'logic') return LOGIC[node.operator] ? LOGIC[node.operator].name : '判断门';
-  if (node.type === 'condition') return node.source === 'text' ? '文本关键词' : '时间段';
+  /* 条件来源是封闭枚举：非 text 不再一律当「时间段」（request 条件显示为请求事实）。 */
+  if (node.type === 'condition') {
+    if (node.source === 'text') return '文本关键词';
+    if (node.source === 'periods') return '时间段';
+    return '请求事实';
+  }
   if (node.type === 'target') return node.title || node.id;
   return node.type;
 }
@@ -284,6 +267,13 @@ function conditionInvalidReason(edge, graphValue) {
   if (condition == null) return null;
   if (condition.op !== 'is' || typeof condition.value !== 'boolean') {
     return '布尔输入条件只支持默认通过与取反';
+  }
+  /* Agent（实验）的 yes/no 输出端口直接表达端口语义：取反边由服务端拒绝
+     （spec §3.2.1 / §6.3，Issue agent_edge_condition_negated）。与 Python
+     router/routing/graph/conditions.py 的 agent_boolean_negated 对齐；
+     只影响 agent 源边，其它布尔源的取反语义保持不变。 */
+  if (source.type === 'question' && source.question_type === 'agent' && condition.value === false) {
+    return 'Agent 是/否输出端口直接表达端口语义，不允许取反';
   }
   return null;
 }
@@ -512,28 +502,6 @@ function renameOptionKey(graphValue, nodeId, oldKey, newKey) {
 
 /* ── 5. 校验（§5；客户端即时反馈，Issue 形状与 422 detail 一致） ───── */
 
-function issue(code, zh, en, extra) {
-  return Object.assign({
-    code: code,
-    level: 'hard',
-    zh: zh,
-    en: en,
-    node_id: '',
-    edge_id: '',
-    port: ''
-  }, extra || {});
-}
-
-function finishIssues(issues) {
-  issues.sort((a, b) =>
-    String(a.level).localeCompare(String(b.level)) ||
-    String(a.code).localeCompare(String(b.code)) ||
-    String(a.node_id).localeCompare(String(b.node_id)) ||
-    String(a.edge_id).localeCompare(String(b.edge_id)) ||
-    String(a.port).localeCompare(String(b.port)) ||
-    String(a.zh).localeCompare(String(b.zh)));
-  return issues;
-}
 
 function hintIssues() {
   return HINTS.map((text, index) => ({
@@ -547,77 +515,51 @@ function hintIssues() {
   }));
 }
 
-/* ── 运行配置（自包含画布 JSON 的四个顶层字段） ─────────────────────
-   Python 事实源：router/routing/runtime.py、router/jev/config.py、
-   router/jev/window.py、router/routing/conditions.py、router/reasoning.py。
-   四字段必须成组出现：全缺失或部分缺失都拒绝解析/导入/保存，运行配置绝不再从
-   数据库补齐（服务端 router/routing/tree.py::tree_from_dict 同规则）。 */
-const RUNTIME_FIELDS = ['backends', 'jev', 'jev_window', 'time_periods'];
-/* 密钥与派生的密钥状态只存在于服务端：文档任意层级出现即拒绝。
-   RUNTIME_SECRET_FIELDS 是对外展示的字段名；匹配用规范化集合（与 Python
-   runtime._secret_key 一致：大小写无关，去掉 -/_ 后比对固定集合）。 */
-const RUNTIME_SECRET_FIELDS = ['api_key', 'key_present', 'key_source', 'authorization'];
-const SECRET_KEY_NAMES = ['apikey', 'authorization', 'keypresent', 'keysource'];
-
-function isSecretField(key) {
-  const normalized = key.toLowerCase().replace(/[-_]/g, '');
-  return SECRET_KEY_NAMES.indexOf(normalized) >= 0;
+/* source=request 条件的三类配置错误文案（第四类 unexpected_request_fact 反向约束
+   由 text/periods 分支独立报出）。kind 与 Python validate.py 完全一致。 */
+function requestFactIssueMessages(kind, node) {
+  const id = node.id;
+  if (kind === 'unknown_request_fact') {
+    const fact = String(node.fact == null ? '' : node.fact);
+    return {
+      zh: '条件节点配置非法：未知请求事实 ' + fact + '（' + id + '）',
+      en: 'Invalid condition node: unknown request fact ' + fact + ' (' + id + ')'
+    };
+  }
+  if (kind === 'request_fact_config_forbidden') {
+    return {
+      zh: '条件节点配置非法：source=request 不允许 contains_any / periods（' + id + '）',
+      en: 'Invalid condition node: source=request must not carry contains_any / periods (' + id + ')'
+    };
+  }
+  return {
+    zh: '条件节点配置非法：source=request 需要 fact（' + id + '）',
+    en: 'Invalid condition node: source=request requires a fact (' + id + ')'
+  };
 }
 
-/* 递归剔除密钥字段的导出投影：即使内部状态被污染，serialize 也不导出密钥。 */
-function withoutSecretFields(value) {
-  if (Array.isArray(value)) return value.map(withoutSecretFields);
-  if (!isRecord(value)) return value;
-  const result = {};
-  Object.keys(value).forEach(key => {
-    if (!isSecretField(key)) result[key] = withoutSecretFields(value[key]);
-  });
-  return result;
+/* Agent（实验）节点的语义拒绝文案：与 Python validate.py 的
+   agent_instructions_forbidden / agent_fields_forbidden 一一对应。 */
+function agentQuestionIssueMessages(kind, node) {
+  const id = node.id;
+  if (kind === 'agent_instructions_forbidden') {
+    return {
+      zh: 'Agent 问题节点配置非法：判定指令由服务端固定，不允许自定义 instructions（' + id + '）',
+      en: 'Invalid agent question: the judgment instruction is server-owned and must not carry custom instructions (' + id + ')'
+    };
+  }
+  return {
+    zh: 'Agent 问题节点配置非法：不允许 options / criteria（' + id + '）',
+    en: 'Invalid agent question: must not carry options / criteria (' + id + ')'
+  };
 }
-const BACKENDS_FIELDS = ['providers', 'models'];
-const PROVIDER_FIELDS = ['name', 'base_url', 'key_env', 'reasoning_format'];
-const MODEL_FIELDS = ['id', 'upstream', 'provider', 'profile'];
-/* 与 Python snapshot_dict() 同一份白名单：id 必填，密钥字段（api_key/key_present/key_source）
-   不在白名单里，出现在 jev 内即被 runtimeKeys 拒绝。 */
-const JEV_FIELDS = ['id', 'base_url', 'model', 'key_env', 'timeout_seconds', 'instructions', 'state_template'];
-const JEV_WINDOW_FIELDS = ['input_tokens', 'context_tokens'];
-const TIME_PERIOD_FIELDS = ['name', 'days', 'start', 'end'];
-const REASONING_PROFILE_FIELDS = ['format', 'efforts', 'default', 'supports_reasoning_effort'];
-/* router/reasoning.py 的 FORMAT_IDS（provider.reasoning_format 的合法值）。 */
-const REASONING_FORMATS = [
-  'openai', 'deepseek', 'qwen', 'qwen-chat-template', 'openrouter', 'zai',
-  'together', 'string-thinking', 'ant-ling'
-];
-const RUNTIME_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const RUNTIME_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const RUNTIME_LIMITS = {
-  inputTokensMin: 256,
-  contextTokensMin: 512,
-  maxTokens: 131072,
-  providerBaseUrlMax: 500,
-  upstreamMax: 200,
-  capabilityMax: 2000,
-  timeoutMin: 0.1,
-  timeoutMax: 120
-};
-/* 与 router/jev/config.py 的默认值逐字符一致：缺省键在导入时补齐。 */
-const RUNTIME_DEFAULTS = {
-  timeout_seconds: 10,
-  key_env: '',
-  reasoning_format: 'openai',
-  instructions: '你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。',
-  state_template: '【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。'
-};
 
-/* ── 导入契约白名单：未知字段/未知类型/非法时区一律 graph_parse_error / invalid_timezone ── */
-/* canvas 是可选顶层字段：画布坐标只出现在文档顶层，节点对象不再携带 position。 */
-const IMPORT_FIELDS = [
-  'kind', 'version', 'name', 'departments', 'enabled', 'default',
-  'timezone', 'sticky', 'root', 'canvas'
-].concat(RUNTIME_FIELDS);
+
+/* 运行配置 schema/校验在 runtime-schema.js：严格解析与旧文档控制字段拒绝都由
+   validateRuntime 负责，本模块的图结构校验不再维护运行配置路径。 */
 /* API envelope 是内部树形态：runtime 以嵌套对象携带；扁平四字段也接受（Python tree_to_dict）。 */
 const ENVELOPE_FIELDS = [
-  'id', 'name', 'enabled', 'default', 'departments', 'timezone', 'sticky',
+  'id', 'name', 'description', 'enabled', 'default', 'root_token_id', 'timezone', 'sticky',
   'root', 'tree_revision', 'updated_at', 'runtime', 'document_sha256'
 ].concat(RUNTIME_FIELDS);
 const ROOT_FIELDS = ['id', 'type', 'nodes', 'edges', 'error_fallback'];
@@ -631,7 +573,7 @@ const NODE_FIELDS = {
   target: ['id', 'type', 'models', 'priority', 'strategy', 'capability', 'title'],
 };
 const EDGE_FIELDS = ['id', 'source', 'source_port', 'target', 'target_port', 'condition'];
-const QUESTION_TYPES = ['choice', 'noul', 'score'];
+const QUESTION_TYPES = ['choice', 'noul', 'score', 'agent'];
 
 function isTimeZone(value) {
   if (!isNonEmptyString(value)) return false;
@@ -692,7 +634,7 @@ function validateContract(value, graph, issues) {
   graph.nodes.filter(isRecord).forEach(node => {
     const allowed = Object.prototype.hasOwnProperty.call(NODE_FIELDS, node.type) ? NODE_FIELDS[node.type] : null;
     /* NODE_FIELDS 是文档契约（节点不含 position）；内部草稿保留 node.position
-       工作状态，因此内部校验放行它，文档级严格性由 parseImport 在分发前检查。 */
+       工作状态，因此内部校验放行它，文档级严格性由 document.parseImport 在分发前检查。 */
     if (allowed) {
       addUnknownFields(node, allowed.concat('position'), node.type + ' node', issues, String(node.id || ''));
     }
@@ -710,6 +652,11 @@ function validateContract(value, graph, issues) {
     (Array.isArray(node.models) ? node.models : []).filter(isRecord).forEach(model => {
       addUnknownFields(model, ['model', 'reasoning'], 'target model', issues, String(node.id || ''));
     });
+    /* v7 收口：target 最多一个模型（与 Python model.py「at most one model」一致）。 */
+    if (node.type === 'target' && Array.isArray(node.models) && node.models.length > 1) {
+      issues.push(issue('graph_parse_error', 'target 最多一个模型',
+        'target accepts at most one model', { node_id: String(node.id || '') }));
+    }
   });
   graph.edges.filter(isRecord).forEach(edge => {
     addUnknownFields(edge, EDGE_FIELDS, 'edge', issues, String(edge.target || ''));
@@ -722,6 +669,13 @@ function validateContract(value, graph, issues) {
     if (typeof value.name !== 'string') {
       issues.push(issue('graph_parse_error', 'tree.name 必须是字符串', 'tree.name must be a string'));
     }
+    /* description 是可选非行为元数据（进 document_sha256，不进 tree_revision）：
+       缺省合法；出现时必须是字符串，null 只允许出现在 PUT 请求体里。 */
+    if (Object.prototype.hasOwnProperty.call(value, 'description') &&
+        typeof value.description !== 'string') {
+      issues.push(issue('graph_parse_error', 'tree.description 必须是字符串',
+        'tree.description must be a string'));
+    }
     if (Object.prototype.hasOwnProperty.call(value, 'enabled') && typeof value.enabled !== 'boolean') {
       issues.push(issue('graph_parse_error', 'enabled 必须是 boolean', 'enabled must be a boolean'));
     }
@@ -732,12 +686,12 @@ function validateContract(value, graph, issues) {
       issues.push(issue('graph_parse_error', 'default graph must be enabled',
         'default graph must be enabled'));
     }
-    if (Object.prototype.hasOwnProperty.call(value, 'departments')) {
+    if (Object.prototype.hasOwnProperty.call(value, 'root_token_id')) {
       try {
-        normalizeDepartments(value.departments);
+        normalizeRootTokenId(value.root_token_id);
       } catch (error) {
-        issues.push(issue('graph_parse_error', 'departments 非法：' + error.message,
-          'Invalid departments: ' + error.message));
+        issues.push(issue('graph_parse_error', 'root_token_id 非法：' + error.message,
+          'Invalid root_token_id: ' + error.message));
       }
     }
     if (!isNonEmptyString(value.timezone)) {
@@ -861,9 +815,62 @@ function validate(value) {
           { node_id: node.id }
         ));
       }
+      /* request 条件统一走事实注册表：与 Python
+         router/routing/graph/validate.py 的四类 condition_config_invalid 逐字对齐
+         （code + params.kind / params.fact），不做 per-fact 分支。 */
+      if (node.source === 'request') {
+        let kind = null;
+        if (!node.fact) {
+          kind = 'request_fact_required';
+        } else if (REQUEST_FACT_IDS.indexOf(node.fact) < 0) {
+          kind = 'unknown_request_fact';
+        } else if ((Array.isArray(node.contains_any) && node.contains_any.length) ||
+                   (Array.isArray(node.periods) && node.periods.length)) {
+          kind = 'request_fact_config_forbidden';
+        }
+        if (kind) {
+          const messages = requestFactIssueMessages(kind, node);
+          issues.push(issue(
+            'condition_config_invalid',
+            messages.zh,
+            messages.en,
+            { node_id: node.id, params: { kind: kind, fact: node.fact || '' } }
+          ));
+        }
+      } else if (node.fact != null) {
+        /* 反向约束：text / periods 条件不得携带 fact（Python 的
+           unexpected_request_fact），同样保留 fact 参数便于客户端排序定位。 */
+        issues.push(issue(
+          'condition_config_invalid',
+          '条件节点配置非法：source=' + String(node.source) + ' 不允许携带 fact（' + node.id + '）',
+          'Invalid condition node: source=' + String(node.source) + ' must not carry a fact (' + node.id + ')',
+          { node_id: node.id, params: { kind: 'unexpected_request_fact', fact: node.fact } }
+        ));
+      }
     }
     if (node.type === 'question') {
-      if (!isNonEmptyString(node.instructions)) {
+      /* agent（实验）：判定指令由服务端固定，文档携带自定义 instructions /
+         options / criteria 一律拒绝。语义码与 Python
+         router/routing/graph/validate.py 的 question_incomplete + params.kind
+         逐字对齐（agent_instructions_forbidden / agent_fields_forbidden）。 */
+      if (node.question_type === 'agent') {
+        let kind = null;
+        if (isNonEmptyString(node.instructions) && node.instructions.trim()) {
+          kind = 'agent_instructions_forbidden';
+        } else if ((Array.isArray(node.options) && node.options.length) ||
+                   node.criteria != null) {
+          kind = 'agent_fields_forbidden';
+        }
+        if (kind) {
+          const messages = agentQuestionIssueMessages(kind, node);
+          issues.push(issue(
+            'question_incomplete',
+            messages.zh,
+            messages.en,
+            { node_id: node.id, params: { kind: kind } }
+          ));
+        }
+      } else if (!isNonEmptyString(node.instructions)) {
         issues.push(issue(
           'question_incomplete',
           '问题说明不能为空：' + node.id,
@@ -1032,7 +1039,8 @@ function validate(value) {
 
     const sourcePort = portOf(source, edge.source_port, graph);
     const targetPort = portOf(target, edge.target_port, graph);
-    const slotOk = target.type !== 'start' && target.type !== 'condition' &&
+    /* v7：condition 与 logic/target 一样有输入槽（start 仍不可入边）。 */
+    const slotOk = target.type !== 'start' &&
       targetPort !== null && targetPort.slot === true;
     if (!sourcePort || sourcePort.dir !== 'out') {
       issues.push(issue(
@@ -1058,9 +1066,15 @@ function validate(value) {
       const reason = conditionInvalidReason(edge, graph);
       if (reason) {
         const tail = edge.source + '.' + edge.source_port + ' → ' + edge.target + '.' + edge.target_port;
-        const code = sourcePort.type === 'number'
-          ? (edge.condition == null ? 'numeric_edge_condition_missing' : 'numeric_edge_condition_invalid')
-          : 'boolean_edge_condition_invalid';
+        /* Agent yes/no 输出边的取反是独立语义缺陷：与 Python validate.py 的
+           agent_edge_condition_negated 对齐，不与普通布尔条件非法混为一码。 */
+        const negatedAgent = source.type === 'question' && source.question_type === 'agent' &&
+          edge.condition && edge.condition.op === 'is' && edge.condition.value === false;
+        const code = negatedAgent
+          ? 'agent_edge_condition_negated'
+          : sourcePort.type === 'number'
+            ? (edge.condition == null ? 'numeric_edge_condition_missing' : 'numeric_edge_condition_invalid')
+            : 'boolean_edge_condition_invalid';
         issues.push(issue(code, reason + '：' + tail, 'Invalid slot condition (' + reason + '): ' + tail, {
           node_id: edge.target, edge_id: String(edge.id || ''), port: String(edge.target_port || '')
         }));
@@ -1129,9 +1143,10 @@ function validate(value) {
     }
   });
 
-  /* 可达性：start 与第 0 阶段 condition 节点都是源（§5.2）。 */
-  const sources = nodes.filter(node => node.type === 'start' || node.type === 'condition')
-    .map(node => node.id);
+  /* 可达性（v7 单根）：BFS 种子只剩 start；除 error_fallback 引用的 target 外，
+     任何不可达节点（condition/question/logic/target）都报 node_unreachable。 */
+  const fallbackId = typeof graph.error_fallback === 'string' ? graph.error_fallback : null;
+  const sources = nodes.filter(node => node.type === 'start').map(node => node.id);
   const reachable = Object.create(null);
   const queue = sources.slice();
   while (queue.length) {
@@ -1140,15 +1155,14 @@ function validate(value) {
     reachable[nodeId] = true;
     adjacency[nodeId].forEach(target => { if (adjacency[target] !== undefined) queue.push(target); });
   }
-  nodes.filter(node => node.type === 'question').forEach(node => {
-    if (!reachable[node.id]) {
-      issues.push(issue(
-        'question_unreachable',
-        '问题节点从 start 与第 0 阶段条件均不可达：' + node.id,
-        'Question node is reachable from neither the start node nor any phase-0 condition: ' + node.id,
-        { node_id: node.id }
-      ));
-    }
+  nodes.forEach(node => {
+    if (node.id === fallbackId || reachable[node.id]) return;
+    issues.push(issue(
+      'node_unreachable',
+      node.type + ' 节点不可达：' + node.id + '（v7 要求所有节点从 start 可达，兜底目标除外）',
+      node.type + ' node is unreachable from start: ' + node.id + ' (v7 requires every node reachable from start, except the fallback target)',
+      { node_id: node.id, params: { node_id: node.id, kind: node.type } }
+    ));
   });
 
   if (graph.nodes.length > LIMITS.nodes) {
@@ -1195,859 +1209,39 @@ function questionChainDepth(nodes, adjacency) {
     const node = byId[id];
     const preds = Object.keys(adjacency).filter(source => adjacency[source].indexOf(id) >= 0);
     const maxPred = preds.reduce((max, source) => Math.max(max, depth[source] || 0), 0);
-    if (node.type === 'start' || node.type === 'condition') depth[id] = 0;
+    if (node.type === 'start') depth[id] = 0;
     else if (node.type === 'question') depth[id] = maxPred + 1;
-    else depth[id] = maxPred;
+    else depth[id] = maxPred;   /* v7：condition 与 logic 同规则，不耗 JEV 波次 */
   });
   return Object.keys(byId)
     .filter(id => byId[id].type === 'question')
     .reduce((max, id) => Math.max(max, depth[id] || 0), 0);
 }
 
-/* ── 5b. 运行配置（backends / jev / jev_window / time_periods） ──────
-   Python 事实源：runtime_from_dict / runtime_to_dict / runtime_behavior_dict。
-   导入侧做与 Python 等价的严格解析与默认值补齐；canonical 侧输出与
-   tree_behavior_dict 逐字节一致的投影（整数值数字归一、非整数走 Python repr）。 */
 
-function hasOwnField(value, key) {
-  return value !== null && typeof value === 'object' &&
-    Object.prototype.hasOwnProperty.call(value, key);
-}
 
-function runtimeIssue(issues, zh, en) {
-  issues.push(issue('graph_parse_error', zh, en));
-}
-
-/* Python runtime._text：strip 后非空、长度上限、无控制字符。 */
-function runtimeText(value, label, maxLen, issues) {
-  if (typeof value !== 'string') {
-    runtimeIssue(issues, label + ' 必须是字符串', label + ' must be a string');
-    return null;
-  }
-  const text = value.trim();
-  if (!text || text.length > maxLen || /[\u0000-\u001f\u007f]/.test(text)) {
-    runtimeIssue(issues, label + ' 为空、过长或含控制字符',
-      label + ' is empty, too long, or contains control characters');
-    return null;
-  }
-  return text;
-}
-
-/* Python runtime._id：_text 后再匹配 ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$。 */
-function runtimeId(value, label, issues) {
-  const text = runtimeText(value, label, 64, issues);
-  if (text !== null && !RUNTIME_ID_RE.test(text)) {
-    runtimeIssue(issues, label + ' 非法：' + text, 'Invalid ' + label + ': ' + text);
-    return null;
-  }
-  return text;
-}
-
-/* Python reject_unknown_fields：严格键集合（api_key 等派生字段也会在这里被拒绝）。 */
-function runtimeKeys(value, allowed, label, issues) {
-  const unknown = Object.keys(value).filter(key => allowed.indexOf(key) < 0).sort();
-  if (!unknown.length) return true;
-  runtimeIssue(issues, label + ' 含未知字段：' + unknown.join(', '),
-    label + ' has unknown fields: ' + unknown.join(', '));
-  return false;
-}
-
-/* 文档任意层级出现密钥/派生字段即拒绝：密钥永不进入画布 JSON。
-   显式栈遍历：导入内容不可信，深度嵌套不能把 parseImport 变成栈溢出。 */
-function findSecretField(value) {
-  const stack = [value];
-  while (stack.length) {
-    const current = stack.pop();
-    if (Array.isArray(current)) {
-      current.forEach(item => stack.push(item));
-      continue;
-    }
-    if (!isRecord(current)) continue;
-    const keys = Object.keys(current);
-    for (let index = 0; index < keys.length; index += 1) {
-      if (isSecretField(keys[index])) return keys[index];
-      stack.push(current[keys[index]]);
-    }
-  }
-  return null;
-}
-
-/* Python _json_copy：profile 只允许 JSON 值（有限数字、字符串、布尔、null、数组、对象）。 */
-function isJsonValue(value) {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
-  if (typeof value === 'number') return Number.isFinite(value);
-  if (Array.isArray(value)) return value.every(isJsonValue);
-  if (isRecord(value)) return Object.keys(value).every(key => isJsonValue(value[key]));
-  return false;
-}
-
-/* Python JevSettings 的 base_url：http/https、无 query/fragment。 */
-function isHttpUrl(value) {
-  try {
-    const url = new URL(value);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
-    if (!url.hostname || url.search || url.hash) return false;
-    return true;
-  } catch (error) {
-    return false;
-  }
-}
-
-/* Python JevSettings 的 state_template：恰好一个 {request} 占位（{{ / }} 为转义）。 */
-function templateFieldIssues(value, label, issues) {
-  const fields = [];
-  let index = 0;
-  while (index < value.length) {
-    const char = value[index];
-    if (char === '{') {
-      if (value[index + 1] === '{') { index += 2; continue; }
-      const close = value.indexOf('}', index + 1);
-      if (close < 0) {
-        runtimeIssue(issues, label + ' 含未闭合的格式字段', label + ' has an unclosed format field');
-        return;
-      }
-      fields.push(value.slice(index + 1, close).split(':')[0].split('!')[0]);
-      index = close + 1;
-      continue;
-    }
-    if (char === '}') {
-      if (value[index + 1] === '}') { index += 2; continue; }
-      runtimeIssue(issues, label + ' 含未配对的 }', label + ' has an unmatched }');
-      return;
-    }
-    index += 1;
-  }
-  if (fields.length !== 1 || fields[0] !== 'request') {
-    runtimeIssue(issues, label + ' 必须且只能包含一个 {request} 占位',
-      label + ' must contain exactly one {request} placeholder');
-  }
-}
-
-function normalizeRuntimeProviders(raw, issues) {
-  if (!Array.isArray(raw)) {
-    runtimeIssue(issues, 'backends.providers 必须是数组', 'backends.providers must be a list');
-    return [];
-  }
-  const providers = [];
-  const seen = Object.create(null);
-  raw.forEach((item, index) => {
-    const label = 'backends.providers[' + index + ']';
-    if (!isRecord(item)) {
-      runtimeIssue(issues, label + ' 必须是对象', label + ' must be an object');
-      return;
-    }
-    runtimeKeys(item, PROVIDER_FIELDS, label, issues);
-    const name = runtimeId(item.name, label + '.name', issues);
-    if (name !== null) {
-      if (seen[name]) runtimeIssue(issues, 'provider 名称重复：' + name, 'Duplicate provider: ' + name);
-      seen[name] = true;
-    }
-    const keyEnv = hasOwnField(item, 'key_env') ? item.key_env : RUNTIME_DEFAULTS.key_env;
-    const keyEnvOk = typeof keyEnv === 'string' && (!keyEnv || RUNTIME_ENV_RE.test(keyEnv));
-    if (!keyEnvOk) {
-      runtimeIssue(issues, label + '.key_env 必须是空串或合法环境变量名',
-        label + '.key_env must be empty or a valid environment variable name');
-    }
-    const reasoningFormat = hasOwnField(item, 'reasoning_format')
-      ? item.reasoning_format : RUNTIME_DEFAULTS.reasoning_format;
-    const formatOk = typeof reasoningFormat === 'string' &&
-      REASONING_FORMATS.indexOf(reasoningFormat) >= 0;
-    if (!formatOk) {
-      runtimeIssue(issues, label + '.reasoning_format 非法：' + String(reasoningFormat),
-        label + '.reasoning_format is invalid: ' + String(reasoningFormat));
-    }
-    const baseUrl = runtimeText(item.base_url, label + '.base_url',
-      RUNTIME_LIMITS.providerBaseUrlMax, issues);
-    if (name === null || baseUrl === null) return;
-    providers.push({
-      name: name,
-      base_url: baseUrl.replace(/\/+$/, ''),
-      key_env: keyEnv,
-      reasoning_format: reasoningFormat
-    });
-  });
-  return providers;
-}
-
-/* Python reasoning.validate_model_profile 的「形状级」移植：只做对象/键集合/
-   默认档位与 capability 归一；完整 reasoning 规则仍以服务端为准。 */
-function normalizeModelProfile(raw, label, issues) {
-  if (!isRecord(raw)) {
-    runtimeIssue(issues, label + ' 必须是对象', label + ' must be an object');
-    return null;
-  }
-  if (!isJsonValue(raw)) {
-    runtimeIssue(issues, label + ' 只允许 JSON 值', label + ' must contain only JSON values');
-    return null;
-  }
-  const profile = clone(raw);
-  if (hasOwnField(profile, 'reasoning')) {
-    const reasoning = profile.reasoning;
-    if (reasoning === null) {
-      delete profile.reasoning;
-    } else if (reasoning === false) {
-      /* 显式 false = 明确不支持思考，原样保留。 */
-    } else if (!isRecord(reasoning)) {
-      runtimeIssue(issues, label + '.reasoning 必须是对象或 false',
-        label + '.reasoning must be an object or false');
-    } else {
-      runtimeKeys(reasoning, REASONING_PROFILE_FIELDS, label + '.reasoning', issues);
-      const efforts = reasoning.efforts;
-      const effortsOk = isRecord(efforts) && Object.keys(efforts).length > 0;
-      if (!effortsOk) {
-        runtimeIssue(issues, label + '.reasoning.efforts 必须是非空对象',
-          label + '.reasoning.efforts must be a non-empty object');
-      }
-      const normalized = { efforts: effortsOk ? clone(efforts) : {} };
-      if (hasOwnField(reasoning, 'format')) {
-        if (typeof reasoning.format !== 'string' ||
-            REASONING_FORMATS.indexOf(reasoning.format) < 0) {
-          runtimeIssue(issues, label + '.reasoning.format 非法：' + String(reasoning.format),
-            label + '.reasoning.format is invalid: ' + String(reasoning.format));
-        } else {
-          normalized.format = reasoning.format;
-        }
-      }
-      if (hasOwnField(reasoning, 'default') && reasoning.default !== null) {
-        const level = reasoning.default;
-        if (typeof level !== 'string' || !effortsOk || !hasOwnField(efforts, level)) {
-          runtimeIssue(issues, label + '.reasoning.default 必须是 efforts 中的档位',
-            label + '.reasoning.default must be one of the efforts levels');
-        } else {
-          normalized.default = level;
-        }
-      }
-      if (hasOwnField(reasoning, 'supports_reasoning_effort')) {
-        if (typeof reasoning.supports_reasoning_effort !== 'boolean') {
-          runtimeIssue(issues, label + '.reasoning.supports_reasoning_effort 必须是布尔值',
-            label + '.reasoning.supports_reasoning_effort must be a boolean');
-        } else {
-          normalized.supports_reasoning_effort = reasoning.supports_reasoning_effort;
-        }
-      }
-      profile.reasoning = normalized;
-    }
-  }
-  /* capability：字符串或 null，trim 后空串删除、长度 ≤ 2000（Python 同规则）。 */
-  if (hasOwnField(profile, 'capability')) {
-    const capability = profile.capability;
-    if (capability === null) {
-      delete profile.capability;
-    } else if (typeof capability !== 'string') {
-      runtimeIssue(issues, label + '.capability 必须是字符串或 null',
-        label + '.capability must be a string or null');
-    } else {
-      const text = capability.trim();
-      if (text.length > RUNTIME_LIMITS.capabilityMax) {
-        runtimeIssue(issues, label + '.capability 不能超过 ' + RUNTIME_LIMITS.capabilityMax + ' 个字符',
-          label + '.capability must not exceed ' + RUNTIME_LIMITS.capabilityMax + ' characters');
-      } else if (text) {
-        profile.capability = text;
-      } else {
-        delete profile.capability;
-      }
-    }
-  }
-  return profile;
-}
-
-function normalizeRuntimeModels(raw, providers, issues) {
-  if (!Array.isArray(raw)) {
-    runtimeIssue(issues, 'backends.models 必须是数组', 'backends.models must be a list');
-    return [];
-  }
-  const formats = Object.create(null);
-  providers.forEach(provider => { formats[provider.name] = provider.reasoning_format; });
-  const models = [];
-  const seen = Object.create(null);
-  raw.forEach((item, index) => {
-    const label = 'backends.models[' + index + ']';
-    if (!isRecord(item)) {
-      runtimeIssue(issues, label + ' 必须是对象', label + ' must be an object');
-      return;
-    }
-    runtimeKeys(item, MODEL_FIELDS, label, issues);
-    const id = runtimeId(item.id, label + '.id', issues);
-    if (id !== null) {
-      if (seen[id]) runtimeIssue(issues, 'model id 重复：' + id, 'Duplicate model: ' + id);
-      seen[id] = true;
-    }
-    const provider = runtimeId(item.provider, label + '.provider', issues);
-    if (provider !== null && formats[provider] === undefined) {
-      runtimeIssue(issues, 'model 引用了未知 provider：' + provider, 'Unknown provider: ' + provider);
-    }
-    const upstream = runtimeText(item.upstream, label + '.upstream', RUNTIME_LIMITS.upstreamMax, issues);
-    const profile = normalizeModelProfile(item.profile, label + '.profile', issues);
-    if (id === null || provider === null || upstream === null || profile === null) return;
-    models.push({ id: id, upstream: upstream, provider: provider, profile: profile });
-  });
-  return models;
-}
-
-function normalizeRuntimeJev(raw, issues) {
-  if (raw === null) return null;
-  if (!isRecord(raw)) {
-    runtimeIssue(issues, 'jev 必须是对象或 null', 'jev must be an object or null');
-    return null;
-  }
-  runtimeKeys(raw, JEV_FIELDS, 'jev', issues);
-  /* Python runtime._jev：id 必填（服务快照的身份），key_env 缺省为空串。 */
-  if (!hasOwnField(raw, 'id')) {
-    runtimeIssue(issues, 'jev.id 是必填字段', 'jev.id is required');
-    return null;
-  }
-  const id = runtimeId(raw.id, 'jev.id', issues);
-  const keyEnv = hasOwnField(raw, 'key_env') ? raw.key_env : RUNTIME_DEFAULTS.key_env;
-  const keyEnvOk = typeof keyEnv === 'string' && (!keyEnv || RUNTIME_ENV_RE.test(keyEnv));
-  if (!keyEnvOk) {
-    runtimeIssue(issues, 'jev.key_env 必须是空串或合法环境变量名',
-      'jev.key_env must be empty or a valid environment variable name');
-  }
-  let baseUrl = null;
-  if (typeof raw.base_url !== 'string') {
-    runtimeIssue(issues, 'jev.base_url 必须是 http/https URL', 'jev.base_url must be an http/https URL');
-  } else {
-    const text = raw.base_url.trim().replace(/\/+$/, '');
-    if (!isHttpUrl(text)) {
-      runtimeIssue(issues, 'jev.base_url 必须是 http/https URL 且不含 query/fragment',
-        'jev.base_url must be an http/https URL without query or fragment');
-    } else {
-      baseUrl = text;
-    }
-  }
-  const model = raw.model;
-  if (typeof model !== 'string' || !model.trim()) {
-    runtimeIssue(issues, 'jev.model 不能为空', 'jev.model must be nonempty');
-  }
-  const timeout = hasOwnField(raw, 'timeout_seconds')
-    ? raw.timeout_seconds : RUNTIME_DEFAULTS.timeout_seconds;
-  if (typeof timeout !== 'number' || !Number.isFinite(timeout) ||
-      timeout < RUNTIME_LIMITS.timeoutMin || timeout > RUNTIME_LIMITS.timeoutMax) {
-    runtimeIssue(issues, 'jev.timeout_seconds 必须是 [' + RUNTIME_LIMITS.timeoutMin + ', ' +
-      RUNTIME_LIMITS.timeoutMax + '] 内的有限数值',
-    'jev.timeout_seconds must be a finite number in [' + RUNTIME_LIMITS.timeoutMin + ', ' +
-      RUNTIME_LIMITS.timeoutMax + ']');
-  }
-  const instructions = hasOwnField(raw, 'instructions')
-    ? raw.instructions : RUNTIME_DEFAULTS.instructions;
-  if (typeof instructions !== 'string' || !instructions.trim()) {
-    runtimeIssue(issues, 'jev.instructions 不能为空', 'jev.instructions must be nonempty');
-  }
-  const stateTemplate = hasOwnField(raw, 'state_template')
-    ? raw.state_template : RUNTIME_DEFAULTS.state_template;
-  if (typeof stateTemplate !== 'string') {
-    runtimeIssue(issues, 'jev.state_template 必须是字符串', 'jev.state_template must be a string');
-  } else {
-    templateFieldIssues(stateTemplate, 'jev.state_template', issues);
-  }
-  if (id === null || baseUrl === null) return null;
-  /* 键顺序与 Python snapshot_dict() 一致：id 在前、key_env 在 model 之后。 */
-  return {
-    id: id,
-    base_url: baseUrl,
-    model: model,
-    key_env: keyEnv,
-    timeout_seconds: timeout,
-    instructions: instructions,
-    state_template: stateTemplate
-  };
-}
-
-function normalizeRuntimeWindow(raw, issues) {
-  if (!isRecord(raw)) {
-    runtimeIssue(issues, 'jev_window 必须是对象', 'jev_window must be an object');
-    return null;
-  }
-  runtimeKeys(raw, JEV_WINDOW_FIELDS, 'jev_window', issues);
-  const input = raw.input_tokens;
-  const context = raw.context_tokens;
-  const inputOk = typeof input === 'number' && Number.isInteger(input);
-  const contextOk = typeof context === 'number' && Number.isInteger(context);
-  if (!inputOk) {
-    runtimeIssue(issues, 'jev_window.input_tokens 必须是整数', 'jev_window.input_tokens must be an integer');
-  } else if (input < RUNTIME_LIMITS.inputTokensMin || input > RUNTIME_LIMITS.maxTokens) {
-    runtimeIssue(issues, 'jev_window.input_tokens 必须在 ' + RUNTIME_LIMITS.inputTokensMin +
-      '..' + RUNTIME_LIMITS.maxTokens + ' 之间',
-    'jev_window.input_tokens must be in ' + RUNTIME_LIMITS.inputTokensMin +
-      '..' + RUNTIME_LIMITS.maxTokens);
-  }
-  if (!contextOk) {
-    runtimeIssue(issues, 'jev_window.context_tokens 必须是整数', 'jev_window.context_tokens must be an integer');
-  } else if (context < RUNTIME_LIMITS.contextTokensMin || context > RUNTIME_LIMITS.maxTokens) {
-    runtimeIssue(issues, 'jev_window.context_tokens 必须在 ' + RUNTIME_LIMITS.contextTokensMin +
-      '..' + RUNTIME_LIMITS.maxTokens + ' 之间',
-    'jev_window.context_tokens must be in ' + RUNTIME_LIMITS.contextTokensMin +
-      '..' + RUNTIME_LIMITS.maxTokens);
-  }
-  if (inputOk && contextOk && input > context) {
-    runtimeIssue(issues, 'jev_window.input_tokens 不能大于 context_tokens',
-      'jev_window.input_tokens cannot exceed context_tokens');
-  }
-  return { input_tokens: input, context_tokens: context };
-}
-
-/* Python TimePeriod.from_dict / __post_init__ 的字段与校验。 */
-function normalizeRuntimePeriods(raw, issues) {
-  if (!Array.isArray(raw)) {
-    runtimeIssue(issues, 'time_periods 必须是数组', 'time_periods must be a list');
-    return [];
-  }
-  const periods = [];
-  const seen = Object.create(null);
-  const expectedKeys = TIME_PERIOD_FIELDS.slice().sort().join(',');
-  raw.forEach((item, index) => {
-    const label = 'time_periods[' + index + ']';
-    if (!isRecord(item)) {
-      runtimeIssue(issues, label + ' 必须是对象', label + ' must be an object');
-      return;
-    }
-    if (Object.keys(item).sort().join(',') !== expectedKeys) {
-      runtimeIssue(issues, label + ' 必须且只能包含 name/days/start/end',
-        label + ' needs exactly name/days/start/end');
-      return;
-    }
-    const name = item.name;
-    if (typeof name !== 'string' || !name.trim()) {
-      runtimeIssue(issues, label + '.name 不能为空', label + '.name must be nonempty');
-    } else if (seen[name]) {
-      runtimeIssue(issues, '时段名称重复：' + name, 'Duplicate period name: ' + name);
-    } else {
-      seen[name] = true;
-    }
-    const days = item.days;
-    const daySeen = Object.create(null);
-    if (!Array.isArray(days) || !days.length) {
-      runtimeIssue(issues, label + '.days 必须是非空数组', label + '.days must be a non-empty list');
-    } else {
-      days.forEach(day => {
-        if (typeof day !== 'number' || !Number.isInteger(day) || day < 0 || day > 6) {
-          runtimeIssue(issues, label + '.days 只能是 0..6 的整数', label + '.days must contain weekdays in [0,6]');
-          return;
-        }
-        if (daySeen[day]) {
-          runtimeIssue(issues, label + '.days 不能重复', label + '.days must be unique');
-        }
-        daySeen[day] = true;
-      });
-    }
-    const times = ['start', 'end'];
-    times.forEach(field => {
-      const value = item[field];
-      const match = typeof value === 'string' ? /^(\d{1,2}):(\d{1,2})$/.exec(value) : null;
-      const hour = match ? Number(match[1]) : -1;
-      const minute = match ? Number(match[2]) : -1;
-      if (!match || hour > 23 || minute > 59) {
-        runtimeIssue(issues, label + '.' + field + ' 必须使用 HH:MM',
-          label + '.' + field + ' must use HH:MM');
-      }
-    });
-    periods.push({ name: name, days: days, start: item.start, end: item.end });
-  });
-  return periods;
-}
-
-/* 严格解析四字段 → 规范化 runtime（默认值补齐）；任何 graph_parse_error 时返回 null。 */
-function normalizeRuntime(raw, issues) {
-  if (!isRecord(raw)) {
-    runtimeIssue(issues, '运行配置必须是对象', 'Runner config must be an object');
-    return null;
-  }
-  const before = issues.length;
-  runtimeKeys(raw, RUNTIME_FIELDS, 'runtime', issues);
-  const missing = RUNTIME_FIELDS.filter(field => !hasOwnField(raw, field));
-  if (missing.length) {
-    runtimeIssue(issues, '运行配置字段必须成组出现，缺少：' + missing.join(', '),
-      'Runtime fields must appear together; missing: ' + missing.join(', '));
-    return null;
-  }
-  let providers = [];
-  let models = [];
-  if (!isRecord(raw.backends)) {
-    runtimeIssue(issues, 'backends 必须是对象', 'backends must be an object');
-  } else {
-    runtimeKeys(raw.backends, BACKENDS_FIELDS, 'backends', issues);
-    providers = normalizeRuntimeProviders(raw.backends.providers, issues);
-    models = normalizeRuntimeModels(raw.backends.models, providers, issues);
-  }
-  const jev = normalizeRuntimeJev(raw.jev, issues);
-  const window = normalizeRuntimeWindow(raw.jev_window, issues);
-  const periods = normalizeRuntimePeriods(raw.time_periods, issues);
-  if (issues.length !== before) return null;
-  return {
-    backends: { providers: providers, models: models },
-    jev: jev,
-    jev_window: window,
-    time_periods: periods
-  };
-}
-
-function pickRuntimeFields(value) {
-  const out = {};
-  RUNTIME_FIELDS.forEach(field => { out[field] = value[field]; });
-  return out;
-}
-
-/* 内部树（嵌套 runtime）或 API envelope（扁平四字段）里取 runtime；无 runtime 返回 null。
-   严格契约下内部树恒带嵌套 runtime；扁平模板只出现在保存/试算 envelope 里。
-   返回值是「四字段容器」，未做字段校验（validateRuntime 负责）。 */
-function runtimeOf(value) {
-  if (!isRecord(value)) return null;
-  if (isRecord(value.runtime)) return value.runtime;
-  if (RUNTIME_FIELDS.some(field => hasOwnField(value, field))) return value;
-  return null;
-}
-
-function hasRuntime(value) {
-  return isRecord(runtimeOf(value));
-}
-
-/* 对「四字段容器」做成组校验 + 严格解析；flat 时先剔除 envelope 的其它键。 */
-function addRuntimeGroupIssues(raw, issues, flat) {
-  const local = [];
-  const missing = RUNTIME_FIELDS.filter(field => !hasOwnField(raw, field));
-  if (missing.length) {
-    runtimeIssue(local, '运行配置字段必须成组出现，缺少：' + missing.join(', '),
-      'Runtime fields must appear together; missing: ' + missing.join(', '));
-  } else {
-    normalizeRuntime(flat ? pickRuntimeFields(raw) : raw, local);
-  }
-  local.forEach(item => issues.push(item));
-}
-
-/* validate / validateRuntime 共用：只接受完整运行配置（嵌套 runtime 或扁平四字段）。
-   `runtime: null` 与「完全没有运行字段」都是旧文档形态，一律报硬错误：
-   前端不再维护「保存时再物化」的第二条路径。 */
-function addRuntimeEnvelopeIssues(value, issues) {
-  const hasNested = hasOwnField(value, 'runtime');
-  if (hasNested) {
-    if (!isRecord(value.runtime)) {
-      runtimeIssue(issues, '运行配置必须是对象：不接受 runtime:null（旧文档请重新导入完整 v4 文档）',
-        'Runner config must be an object: runtime:null is not accepted (re-import a complete v4 document)');
-      return;
-    }
-    addRuntimeGroupIssues(value.runtime, issues, false);
-    return;
-  }
-  addRuntimeGroupIssues(value, issues, true);
-}
-
-/* 公开 API：合法返回 []；支持 runtime 对象、内部树（嵌套）与 API envelope（扁平）。
-   缺少运行配置或 runtime:null 都是 graph_parse_error（保存/启用前的硬错误）。 */
-function validateRuntime(value) {
-  const issues = [];
-  if (!isRecord(value)) {
-    runtimeIssue(issues, '运行配置必须是对象', 'Runner config must be an object');
-    return finishIssues(issues);
-  }
-  addRuntimeEnvelopeIssues(value, issues);
-  return finishIssues(issues);
-}
-
-/* 导出/保存前的完整性守卫：缺字段或部分运行字段 → 抛带字段名的明确错误。
-   serialize() 与 controller 的保存 payload 共用（服务端同样会 422）。 */
-function requireCompleteRuntime(value, action) {
-  const runtime = runtimeOf(value);
-  const missing = RUNTIME_FIELDS.filter(field => !runtime || !hasOwnField(runtime, field));
-  if (missing.length) {
-    throw new Error('画布缺少运行配置字段（' + action + '）：' + missing.join(', ') +
-      '；四字段 backends/jev/jev_window/time_periods 必须成组出现');
-  }
-  const issues = [];
-  const normalized = normalizeRuntime(pickRuntimeFields(runtime), issues);
-  if (normalized === null) {
-    const first = issues.find(item => item.code === 'graph_parse_error') || issues[0];
-    throw new Error('画布运行配置非法（' + action + '）：' + (first ? first.zh : 'invalid runtime'));
-  }
-  return runtimeView(normalized);
-}
-
-/* Python _behavior_numbers 的 JS 等价：整数值数字输出整数；非整数用 pyFloat
-   包装成 Python repr（JSON.parse 无法区分 10 与 10.0，统一按整数归一）。 */
-function runtimeBehaviorNumbers(value) {
-  if (typeof value === 'number') return Number.isInteger(value) ? value : pyFloat(value);
-  if (Array.isArray(value)) return value.map(runtimeBehaviorNumbers);
-  if (isRecord(value)) {
-    const out = {};
-    Object.keys(value).forEach(key => { out[key] = runtimeBehaviorNumbers(value[key]); });
-    return out;
+/* 主 KEY 绑定规范化：唯一实现。导入、API envelope 与 document.createMinimalTree 共用；
+   与 router/routing/tree.py 的 _root_token_id_from_dict 校验逐字对齐：
+   JSON 整数、0..2147483647、缺失按 0（0 = 未绑定，只对停用草稿合法）。 */
+function normalizeRootTokenId(value) {
+  if (value === undefined || value === null) return 0;
+  if (typeof value !== 'number' || !Number.isInteger(value) ||
+      value < 0 || value > 2147483647) {
+    throw new Error('root_token_id must be an integer in [0,2147483647]');
   }
   return value;
 }
 
-/* runtime → 只含契约字段的深拷贝投影（剔除未知/派生字段），保持数组输入顺序。 */
-function runtimeView(runtime) {
-  const backends = isRecord(runtime) && isRecord(runtime.backends) ? runtime.backends : {};
-  const providers = (Array.isArray(backends.providers) ? backends.providers : [])
-    .filter(isRecord)
-    .map(provider => ({
-      name: provider.name,
-      base_url: provider.base_url,
-      key_env: provider.key_env,
-      reasoning_format: provider.reasoning_format
-    }));
-  const models = (Array.isArray(backends.models) ? backends.models : [])
-    .filter(isRecord)
-    .map(model => ({
-      id: model.id,
-      upstream: model.upstream,
-      provider: model.provider,
-      profile: isRecord(model.profile) ? withoutSecretFields(model.profile) : {}
-    }));
-  const jevRaw = isRecord(runtime) && isRecord(runtime.jev) ? runtime.jev : null;
-  const jev = jevRaw === null ? null : {
-    id: jevRaw.id,
-    base_url: jevRaw.base_url,
-    model: jevRaw.model,
-    key_env: hasOwnField(jevRaw, 'key_env') ? jevRaw.key_env : RUNTIME_DEFAULTS.key_env,
-    timeout_seconds: hasOwnField(jevRaw, 'timeout_seconds')
-      ? jevRaw.timeout_seconds : RUNTIME_DEFAULTS.timeout_seconds,
-    instructions: hasOwnField(jevRaw, 'instructions')
-      ? jevRaw.instructions : RUNTIME_DEFAULTS.instructions,
-    state_template: hasOwnField(jevRaw, 'state_template')
-      ? jevRaw.state_template : RUNTIME_DEFAULTS.state_template
-  };
-  const windowRaw = isRecord(runtime) && isRecord(runtime.jev_window) ? runtime.jev_window : {};
-  const periods = (isRecord(runtime) && Array.isArray(runtime.time_periods)
-    ? runtime.time_periods : [])
-    .filter(isRecord)
-    .map(period => ({
-      name: period.name,
-      days: Array.isArray(period.days) ? period.days.slice() : [],
-      start: period.start,
-      end: period.end
-    }));
-  return {
-    backends: { providers: providers, models: models },
-    jev: jev,
-    jev_window: {
-      input_tokens: windowRaw.input_tokens,
-      context_tokens: windowRaw.context_tokens
-    },
-    time_periods: periods
-  };
-}
-
-/* 契约投影：tree / runtime 对象 / 扁平 envelope 均可，无 runtime 返回 null。
-   canonical 用它做字段/顺序归一，数字是原生 JS number（Python repr 由
-   behaviorCanonical 里的 runtimeBehaviorNumbers 处理）。 */
-function runtimeBehaviorView(value) {
-  const runtime = runtimeOf(value);
-  return runtime ? runtimeView(runtime) : null;
-}
-
-/* 导出用投影（serialize / 保存 payload）：与 runtimeBehaviorView 同一份字段集合、
-   同样接受 tree / runtime 对象 / 扁平 envelope；无 runtime 返回 null。 */
-function runtimeDocumentView(value) {
-  const runtime = runtimeOf(value);
-  return runtime ? runtimeView(runtime) : null;
-}
-
-/* ── 6. 行为 canonical / changeKind（§2.8） ─────────────────────────── */
-
-/* 已下线的 target 字段：旧文档仍可导入，但不在草稿/导出里继续携带。 */
-function stripRemovedTargetFields(root) {
-  if (!isRecord(root) || !Array.isArray(root.nodes)) return root;
-  root.nodes.forEach(node => {
-    if (!isRecord(node) || node.type !== 'target') return;
-    delete node.strategy;
-    delete node.capability;
-  });
-  return root;
-}
-
-function normalizedNode(node, includeDisplay) {
-  const output = { id: String(node.id == null ? '' : node.id), type: node.type };
-  if (node.type === 'question') {
-    output.question_type = node.question_type;
-    output.instructions = node.instructions;
-    /* 与 Python graph_behavior_dict 对齐：只投影该问题类型真正携带的字段，
-       noul 不出现 options/criteria，choice 不出现 criteria，score 不出现 options。
-       惰性空字段不进入 behavior，避免语义无变化的编辑 bump revision。 */
-    if (node.question_type === 'choice' && Array.isArray(node.options) && node.options.length) {
-      output.options = node.options.map(option => ({
-        key: option && option.key,
-        label: option && option.label,
-        capability: option && option.capability
-      }));
-    } else if (node.question_type === 'score' && node.criteria != null) {
-      output.criteria = Array.isArray(node.criteria)
-        ? node.criteria.map(level => (typeof level === 'number' ? pyFloat(level) : level))
-        : node.criteria;
-    }
-  } else if (node.type === 'logic') {
-    output.operator = node.operator;
-  } else if (node.type === 'condition') {
-    output.source = node.source;
-    if (Array.isArray(node.contains_any) && node.contains_any.length) {
-      output.contains_any = node.contains_any.slice();
-    }
-    if (Array.isArray(node.periods) && node.periods.length) {
-      output.periods = node.periods.slice();
-    }
-  } else if (node.type === 'target') {
-    output.models = (Array.isArray(node.models) ? node.models : []).map(item => ({
-      model: item && item.model,
-      reasoning: item && item.reasoning != null ? item.reasoning : null
-    }));
-    output.priority = node.priority;
-  }
-  if (includeDisplay) {
-    output.title = node.title == null ? '' : node.title;
-    output.position = isRecord(node.position) &&
-      isFiniteNumber(node.position.x) && isFiniteNumber(node.position.y)
-      ? { x: node.position.x, y: node.position.y }
-      : null;
-  }
-  return output;
-}
-
-function normalizedEdge(edge) {
-  const condition = edge.condition;
-  return {
-    source: edge.source,
-    source_port: edge.source_port,
-    target: edge.target,
-    target_port: edge.target_port,
-    condition: condition == null ? null : {
-      op: condition.op,
-      /* 数值阈值在 Python 侧是 float（1 → "1.0"），布尔 is 保持 true/false。 */
-      value: typeof condition.value === 'number' ? pyFloat(condition.value) : condition.value
-    }
-  };
-}
-
-function sortNodes(nodes) {
-  return nodes.slice().sort((a, b) => {
-    if (a.id < b.id) return -1;
-    if (a.id > b.id) return 1;
-    return 0;
-  });
-}
-
-function sortEdges(edges) {
-  return edges.slice().sort((a, b) => {
-    if (a.target !== b.target) return a.target < b.target ? -1 : 1;
-    const slotA = slotSortKey(a.target_port);
-    const slotB = slotSortKey(b.target_port);
-    if (slotA !== slotB) return slotA - slotB;
-    if (a.source !== b.source) return a.source < b.source ? -1 : 1;
-    if (a.source_port !== b.source_port) return a.source_port < b.source_port ? -1 : 1;
-    return 0;
-  });
-}
-
-function rootView(graph, includeDisplay) {
-  const nodes = Array.isArray(graph.nodes) ? graph.nodes : [];
-  const edges = Array.isArray(graph.edges) ? graph.edges : [];
-  return {
-    type: 'graph',
-    error_fallback: graph.error_fallback == null ? null : graph.error_fallback,
-    nodes: sortNodes(nodes.filter(node => isRecord(node)).map(node => normalizedNode(node, includeDisplay))),
-    edges: sortEdges(edges.filter(edge => isRecord(edge)).map(normalizedEdge))
-  };
-}
-
-/* Python len()/sorted() 的 Unicode 语义：按码点（而不是 UTF-16 码元）计数与排序。
-   非 BMP 字符（如 emoji）在 UTF-16 里是代理对，`.length` 与默认 `sort()` 会与服务端
-   码点口径分歧，进而让 behavior canonical / behavior_sha256 跨运行时不一致。 */
-function compareCodePoints(left, right) {
-  const a = Array.from(left);
-  const b = Array.from(right);
-  const length = Math.min(a.length, b.length);
-  for (let index = 0; index < length; index += 1) {
-    const difference = a[index].codePointAt(0) - b[index].codePointAt(0);
-    if (difference !== 0) return difference;
-  }
-  return a.length - b.length;
-}
-
-/* 部门规范化：唯一实现。导入、API envelope 与 createMinimalTree 共用；
-   失败一律抛 Error，由调用方（parseImport）转成 graph_parse_error。 */
-function normalizeDepartments(value) {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) throw new Error('departments must be a list of strings');
-  const values = value.map(item => {
-    if (typeof item !== 'string') throw new Error('departments must be a list of strings');
-    const department = item.trim();
-    /* 与 Python 的 len(value) > 64 及控制字符检查一样按码点扫描。 */
-    const codePoints = Array.from(department);
-    if (!codePoints.length || codePoints.length > 64 ||
-        codePoints.some(char => char.codePointAt(0) < 0x20 || char.codePointAt(0) === 0x7f)) {
-      throw new Error('department is empty, too long, or contains control characters');
-    }
-    return department;
-  });
-  if (new Set(values).size !== values.length) throw new Error('duplicate department');
-  return values.sort(compareCodePoints);
-}
-
-/* 宽松版本：行为/可编辑 canonical 必须永远可计算（changeKind 对任意草稿调用），
-   非法部门在 validate 里作为硬 Issue 报告，不在这里抛异常。 */
-function departmentsOf(tree) {
+function rootTokenIdOf(tree) {
   try {
-    return normalizeDepartments(isRecord(tree) ? tree.departments : undefined);
+    return normalizeRootTokenId(isRecord(tree) ? tree.root_token_id : undefined);
   } catch (error) {
-    return [];
+    return 0;
   }
 }
 
-function envelopeParts(tree) {
-  const value = isRecord(tree) ? tree : {};
-  const sticky = isRecord(value.sticky) ? value.sticky : {};
-  return {
-    name: value.name == null ? '' : value.name,
-    departments: departmentsOf(value),
-    timezone: isNonEmptyString(value.timezone) ? value.timezone : 'Asia/Shanghai',
-    sticky: {
-      enabled: sticky.enabled === true,
-      ttl_seconds: isFiniteNumber(Number(sticky.ttl_seconds)) ? Number(sticky.ttl_seconds) : 1800
-    },
-    root: graphOf(value) || { id: 'root', type: 'graph', nodes: [], edges: [] }
-  };
-}
 
-function behaviorCanonical(tree) {
-  const parts = envelopeParts(tree);
-  const view = {
-    departments: parts.departments,
-    timezone: parts.timezone,
-    sticky: parts.sticky,
-    root: rootView(parts.root, false)
-  };
-  /* 自包含运行配置属于行为：四字段参与 canonical（与服务端 tree_behavior_dict 同序）。
-     整数值数字归一为 int、非整数走 Python repr，保证与 tree_revision_of 逐字节一致。 */
-  const runtime = runtimeBehaviorView(tree);
-  if (runtime) Object.assign(view, runtimeBehaviorNumbers(runtime));
-  return stableStringify(view);
-}
-
-function editableCanonical(tree, stripPosition) {
-  const parts = envelopeParts(tree);
-  const view = rootView(parts.root, true);
-  if (stripPosition) {
-    view.nodes.forEach(node => { delete node.position; });
-  }
-  const canonical = {
-    name: parts.name,
-    departments: parts.departments,
-    timezone: parts.timezone,
-    sticky: parts.sticky,
-    root: view
-  };
-  /* runtime 变更属于 behavior（不是 display/layout），但必须参与 clean 判定。 */
-  const runtime = runtimeBehaviorView(tree);
-  if (runtime) canonical.runtime = runtime;
-  return stableStringify(canonical);
-}
-
-function changeKind(before, after) {
-  if (editableCanonical(before, false) === editableCanonical(after, false)) return 'clean';
-  if (behaviorCanonical(before) !== behaviorCanonical(after)) return 'behavior';
-  if (editableCanonical(before, true) !== editableCanonical(after, true)) return 'display';
-  return 'layout';
-}
-
-/* ── 7. 自动布局（DAG 分层；只写 position） ────────────────────────── */
+/* ── 6. 自动布局（DAG 分层；只写 position） ────────────────────────── */
 
 function layoutPositions(mode, graphValue) {
   const graph = graphOf(graphValue) || graphValue || { nodes: [], edges: [] };
@@ -2095,7 +1289,7 @@ function layoutPositions(mode, graphValue) {
   return positions;
 }
 
-/* ── 8. 导入 / 导出 ────────────────────────────────────────────────── */
+/* ── 7. 文档边界（顶层 canvas ↔ 内部 node.position） ───────────────── */
 
 /* 顶层 canvas → 内部 node.position（文件文档与 API envelope 共用同一边界）。 */
 function dispatchCanvas(tree) {
@@ -2114,7 +1308,7 @@ function dispatchCanvas(tree) {
 }
 
 /* 内部 node.position → 顶层 canvas（导出前调用；就地修改并返回 tree）。 */
-/* 顶层 canvas 收集器。`round` 只用于文件导出（旧 serialize 的整洁格式）；
+/* 顶层 canvas 收集器。`round` 只用于文件导出（document.serialize 的整洁格式）；
    API 保存必须保留原始数值——服务端原样存回，取整会让回包坐标与草稿不一致，
    草稿永远判成 layout dirty。 */
 function collectCanvas(tree, options) {
@@ -2139,266 +1333,8 @@ function collectCanvas(tree, options) {
   return tree;
 }
 
-function serialize(tree) {
-  const parts = envelopeParts(tree);
-  const document = {
-    kind: KIND,
-    version: VERSION,
-    name: parts.name,
-    departments: parts.departments,
-    enabled: isRecord(tree) && tree.enabled === true,
-    default: isRecord(tree) && tree.default === true,
-    timezone: parts.timezone,
-    sticky: parts.sticky,
-    root: stripRemovedTargetFields(clone(parts.root))
-  };
-  /* 自包含文档：四字段无条件平铺（jev 可为 null）；缺字段/部分字段时抛明确错误，
-     与 parseImport、服务端 tree_from_dict 一样不维护「旧文档」导出分支。 */
-  Object.assign(document, requireCompleteRuntime(tree, '导出'));
-  /* 导出：节点位置收集进顶层 canvas，节点对象只留逻辑字段；没有坐标时不输出 canvas。 */
-  return JSON.stringify(collectCanvas(document, { round: true }), null, 2);
-}
 
-function parseImport(text) {
-  if (typeof text !== 'string') {
-    return { ok: false, error: '导入内容必须是 JSON 字符串', issues: [] };
-  }
-  let data;
-  try {
-    data = JSON.parse(text);
-  } catch (error) {
-    return { ok: false, error: 'JSON 解析失败：' + error.message, issues: [] };
-  }
-  if (!isRecord(data) || data.kind !== KIND || data.version !== VERSION) {
-    return { ok: false, error: REJECT_MESSAGE, issues: [] };
-  }
-  const unknownImportFields = Object.keys(data).filter(key => IMPORT_FIELDS.indexOf(key) < 0).sort();
-  if (unknownImportFields.length) {
-    const text = '导入 envelope 含未知字段：' + unknownImportFields.join(', ');
-    return {
-      ok: false,
-      error: text,
-      issues: [issue('graph_parse_error', text, 'Import envelope has unknown fields: ' + unknownImportFields.join(', '))],
-    };
-  }
-  /* canvas 与四字段 runtime 都是可选顶层字段：缺失不报，成组规则单独校验。 */
-  const missingImportFields = IMPORT_FIELDS
-    .filter(field => field !== 'canvas' && RUNTIME_FIELDS.indexOf(field) < 0)
-    .filter(field => !Object.prototype.hasOwnProperty.call(data, field)).sort();
-  if (missingImportFields.length) {
-    const fields = missingImportFields.join(', ');
-    return {
-      ok: false,
-      error: PARSE_ERROR_ZH,
-      issues: [issue(
-        'graph_parse_error',
-        '图解析失败：导入 envelope 缺少必需字段：' + fields,
-        'Graph parse failed: import envelope is missing required fields: ' + fields
-      )]
-    };
-  }
-  /* v4 envelope：enabled/default 必须是 boolean 且 default => enabled；
-     departments 必须能规范化（失败转成 graph_parse_error，绝不让异常中断导入）。 */
-  const lifecycleIssues = [];
-  if (typeof data.enabled !== 'boolean') {
-    lifecycleIssues.push(issue('graph_parse_error', 'enabled 必须是 boolean',
-      'enabled must be a boolean'));
-  }
-  if (typeof data.default !== 'boolean') {
-    lifecycleIssues.push(issue('graph_parse_error', 'default 必须是 boolean',
-      'default must be a boolean'));
-  }
-  if (data.default === true && data.enabled !== true) {
-    lifecycleIssues.push(issue('graph_parse_error', 'default graph must be enabled',
-      'default graph must be enabled'));
-  }
-  let departments = [];
-  try {
-    departments = normalizeDepartments(data.departments);
-  } catch (error) {
-    lifecycleIssues.push(issue('graph_parse_error', 'departments 非法：' + error.message,
-      'Invalid departments: ' + error.message));
-  }
-  if (lifecycleIssues.length) {
-    return { ok: false, error: PARSE_ERROR_ZH, issues: finishIssues(lifecycleIssues) };
-  }
-  /* 密钥与派生的密钥状态只存在于服务端：文档任意层级出现即整体拒绝。 */
-  const secretField = findSecretField(data);
-  if (secretField) {
-    const textZh = '导入文档不允许出现密钥字段：' + secretField;
-    return {
-      ok: false,
-      error: textZh,
-      issues: [issue(
-        'graph_parse_error',
-        textZh,
-        'Import document must not contain secret fields: ' + secretField
-      )]
-    };
-  }
-  const raw = data.root;
-  if (!isRecord(raw) || raw.type !== 'graph' || !Array.isArray(raw.nodes) || !Array.isArray(raw.edges)) {
-    /* kind/version 正确的 v4 但 root 形状非法：按 §5.2 报 graph_parse_error（zh/en），
-       固定拒绝文案只留给旧 jev / version 2 / 错误 kind。 */
-    return {
-      ok: false,
-      error: PARSE_ERROR_ZH,
-      issues: [issue('graph_parse_error', PARSE_ERROR_ZH, PARSE_ERROR_EN)]
-    };
-  }
-  const graph = stripRemovedTargetFields(clone(raw));
-  graph.id = isNonEmptyString(graph.id) ? graph.id : 'root';
-  graph.type = 'graph';
-  /* 非对象条目不做静默丢弃：保留在 tree 中交给 validate 报 graph_parse_error。 */
-  if (!graph.error_fallback && graph.error_fallback !== null) graph.error_fallback = null;
-
-  /* 严格单格式：节点对象不再接受 position，画布坐标只能来自顶层 canvas。 */
-  const legacyPositions = graph.nodes.filter(node =>
-    isRecord(node) && Object.prototype.hasOwnProperty.call(node, 'position'));
-  if (legacyPositions.length) {
-    const ids = legacyPositions.map(node => String(node.id || '')).sort().join(', ');
-    return {
-      ok: false,
-      error: PARSE_ERROR_ZH,
-      issues: [issue(
-        'graph_parse_error',
-        '图解析失败：节点对象不再接受 position 字段（画布坐标请改用顶层 canvas）：' + ids,
-        'Graph parse failed: node objects no longer accept a position field (use the top-level canvas): ' + ids
-      )]
-    };
-  }
-
-  /* 四字段必须成组出现（严格自包含）：全缺失或部分缺失都整体拒绝，绝不再接受
-     「旧文档」并交给数据库补齐。 */
-  const missingRuntime = RUNTIME_FIELDS.filter(field => !hasOwnField(data, field)).sort();
-  if (missingRuntime.length) {
-    const textZh = '运行配置字段必须成组出现，缺少：' + missingRuntime.join(', ');
-    return {
-      ok: false,
-      error: textZh,
-      issues: [issue(
-        'graph_parse_error',
-        textZh,
-        'Runtime fields must appear together; missing: ' + missingRuntime.join(', ')
-      )]
-    };
-  }
-  const runtimeIssues = [];
-  const runtime = normalizeRuntime(pickRuntimeFields(data), runtimeIssues);
-  /* 运行时默认值（jev 缺省键、key_env、reasoning_format）在导入时补齐，
-     使 serialize(parseImport(x)) 稳定且行为 canonical 与 Python 一致。 */
-  if (runtime === null) {
-    return { ok: false, error: PARSE_ERROR_ZH, issues: finishIssues(runtimeIssues) };
-  }
-
-  /* canvas 形状/引用校验在分发前完成；坐标集中顶层 canvas，导入时分发回内部 node.position。 */
-  const canvasIssues = [];
-  validateCanvas(data.canvas, graph, canvasIssues);
-  dispatchCanvas({ root: graph, canvas: data.canvas });
-
-  const positions = layoutPositions('dag', graph);
-  graph.nodes.forEach(node => {
-    if (!isRecord(node)) return;
-    const position = node.position;
-    const valid = isRecord(position) && isFiniteNumber(position.x) && isFiniteNumber(position.y);
-    if (!valid) {
-      const fallback = positions[node.id] || { x: 30, y: 30 };
-      node.position = { x: fallback.x, y: fallback.y };
-    }
-  });
-
-  const rawSticky = data.sticky === null ? {} : data.sticky;
-  const tree = {
-    name: data.name,
-    departments: departments,
-    enabled: false,
-    default: false,
-    timezone: data.timezone,
-    sticky: rawSticky,
-    root: graph,
-    /* 导入输出的内部树只带嵌套 runtime；保存/试算时再由 runtimeDocumentView 投影成
-       扁平四字段（服务端文档形态），内部不保留任何「无 runtime」中间态。 */
-    runtime: runtime
-  };
-  const issues = finishIssues(canvasIssues.concat(validate(tree)));
-  /* 结构错误在应用前拒绝：非对象节点/边或非数组字段会让 renderAll 半途崩溃，
-     必须让 applyImport 拿到 ok:false 而不是一个「带 Issue 的成功」。 */
-  /* 拒绝文案：存在 graph_parse_error 时沿用固定解析失败文案（既有测试与
-     toast 依赖它），其余硬错误（如 invalid_timezone）用其首条 Issue 文案。 */
-  const parseError = issues.find(item => item.code === 'graph_parse_error');
-  const hard = parseError || issues.find(item => item.level !== 'hint');
-  if (hard) return { ok: false, error: parseError ? PARSE_ERROR_ZH : hard.zh, issues: issues };
-  /* 合法输入通过校验后再归一 sticky。 */
-  tree.sticky = {
-    enabled: rawSticky.enabled === true,
-    ttl_seconds: rawSticky.ttl_seconds === undefined ? 1800 : rawSticky.ttl_seconds
-  };
-  return { ok: true, tree: tree, issues: issues };
-}
-
-/* ── 9. 新建最小图 ─────────────────────────────────────────────────── */
-
-/* 新建最小图：必须收到完整 runtime（createRuntime()/createMinimalTree 调用方负责），
-   模型也必须在 runtime 快照里（Python 保存时 target 引用快照外模型是硬错误）。
-   缺 runtime、runtime 非法或模型不在快照里都抛明确错误，不做数据库/默认物化。 */
-function createMinimalTree(model, runtime) {
-  const targetModel = isNonEmptyString(model)
-    ? model
-    : (isRecord(runtime) && isRecord(runtime.backends) &&
-        Array.isArray(runtime.backends.models) && runtime.backends.models.length
-      ? runtime.backends.models[0].id
-      : '');
-  const issues = [];
-  const normalized = isRecord(runtime)
-    ? normalizeRuntime(runtime, issues)
-    : null;
-  if (normalized === null) {
-    const first = issues.find(item => item.code === 'graph_parse_error') || issues[0];
-    throw new Error('createMinimalTree 需要完整运行配置：' +
-      (first ? first.zh : 'runtime must be a complete backends/jev/jev_window/time_periods object'));
-  }
-  const known = normalized.backends.models.some(item => item && item.id === targetModel);
-  if (!known) {
-    throw new Error('运行配置中没有模型 ' + String(targetModel) +
-      '：画布 target 必须引用快照内模型（runtime is missing model ' + String(targetModel) + '）');
-  }
-  return {
-    name: '新决策组',
-    departments: [],
-    enabled: false,
-    default: false,
-    timezone: 'Asia/Shanghai',
-    sticky: { enabled: false, ttl_seconds: 1800 },
-    runtime: normalized,
-    root: {
-      id: 'root',
-      type: 'graph',
-      nodes: [
-        { id: 'start', type: 'start', position: { x: 40, y: 180 } },
-        {
-          id: 'target-1',
-          type: 'target',
-          models: [{ model: targetModel }],
-          priority: 1,
-          position: { x: 420, y: 180 }
-        }
-      ],
-      edges: [
-        {
-          id: 'e-start-out-target-1-in_1',
-          source: 'start',
-          source_port: 'out',
-          target: 'target-1',
-          target_port: 'in_1',
-          condition: null
-        }
-      ],
-      error_fallback: 'target-1'
-    }
-  };
-}
-
-/* ── 10. 导出 ──────────────────────────────────────────────────────── */
+/* ── 8. 导出 ──────────────────────────────────────────────────────── */
 
 export {
   VERSION,
@@ -2410,17 +1346,10 @@ export {
   NODE_TYPES,
   HINTS,
   THRESHOLD_LIMIT,
-  REJECT_MESSAGE,
-  RUNTIME_FIELDS,
-  RUNTIME_SECRET_FIELDS,
-  isSecretField,
-  withoutSecretFields,
-  RUNTIME_DEFAULTS,
-  RUNTIME_LIMITS,
-  REASONING_FORMATS,
-  clone,
-  stableStringify,
-  normalizeDepartments,
+  PARSE_ERROR_ZH,
+  PARSE_ERROR_EN,
+  normalizeRootTokenId,
+  rootTokenIdOf,
   graphOf,
   findNode,
   portsOf,
@@ -2436,23 +1365,15 @@ export {
   canConnect,
   isTimeZone,
   nextSlot,
+  slotSortKey,
   addEdge,
   removeEdge,
   removeNode,
   removeOption,
   renameOptionKey,
   validate,
-  behaviorCanonical,
-  changeKind,
-  runtimeOf,
-  hasRuntime,
-  validateRuntime,
-  runtimeBehaviorView,
-  runtimeDocumentView,
+  validateCanvas,
   layoutPositions,
   dispatchCanvas,
   collectCanvas,
-  serialize,
-  parseImport,
-  createMinimalTree,
 };

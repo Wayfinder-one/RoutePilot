@@ -7,8 +7,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { DraftStore, HISTORY_LIMIT } from '../router/console/routing/draft.js';
-import { createMinimalTree, clone } from '../router/console/routing/graph.js';
+import { clone } from '../router/console/routing/runtime-schema.js';
 import * as RTGraph from '../router/console/routing/graph.js';
+import { createMinimalTree } from '../router/console/routing/document.js';
+import * as RTDocument from '../router/console/routing/document.js';
+import * as RTSchema from '../router/console/routing/runtime-schema.js';
 import { RoutingController } from '../router/console/routing/controller.js';
 import { api } from '../router/console/api.js';
 
@@ -282,25 +285,25 @@ test('subscribers observe load/change/undo/redo/saved events', () => {
   assert.deepEqual(seen, ['load', 'change', 'undo', 'redo', 'saved']);
 });
 
-/* ── v4 生命周期与草稿语义的边界（Task 8 canonical 行为测试）────────────
-   `departments` 是行为（参与 tree_revision/behaviorCanonical）；`enabled` /
+/* ── 生命周期与草稿语义的边界（Task 8 canonical 行为测试）────────────
+   `root_token_id` 是行为（参与 tree_revision/behaviorCanonical）；`enabled` /
    `default` 是服务端生命周期（只经 enable/disable/default 端点写入，普通保存
-   不得携带）。这条契约一旦反过来，部门编辑会被当生命周期丢弃、或启停被当
+   不得携带）。这条契约一旦反过来，换绑主 KEY 会被当生命周期丢弃、或启停被当
    行为改动导致每次脏检查都误报。 */
-test('departments are behavior while enabled and default are lifecycle only', () => {
+test('the main KEY binding is behavior while enabled and default are lifecycle only', () => {
   const store = storeWith();
-  assert.equal(store.change('behavior', tree => { tree.departments = ['财务部']; }), true);
+  assert.equal(store.change('behavior', tree => { tree.root_token_id = 2; }), true);
   assert.equal(store.dirtyKind, 'behavior');
   store.undo();
   const before = store.tree;
   store.tree.enabled = true;
   store.tree.default = true;
-  assert.equal(RTGraph.behaviorCanonical(before), RTGraph.behaviorCanonical(store.tree));
+  assert.equal(RTDocument.behaviorCanonical(before), RTDocument.behaviorCanonical(store.tree));
 });
 
-/* 生命周期回包把 enabled/default 写进基线时不能把草稿判脏；部门改动必须判脏。
+/* 生命周期回包把 enabled/default 写进基线时不能把草稿判脏；主 KEY 换绑必须判脏。
    两者都走 markSaved：changeKind 只比较 behavior/editable canonical。 */
-test('a lifecycle-only baseline keeps the draft clean while departments dirty it', () => {
+test('a lifecycle-only baseline keeps the draft clean while the main KEY dirties it', () => {
   const store = storeWith();
   const lifecycle = clone(store.tree);
   lifecycle.enabled = true;
@@ -315,8 +318,8 @@ test('a lifecycle-only baseline keeps the draft clean while departments dirty it
   assert.equal(store.markSaved(next), true);
   assert.equal(store.dirtyKind, 'clean', 'clearing default must not dirty the draft');
 
-  assert.equal(store.change('behavior', tree => { tree.departments = ['财务部']; }), true);
-  assert.equal(store.dirtyKind, 'behavior', 'departments must be a behavior edit');
+  assert.equal(store.change('behavior', tree => { tree.root_token_id = 2; }), true);
+  assert.equal(store.dirtyKind, 'behavior', 'the main KEY binding must be a behavior edit');
 });
 
 /* ── RoutingController 生命周期编排（Task 8 §Step 3）───────────────────
@@ -342,13 +345,13 @@ function lifecycleHooks(store) {
   };
 }
 
-/* 服务端 GET /admin/trees/{id} / lifecycle 回包里的完整 v4 envelope：
+/* 服务端 GET /admin/trees/{id} / lifecycle 回包里的完整 v7 envelope：
    serialize 产出的就是 API/文件同一形状（顶层 canvas + 扁平四运行字段）。 */
 function serverDocument(id, overrides) {
-  const document = JSON.parse(RTGraph.serialize(minimalTree()));
+  const document = JSON.parse(RTDocument.serialize(minimalTree()));
   document.id = id;
   document.name = 'QA ' + id;
-  document.departments = [];
+  document.root_token_id = 0;
   return Object.assign(document, {
     tree_revision: 'a'.repeat(64),
     updated_at: '2026-11-24T00:00:00+00:00',
@@ -383,7 +386,7 @@ test('setEnabled adopts the server enabled/default flags instead of default = en
           updated_at: '2026-11-24T00:00:01+00:00',
         }),
         serverDocument(treeId, {
-          enabled: true, default: false, departments: ['财务部'],
+          enabled: true, default: false, root_token_id: 2,
           tree_revision: 'e'.repeat(64), document_sha256: 'f'.repeat(64),
           updated_at: '2026-11-24T00:00:02+00:00',
         }),
@@ -405,14 +408,14 @@ test('setEnabled adopts the server enabled/default flags instead of default = en
     assert.equal(store.saved.enabled, true);
     assert.equal(store.saved.default, false,
       'the save baseline must keep the server-returned default flag');
-    /* 生命周期写改写文件字节：保存基线必须同步 revision/hash/部门，否则下一次
-       普通保存必然 409 graph_conflict。 */
+    /* 生命周期写改写文件字节：保存基线必须同步 revision/hash/主 KEY 绑定，
+       否则下一次普通保存必然 409 graph_conflict。 */
     assert.equal(store.tree.tree_revision, 'e'.repeat(64));
     assert.equal(store.saved.tree_revision, 'e'.repeat(64));
     assert.equal(store.tree.document_sha256, 'f'.repeat(64));
     assert.equal(store.saved.document_sha256, 'f'.repeat(64));
-    assert.deepEqual(store.tree.departments, ['财务部']);
-    assert.deepEqual(store.saved.departments, ['财务部']);
+    assert.equal(store.tree.root_token_id, 2);
+    assert.equal(store.saved.root_token_id, 2);
     assert.equal(store.dirtyKind, 'clean', 'a lifecycle response must not dirty the draft');
     assert.equal(controller.snapshotRevision, 'rev-2');
     assert.equal(controller.trees.length, 2);
@@ -493,6 +496,176 @@ test('setDefault exists and merges the returned envelope into the save baseline'
       'setDefault must re-render the tree selector');
   } finally {
     api.put = originalPut;
+    api.post = originalPost;
+  }
+});
+
+/* ── 导入 / 导出（Task 10）：文件名与版本门都必须是 v7 ──────────────────
+   exportTree 的下载文件名是 -v7.json；applyImport 走 graph.parseImport 的
+   固定拒绝文案，v5/v6 文档（version 5 / 6、token_ids）不会被静默转换。 */
+test('exportTree downloads a v7 document and import rejects v5 and v6', () => {
+  const originalDocument = globalThis.document;
+  const downloads = [];
+  globalThis.document = {
+    createElement: () => ({
+      setAttribute() {}, remove() {},
+      click() { downloads.push(this.download); },
+      set href(value) {}, get href() { return ''; },
+      download: '', rel: '',
+    }),
+    body: { appendChild() {} },
+  };
+  try {
+    const { store, controller, hooks } = lifecycleFixture('tree-export');
+    assert.equal(controller.exportTree(), true);
+    assert.deepEqual(downloads, ['tree-export.sr-routing-graph-v7.json'],
+      'the exported file name must advertise the v7 envelope');
+
+    /* v7 导入：root_token_id 随整图替换，且是一次可撤销的 behavior 变更。
+       导入文件是纯 v7 文档（服务端的 id/revision/hash 不是文件字段）。 */
+    const doc = JSON.parse(RTDocument.serialize(minimalTree()));
+    doc.name = '导入的组';
+    doc.root_token_id = 3;
+    assert.equal(controller.applyImport(JSON.stringify(doc)), true);
+    assert.equal(store.tree.name, '导入的组');
+    assert.equal(store.tree.root_token_id, 3);
+    assert.equal(store.dirtyKind, 'behavior');
+    assert.equal(store.undo(), true);
+    assert.equal(store.tree.root_token_id, 0, 'undo restores the previous binding');
+
+    /* v5 文档（version 5 + token_ids）必须被拒，草稿保持原状。 */
+    const v5 = JSON.parse(JSON.stringify(doc));
+    v5.version = 5;
+    v5.token_ids = [5];
+    delete v5.root_token_id;
+    const before = JSON.stringify(store.tree);
+    assert.equal(controller.applyImport(JSON.stringify(v5)), false);
+    assert.equal(JSON.stringify(store.tree), before, 'a rejected import must not touch the draft');
+    assert.ok(hooks.events.some(event =>
+      event.type === 'toast' && /v7/.test(event.message)),
+    'the rejection toast must state that only v7 is accepted');
+
+    /* v6 文档（仅版本号不同）同样必须被拒：控制台不留 v6 路径。 */
+    const v6 = JSON.parse(JSON.stringify(doc));
+    v6.version = 6;
+    const beforeV6 = JSON.stringify(store.tree);
+    assert.equal(controller.applyImport(JSON.stringify(v6)), false);
+    assert.equal(JSON.stringify(store.tree), beforeV6, 'a rejected v6 import must not touch the draft');
+  } finally {
+    if (originalDocument === undefined) delete globalThis.document;
+    else globalThis.document = originalDocument;
+  }
+});
+
+/* ── Task 11：空草稿（spec §6.2）──────────────────────────────────────
+   新建决策组不再依赖模型目录：start→target-1（无模型）、空 backends、
+   jev 为 null、时段取全局 JSON 目录；启用时服务端仍强制 target 有模型。 */
+const BLANK_PERIODS = [
+  { name: 'peak', days: [0, 1, 2, 3, 4], start: '09:00', end: '18:00' },
+];
+
+test('createBlankTree builds the complete v7 blank draft shape', () => {
+  const tree = RTDocument.createBlankTree(BLANK_PERIODS);
+  assert.equal(tree.name, '新决策组');
+  assert.equal(tree.root_token_id, 0);
+  assert.equal(tree.enabled, false);
+  assert.equal(tree.default, false);
+  assert.equal(tree.timezone, 'Asia/Shanghai');
+  assert.deepEqual(tree.sticky, { enabled: false, ttl_seconds: 1800 });
+  assert.deepEqual(tree.runtime, {
+    backends: { providers: [], models: [] },
+    jev: null,
+    jev_window: { input_tokens: 1024, context_tokens: 4096 },
+    time_periods: BLANK_PERIODS,
+  }, 'the blank draft runtime must be exactly the server-pinned empty shape');
+  assert.deepEqual(RTSchema.validateRuntime(tree.runtime), [],
+    'the blank draft runtime must pass the client contract');
+
+  const target = tree.root.nodes.find(node => node.type === 'target');
+  assert.deepEqual(target.models, [], 'a blank draft target starts with no models');
+  assert.equal(target.priority, 1);
+  assert.equal(target.id, 'target-1');
+  assert.equal(tree.root.error_fallback, 'target-1');
+  assert.deepEqual(tree.root.nodes.map(node => node.id), ['start', 'target-1']);
+  assert.deepEqual(tree.root.edges, [{
+    id: 'e-start-out-target-1-in_1', source: 'start', source_port: 'out',
+    target: 'target-1', target_port: 'in_1', condition: null,
+  }]);
+  /* 空 target.models 是「停用草稿」的合法结构（启用级 target_models_required
+     只由服务端 enable 校验发出，不在客户端结构校验里）。 */
+  const hard = RTGraph.validate(tree.root).filter(issue => issue.level !== 'hint');
+  assert.deepEqual(hard, [], 'the blank draft root must pass structure validation');
+
+  /* 时段目录缺失/非法时降级为空数组，不抛异常。 */
+  assert.deepEqual(RTDocument.createBlankTree().runtime.time_periods, []);
+  assert.deepEqual(
+    RTDocument.createBlankTree([BLANK_PERIODS[0], null, 'bogus']).runtime.time_periods,
+    [BLANK_PERIODS[0]]);
+});
+
+function blankController(catalog) {
+  const store = new DraftStore();
+  const hooks = lifecycleHooks(store);
+  hooks.getCatalog = () => catalog;
+  const controller = new RoutingController({ store, hooks });
+  return { store, controller, hooks };
+}
+
+test('newDraftTree builds a blank draft without any model catalog', () => {
+  const { controller } = blankController({
+    providers: [], services: [], periods: BLANK_PERIODS,
+  });
+  const tree = controller.newDraftTree();
+  assert.ok(tree.id, 'a new draft must carry a client id for the save envelope');
+  assert.equal(tree.name, '新决策组');
+  assert.deepEqual(tree.runtime.backends, { providers: [], models: [] },
+    'newDraftTree must not synthesize a model/provider without a catalog');
+  assert.equal(tree.runtime.jev, null);
+  assert.deepEqual(tree.runtime.time_periods, BLANK_PERIODS,
+    'the blank draft takes its periods from the global JSON catalog');
+  assert.deepEqual(tree.root.nodes.find(node => node.type === 'target').models, []);
+
+  /* 目录未就绪（null）时同样是空草稿：新建不再被「没有模型」阻断。 */
+  const bare = blankController(null);
+  const bareTree = bare.controller.newDraftTree();
+  assert.deepEqual(bareTree.runtime.backends, { providers: [], models: [] });
+  assert.deepEqual(bareTree.runtime.time_periods, []);
+  assert.deepEqual(bareTree.root.nodes.find(node => node.type === 'target').models, []);
+});
+
+test('enabling a blank draft surfaces the server target_models_required gate', async () => {
+  const { controller, hooks } = blankController({
+    providers: [], services: [], periods: BLANK_PERIODS,
+  });
+  const tree = controller.newDraftTree();
+  controller.loadTree(tree, true);
+  const issueBatches = [];
+  hooks.setIssues = issues => issueBatches.push(issues);
+  const originalPost = api.post;
+  api.post = async path => {
+    assert.match(path, /\/enable$/);
+    /* 服务端 enable 校验的 422：空 target.models 被 target_models_required 拦住。 */
+    const error = new Error(422);
+    error.status = 422;
+    error.detail = [{
+      code: 'target_models_required',
+      zh: 'target 未配置任何模型：target-1',
+      en: 'Target has no models configured: target-1',
+      node_id: 'target-1',
+      level: 'hard',
+      params: {},
+    }];
+    throw error;
+  };
+  try {
+    assert.equal(await controller.setEnabled(true), false,
+      'enabling a blank draft must be refused by the server gate');
+    assert.ok(issueBatches.length, 'the 422 issue array must reach the validation bar');
+    assert.ok(issueBatches[0].some(issue => issue.code === 'target_models_required'));
+    assert.ok(hooks.events.some(event =>
+      event.type === 'toast' && /启用失败/.test(event.message)),
+    'the user must see the localized enable-failed message');
+  } finally {
     api.post = originalPost;
   }
 });

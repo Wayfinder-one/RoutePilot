@@ -1,0 +1,158 @@
+/* RoutePilot console · 路由概览（2026-11-27 控制台改版）
+   只负责概览页的栅格与卡片；颜色/按钮/表格单元复用 shared.css 的 token。
+   布局：5 张 KPI → 趋势图（2 列）+ TOP5（1 列）→ 活跃决策组（2 列）+ 决策组请求占比环形图（1 列）。
+   ≤980px 全部单列；卡片内部自己滚动/换行，任何宽度都不产生页面横向溢出。 */
+
+/* ── pagehead: last-loaded clock + refresh icon (button reuses shared .btn) ── */
+.ov-updated{font-size:11px;color:var(--text-3);font-variant-numeric:tabular-nums;white-space:nowrap}
+/* 页头刷新图标按文字比例固定尺寸：inline SVG 没有 width/height 属性时会被 flex 撑到 30px。 */
+#ovRefresh svg{width:13px;height:13px}
+
+/* ── KPI cards ─────────────────────────────────────────────── */
+.ov-kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin-bottom:14px}
+.ov-kpi{position:relative;min-width:0;background:var(--panel);border:1px solid var(--line);
+  border-radius:12px;box-shadow:var(--shadow);padding:14px 15px 13px;overflow:hidden}
+/* 顶部 2px 彩色描边：紫 / 绿 / 橙 / 绿 / 紫 */
+.ov-kpi::before{content:"";position:absolute;left:0;right:0;top:0;height:2px;background:var(--acc,var(--indigo))}
+.ov-kpi.acc-purple{--acc:#6d5dd3}
+.ov-kpi.acc-green{--acc:#10b981}
+.ov-kpi.acc-amber{--acc:#f59e0b}
+.ov-kpi-h{font-size:11.5px;font-weight:600;color:var(--text-3);line-height:1.35}
+.ov-kpi-v{margin-top:7px;font-size:27px;font-weight:750;letter-spacing:-.03em;line-height:1.15;
+  font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.ov-kpi-s{margin-top:5px;font-size:10.5px;line-height:1.45;color:var(--text-3);
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:15px}
+/* English window annotations are longer: allow a third line instead of clipping. */
+html[lang="en"] .ov-kpi-s{-webkit-line-clamp:3}
+.ov-kpi[data-kpi="latency"] .ov-kpi-s{color:var(--amber)}
+.ov-kpi[data-kpi="success"] .ov-kpi-s{color:var(--green)}
+/* JEV 模型健康：数值行状态点 + 三档外观（绿健康 / 红 ERROR / 灰降级）。 */
+.ov-kpi[data-kpi="jev"] .ov-kpi-v{display:flex;align-items:center;gap:8px}
+.ov-kpi[data-kpi="jev"] .ov-kpi-v::before{content:"";width:7px;height:7px;border-radius:99px;
+  background:currentColor;flex:none}
+.ov-kpi[data-kpi="jev"].is-healthy .ov-kpi-v{color:var(--green)}
+.ov-kpi[data-kpi="jev"].is-error .ov-kpi-v{color:var(--red)}
+.ov-kpi[data-kpi="jev"].is-muted .ov-kpi-v{color:var(--text-3)}
+
+/* ── dashboard grid ────────────────────────────────────────── */
+.ov-grid{display:grid;grid-template-columns:minmax(0,2.1fr) minmax(290px,1fr);
+  grid-template-areas:"trend top" "trees groups";gap:14px;align-items:stretch}
+.ov-grid > section:nth-child(1){grid-area:trend}
+.ov-grid > section:nth-child(2){grid-area:top}
+.ov-grid > section:nth-child(3){grid-area:trees}
+.ov-grid > section:nth-child(4){grid-area:groups}
+.ov-card{min-width:0;display:flex;flex-direction:column}
+/* shared.css 的 `.card + .card` 是纵向堆叠卡片的间距。放进栅格后，第 2 张起的
+   卡片会被下推 12px、高度也比同行卡片少 12px（栅格行高按拉伸算），行间也更宽。
+   概览页的栅格间距由 gap 负责，这里把继承来的外边距清零。 */
+.ov-grid > section.card{margin-top:0}
+.ov-card .col-h{flex:none;flex-wrap:wrap;row-gap:2px}
+.ov-card .col-h .mut{margin-left:auto;font-size:10.5px;text-align:right}
+.ov-empty{border:1px dashed var(--line-2);border-radius:10px;background:var(--panel-2);
+  padding:26px 14px;text-align:center;color:var(--text-3);font-size:12px;line-height:1.5}
+.ov-empty-chart{padding:54px 14px}
+.ov-empty-cell{padding:16px 10px;border:0;background:transparent}
+.ov-table-wrap{min-width:0;overflow-x:auto;overflow-y:hidden}
+.ov-table-wrap::-webkit-scrollbar{height:6px}
+
+/* ── trend SVG ─────────────────────────────────────────────── */
+.ov-trend{flex:1;min-width:0;min-height:220px}
+.ov-legend{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:10.5px;
+  color:var(--text-2);margin:0 0 7px}
+.ov-legend-item{display:inline-flex;align-items:center;gap:5px}
+.ov-swatch{width:9px;height:9px;border-radius:2px;flex:none}
+.ov-swatch.req{background:#6d5dd3}
+.ov-swatch.fb{background:#f59e0b}
+.ov-legend-hint{margin-left:auto;color:var(--text-3);font-size:10px}
+.ov-svg{display:block;width:100%;height:auto}
+.ov-grid-line{stroke:var(--line);stroke-width:1;stroke-dasharray:2 3}
+.ov-axis{fill:var(--text-3);font-size:9.5px;font-family:var(--mono)}
+.ov-area{stroke:none}
+.ov-line{fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.ov-line.req{stroke:#6d5dd3}
+.ov-line.fb{stroke:#f59e0b}
+.ov-dot.req{fill:#6d5dd3;stroke:#fff;stroke-width:1}
+.ov-dot.fb{fill:#f59e0b;stroke:#fff;stroke-width:1}
+
+/* ── TOP5 models ───────────────────────────────────────────── */
+.ov-rank{display:flex;flex-direction:column;gap:11px;min-width:0}
+.ov-rank-item{display:flex;flex-direction:column;gap:5px;min-width:0}
+.ov-rank-row{display:flex;align-items:center;gap:9px;min-width:0}
+.ov-rank-badge{width:20px;height:20px;border-radius:6px;flex:none;display:grid;place-items:center;
+  font-family:var(--mono);font-size:10.5px;font-weight:700;color:var(--text-2);
+  background:var(--panel-2);border:1px solid var(--line)}
+.ov-rank-badge.r1{background:#fef3c7;border-color:#fcd34d;color:#b45309}
+.ov-rank-badge.r2{background:#f1f5f9;border-color:#cbd5e1;color:#475569}
+.ov-rank-badge.r3{background:#fde8d7;border-color:#f0b98d;color:#9a3412}
+.ov-rank-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.ov-rank-name{font-size:12.5px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ov-rank-provider{font-size:10.5px;color:var(--text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ov-rank-val{flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:1px;line-height:1.2}
+.ov-rank-val b{font-family:var(--mono);font-size:12.5px;font-weight:700}
+.ov-rank-val span{font-family:var(--mono);font-size:10px;color:var(--text-3)}
+.ov-rank-bar{height:5px;border-radius:99px;background:#eceef2;overflow:hidden;margin-left:29px}
+.ov-rank-bar i{display:block;height:100%;border-radius:99px;background:#6d5dd3}
+
+/* ── active decision groups ────────────────────────────────── */
+.ov-table{width:100%;min-width:560px;border-collapse:collapse;font-size:12px}
+.ov-table th{text-align:left;font-size:10.5px;font-weight:600;color:var(--text-3);
+  padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+.ov-table td{padding:8px;border-bottom:1px solid var(--line);vertical-align:middle;min-width:0}
+.ov-table tbody tr:last-child td{border-bottom:0}
+.ov-table tbody tr:hover td{background:var(--panel-2)}
+.ov-tree-name{font-weight:650;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:280px}
+.ov-tree-id{font-size:10px;color:var(--text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:280px}
+.ov-table .pill{font-size:10.5px;padding:1px 8px}
+.ov-table th.ov-act,.ov-table td.ov-act{text-align:right}
+.ov-canvas-link{font-size:11.5px;font-weight:600;color:var(--indigo);white-space:nowrap}
+.ov-canvas-link:hover{text-decoration:underline}
+
+/* ── decision-group share donut ───────────────────────────── */
+.ov-groups{display:flex;align-items:center;gap:16px;flex-wrap:wrap;min-width:0}
+/* 空态（0 事件）是 .ov-groups 里唯一的孩子：不撑满会缩成 max-content 宽。 */
+.ov-groups>.ov-empty{flex:1}
+/* 168px 承载 180 单位 viewBox：为环上百分比留白，环本身仍接近原尺寸。 */
+.ov-donut{flex:none;width:168px;height:168px}
+.ov-donut-track{fill:none;stroke:#eceef2;stroke-width:16}
+.ov-donut-slice{fill:none;stroke-width:16}
+.ov-donut-total{font-family:var(--mono);font-size:19px;font-weight:750;fill:var(--text);
+  text-anchor:middle;dominant-baseline:middle}
+.ov-donut-cap{font-size:10px;fill:var(--text-3);text-anchor:middle;dominant-baseline:middle}
+.ov-donut-pct{font-family:var(--mono);font-size:9.5px;font-weight:700;fill:var(--text);
+  text-anchor:middle;dominant-baseline:middle;paint-order:stroke;stroke:#fff;stroke-width:3px}
+.ov-group-legend{flex:1;min-width:150px;display:flex;flex-direction:column;gap:8px}
+.ov-group-row{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px}
+.ov-group-swatch{width:9px;height:9px;border-radius:3px;flex:none}
+.ov-group-name{flex:1;min-width:0;font-weight:600;color:var(--text-2);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ov-group-tag{flex:none;font-size:9.5px;color:var(--text-3);
+  border:1px solid var(--line);border-radius:99px;padding:0 5px}
+.ov-group-val{flex:none;display:inline-flex;align-items:baseline;gap:6px}
+.ov-group-val b{font-family:var(--mono);font-size:11.5px;font-weight:700}
+.ov-group-val span{font-family:var(--mono);font-size:10px;color:var(--text-3)}
+@media (max-width:520px){.ov-groups{flex-direction:column;align-items:stretch}}
+
+/* ── responsive: 5 → 3 → 2 → 1 columns; grid → one column ─── */
+@media (max-width:1360px){
+  .ov-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media (max-width:1180px){
+  .ov-grid{grid-template-columns:minmax(0,1fr) minmax(260px,1fr)}
+  .ov-table{min-width:520px}
+}
+@media (max-width:980px){
+  .ov-grid{grid-template-columns:minmax(0,1fr);
+    grid-template-areas:"trend" "top" "trees" "groups"}
+  .ov-kpi-v{font-size:24px}
+}
+@media (max-width:760px){
+  .ov-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .ov-card .col-h .mut{display:none}
+  .ov-kpi{padding:12px 13px 11px}
+  .ov-legend-hint{display:none}
+}
+@media (max-width:430px){
+  .ov-kpis{grid-template-columns:minmax(0,1fr)}
+  .ov-kpi-s{-webkit-line-clamp:3}
+  .ov-tree-name,.ov-tree-id{max-width:180px}
+}
