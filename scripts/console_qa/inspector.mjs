@@ -21,6 +21,7 @@ import {
   clickEdge,
   clickNode,
   clearToasts,
+  configureCopiedTreeAsBaseline,
   danglingEdgeIds,
   draftStatus,
   dragPort,
@@ -1365,6 +1366,8 @@ test('Task 9 · main KEY: graph settings chip, degraded manual bind and cross-gr
     if (!(await listedTree(OTHER))) {
       await api('POST', '/admin/trees/' + TREE_ID + '/copy', { id: OTHER, name: '主 KEY 冲突图' });
     }
+    /* v7 复制 = 待配置草稿（空模型）：启用前写回基线画布 + 运行快照。 */
+    await configureCopiedTreeAsBaseline(OTHER);
     /* 另一张启用图绑定主 KEY 2（服务端是唯一事实源，绕过 UI 直接写绑定）。 */
     const other = await serverTree(OTHER);
     await api('PUT', '/admin/trees/' + OTHER + '/root-token', {
@@ -1592,8 +1595,9 @@ test('Task 9 · main KEY: graph settings chip, degraded manual bind and cross-gr
 });
 
 test('Task 2 · target inspector lists the canvas snapshot models and closes', async () => {
-  /* 无状态契约（spec §5.2/§6.3）：没有渠道 /models 发现、没有数据库模型目录——
-     检查器模型下拉只来自「绑定主 KEY 的 token 目录」与画布内嵌快照。 */
+  /* 画布契约（spec §5.2/§6.3）：检查器模型下拉只来自「绑定主 KEY 的 token 目录」
+     与画布内嵌快照——渠道发现（POST /admin/fetch-models，随开源模型页恢复）与
+     SQLite 执行目录都不进入画布下拉。 */
   await ensureBaselineTree();
   await openCanvas();
   await clickNode('power-target');

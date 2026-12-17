@@ -33,6 +33,7 @@ import {
   clickCanvasAction,
   clickEdge,
   clickNode,
+  configureCopiedTreeAsBaseline,
   danglingEdgeIds,
   draftStatus,
   dragLibraryItem,
@@ -1882,6 +1883,10 @@ test('multi-graph lifecycle: default switch survives a save and disables into an
         await api('POST', '/admin/trees/' + TREE_ID + '/copy', { id, name });
       }
     }
+    /* v7 复制 = 待配置草稿（空模型、未绑 KEY）：启用前把基线画布 + 运行快照
+       写回（幂等：已配置的图被同一份快照再覆盖一次）。 */
+    await configureCopiedTreeAsBaseline(MAIN);
+    await configureCopiedTreeAsBaseline(FINANCE);
     /* 副本继承基线主 KEY 5：先换成互不相同的主 KEY，否则第二张图启用即冲突。 */
     await bindTreeRoot(MAIN, 5);
     await bindTreeRoot(FINANCE, 2);
@@ -2108,6 +2113,9 @@ test('multi-graph lifecycle: disabling the default graph with other graphs enabl
         await api('POST', '/admin/trees/' + TREE_ID + '/copy', { id, name });
       }
     }
+    /* v7 复制 = 待配置草稿（空模型）：启用前写回基线画布 + 运行快照。 */
+    await configureCopiedTreeAsBaseline(MAIN);
+    await configureCopiedTreeAsBaseline(FINANCE);
     /* 副本继承基线主 KEY 5：换成互不相同的主 KEY，两张图才能同时启用。 */
     await bindTreeRoot(MAIN, 5);
     await bindTreeRoot(FINANCE, 2);
@@ -5724,11 +5732,12 @@ test('Task 4 · the decision-group description saves through PUT and reads back 
 });
 
 test('Task 2 · embedded snapshot models appear in the target dropdown and embed without weight', async () => {
-  /* 无状态契约（spec §5.2/§6.3）：渠道 /models 发现端点已删除，模型下拉只来自
-     绑定主 KEY 的 token-factory 目录与画布内嵌快照。 */
-  const discovery = await fetch(routerBase + '/admin/fetch-models?provider=local');
-  assert.equal(discovery.status, 404,
-    'the removed channel model discovery endpoint is still served');
+  /* 开源模型页随 9a 回归：渠道实时模型发现以 POST /admin/fetch-models 恢复
+     （代理 provider 的 /v1/models）；画布 target 下拉仍只来自绑定主 KEY 的
+     token-factory 目录与画布内嵌快照，不依赖这个端点。 */
+  const discovered = await api('POST', '/admin/fetch-models', { provider: 'local' });
+  assert.ok(Array.isArray(discovered.models),
+    'POST /admin/fetch-models must serve the restored channel discovery contract');
   await ensureBaselineTree();
   await openCanvas();
   await waitFor(async () => {
@@ -5804,8 +5813,9 @@ test('Task 2 · embedded snapshot models appear in the target dropdown and embed
 });
 
 test('Task 2 · an unavailable model source shows a visible hint and the canvas stays usable', async () => {
-  /* 无状态契约（spec §6.3/§7.2）：模型来源是绑定主 KEY 的 token-factory 目录与画布
-     内嵌快照。主 KEY 的 ``/v1/models`` 失败时必须给出可见 banner，画布照常可编辑，
+  /* 画布契约（spec §6.3/§7.2）：画布模型来源是绑定主 KEY 的 token-factory 目录
+     与画布内嵌快照（开源 SQLite 执行目录不参与画布）。主 KEY 的 ``/v1/models``
+     失败时必须给出可见 banner，画布照常可编辑，
      检查器退回画布内嵌模型。
 
      用一个**从未被拉取过**的令牌（9999）承载失败，避免 30s 模型缓存把故障屏蔽。 */
@@ -5884,167 +5894,50 @@ test('Task 2 · an unavailable model source shows a visible hint and the canvas 
    target → 两种事实状态各跑一次真实 /admin/try → 保存并重新打开页面确认持久
    化 → 真实数据面请求产生持久事件 → 打开日志回放确认事实只读展示且工具载荷
    不进入页面（Task 9 的试算控件/回放用例不覆盖「画布内新建请求条件」这条链）。 */
-test('Task 10 · palette request-fact condition runs both fact states after save/reload and a log replay', async () => {
-  const MESSAGES = [
-    { role: 'system', content: 'You are PI-Desktop, a coding agent' },
-    { role: 'assistant', content: null, tool_calls: [
-      { type: 'function', function: { name: 'Read', arguments: '{}' } },
-      { type: 'function', function: { name: 'Read', arguments: '{}' } }
-    ] },
-    { role: 'tool', content: 'common/igp/iscpUtils.js' },
-    { role: 'user', content: '继续当前任务\n---\n所以现在这个需求跑完了么' }
-  ];
-  const LATEST = MESSAGES[3].content;
-  const FACT_URL = 'condition.request.has_tool_history';
-  const divergent = (left, right) => {
-    for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
-      if (left[index] !== right[index]) return true;
-    }
-    return false;
-  };
+test('Task 10 · request-fact conditions are retired: no palette item, no fact controls, neutral try vector', async () => {
+  /* v7（9a 级联）：请求事实条件从所有界面移除——节点库不再有 condition.request*
+     条目，试算区没有事实控件，/admin/try 恒发送完整中性向量（严格 DTO 要求
+     request_facts 为完整成员；事实只由后端注册表抽取）。遗留 source:"request"
+     文档在解析期被拒（console_graph_test 覆盖）。 */
   await prepareTryCanvas();
   try {
-    /* 1. 节点库拖出请求事实条件（kind 由事实注册表生成，不是手写节点）。 */
-    const point = await blankPoint();
-    assert.ok(point, 'no blank canvas point for the request-fact condition');
-    const beforeNodes = (await appSnapshot()).nodes.map(node => node.id);
-    await dragLibraryItem(FACT_URL, point);
-    const factNode = await page.evaluate(async previous => {
-      const { app } = await import('/console/routing/app.js');
-      const node = app.graph.nodes.find(item => item.type === 'condition'
-        && item.source === 'request' && !previous.includes(item.id));
-      return node ? { id: node.id, fact: node.fact } : null;
-    }, beforeNodes);
-    assert.ok(factNode, 'the palette did not create a request-fact condition node');
-    assert.equal(factNode.fact, 'has_tool_history');
+    /* 1. 节点库没有请求事实条目（旧 kind 由事实注册表生成，注册表已无此项）。 */
+    const factItems = await page.locator('[data-lib-kind^="condition.request"]').count();
+    assert.equal(factItems, 0,
+      'the node library still offers request-fact condition items');
 
-    /* 2. 连线：start → condition；true → deep-target；false → standard-target（取反）。 */
-    await dragPort('start', 'out', { node: factNode.id, port: 'in_1' });
-    await dragPort(factNode.id, 'out', { node: 'deep-target', port: 'in_2' });
-    await dragPort(factNode.id, 'out', { node: 'standard-target', port: 'in_2' });
-    const wired = await appSnapshot();
-    const trueEdge = wired.edges.find(edge =>
-      edge.source === factNode.id && edge.target === 'deep-target');
-    const falseEdge = wired.edges.find(edge =>
-      edge.source === factNode.id && edge.target === 'standard-target');
-    assert.ok(trueEdge, 'the true branch edge was not created');
-    assert.ok(falseEdge, 'the false branch edge was not created');
-    assert.equal(trueEdge.condition, null, 'the true branch must pass through');
-    await clickEdge(falseEdge.id);
-    await waitInspectorBranch('edge', falseEdge.id);
-    await showInspectorTab('body');
-    await page.locator('#cvInspectorBody [data-cond-field="negate"]').check();
-    await page.locator('#cvInspectorBody [data-act="ins-save-edge"]').click();
-    await waitEdgeCondition(falseEdge.id, { op: 'is', value: false });
+    /* 2. 试算区没有事实控件（#cvTryFacts 宿主与生成的复选框都已移除）。 */
+    const factControls = await page.evaluate(() => ({
+      host: !!document.getElementById('cvTryFacts'),
+      inputs: document.querySelectorAll('[data-try-fact]').length,
+      prefixed: document.querySelectorAll('[id^="cvTryFact-"]').length,
+    }));
+    assert.deepEqual(factControls, { host: false, inputs: 0, prefixed: 0 },
+      'the try panel still renders request-fact controls');
 
-    /* 3. 两种事实状态各跑一次真实 /admin/try：条件节点求值必须来自请求事实。 */
+    /* 3. 真实 /admin/try 恒带完整中性向量（无论输入文本是什么）。 */
     const tryPost = request => request.method() === 'POST'
       && new URL(request.url()).pathname === '/admin/try';
-    const replayFacts = () => page.evaluate(async () => {
-      const { app } = await import('/console/routing/app.js');
-      return app.replay && !app.tryRunning && app.replay.requestFacts
-        ? app.replay.requestFacts : null;
-    });
-    const runWithFact = async (hasToolHistory, text) => {
-      const control = page.locator('#cvTryFact-has_tool_history');
-      if (hasToolHistory) await control.check();
-      else await control.uncheck();
-      const waited = page.waitForRequest(tryPost);
-      await page.locator('#cvTryInput').fill(text);
-      await page.locator('#cvTryRun').click();
-      const payload = (await waited).postDataJSON();
-      await waitFor(async () => {
-        const { app } = await import('/console/routing/app.js');
-        return !!(app.replay && !app.tryRunning);
-      }, null, { timeout: 15000 });
-      return { payload, facts: await replayFacts(), snap: await trySnapshot() };
-    };
-    const hit = await runWithFact(true, '带工具历史的请求');
-    assert.deepEqual(hit.payload.request_facts, { has_tool_history: true });
-    assert.deepEqual(hit.facts, { has_tool_history: true });
-    assert.deepEqual(hit.snap.nodeStates[factNode.id].ports, { out: true },
-      'the request-fact condition did not evaluate true');
-    const miss = await runWithFact(false, '没有工具历史的请求');
-    assert.deepEqual(miss.payload.request_facts, { has_tool_history: false });
-    assert.deepEqual(miss.facts, { has_tool_history: false });
-    assert.deepEqual(miss.snap.nodeStates[factNode.id].ports, { out: false },
-      'the request-fact condition did not evaluate false');
-
-    /* 4. 保存 → 重新打开页面：节点、入边与两个分支条件都真实持久化。 */
-    await saveNow();
-    await openCanvas();
-    const reloaded = await page.evaluate(async () => {
-      const { app } = await import('/console/routing/app.js');
-      const node = app.graph.nodes.find(item => item.type === 'condition'
-        && item.source === 'request' && item.fact === 'has_tool_history');
-      if (!node) return null;
-      return {
-        id: node.id,
-        inbound: app.graph.edges.filter(edge => edge.target === node.id)
-          .map(edge => ({ source: edge.source, port: edge.target_port })),
-        branches: app.graph.edges.filter(edge => edge.source === node.id)
-          .map(edge => ({ target: edge.target, condition: edge.condition }))
-      };
-    });
-    assert.ok(reloaded, 'the request-fact condition did not survive save/reload');
-    assert.equal(reloaded.id, factNode.id, 'the saved condition changed node id');
-    assert.deepEqual(reloaded.inbound, [{ source: 'start', port: 'in_1' }]);
-    assert.deepEqual(reloaded.branches.map(branch => branch.target).sort(),
-      ['deep-target', 'standard-target']);
-    assert.deepEqual(reloaded.branches.find(branch => branch.target === 'deep-target').condition,
-      null);
-    assert.deepEqual(reloaded.branches.find(branch => branch.target === 'standard-target').condition,
-      { op: 'is', value: false });
-
-    /* 5. 真实数据面请求带工具历史 → 持久事件 → 打开日志回放。 */
-    await api('POST', '/v1/chat/completions', {
-      model: 'auto', messages: MESSAGES, stream: false
-    });
-    const logs = await waitForDecisionLogs(rows =>
-      rows.some(row => row.request_facts
-        && row.request_facts.has_tool_history === true));
-    const decision = logs.find(row => row.request_facts
-      && row.request_facts.has_tool_history === true);
-    await page.goto(routerBase + '/console/routing.html?request='
-      + encodeURIComponent(decision.id));
-    await page.waitForSelector('#cvNodes .rtc-node', { timeout: 15000 });
+    const waited = page.waitForRequest(tryPost);
+    await page.locator('#cvTryInput').fill('带工具历史的请求');
+    await page.locator('#cvTryRun').click();
+    const payload = (await waited).postDataJSON();
+    assert.deepEqual(payload.request_facts, { has_tool_history: false },
+      'the try payload must carry the complete neutral vector, never a collected fact');
     await waitFor(async () => {
-      const { app } = await import('/console/routing/app.js');
-      return !!(app.booted && app.replay);
+      const { app, store } = await import('/console/routing/app.js');
+      return !!(app.replay && !app.tryRunning);
     }, null, { timeout: 15000 });
-    const replay = await page.evaluate(async nodeId => {
-      const { app } = await import('/console/routing/app.js');
-      const input = document.getElementById('cvTryFact-has_tool_history');
-      return {
-        replayMode: document.body.classList.contains('is-log-replay'),
-        facts: app.replay.request ? app.replay.request.request_facts : null,
-        analysisInput: app.replay.request ? app.replay.request.analysis_input : null,
-        checked: input ? input.checked : null,
-        disabled: input ? input.disabled : null,
-        ports: app.replay.nodeStates[nodeId] ? app.replay.nodeStates[nodeId].ports : null,
-        text: document.body.innerText
-      };
-    }, reloaded.id);
-    assert.equal(replay.replayMode, true, 'the log page did not boot as a replay');
-    assert.deepEqual(replay.facts, { has_tool_history: true });
-    assert.equal(replay.analysisInput, LATEST,
-      'the replay analysis input is not the single latest user text');
-    assert.equal(replay.checked, true,
-      'the log replay did not show the persisted tool-history fact');
-    assert.equal(replay.disabled, true,
-      'the log replay fact control stayed editable');
-    assert.deepEqual(replay.ports, { out: true },
-      'the condition state did not come from the persisted trace');
-    /* 事实说明文案本身会提到 tool_calls（注册表帮助文本，不是数据泄漏）。 */
-    for (const marker of ['PI-Desktop', 'Read', 'iscpUtils.js', 'common/igp']) {
-      assert.equal(replay.text.includes(marker), false,
-        'tool payload leaked into the log replay page: ' + marker);
-    }
-    /* 两个分支确实不同（防止「取反没写进去」的假绿）。 */
-    assert.equal(divergent(
-      reloaded.branches.map(branch => JSON.stringify(branch.condition)),
-      reloaded.branches.map(() => 'null')), true,
-      'both branches carry the same condition');
+
+    /* 4. 图画布草稿不可能携带请求事实节点（无 source:"request"/fact 字段）。 */
+    const requestNodes = await page.evaluate(async () => {
+      const { app, store } = await import('/console/routing/app.js');
+      return app.graph.nodes.filter(node => node.type === 'condition'
+        && (node.source === 'request'
+          || Object.prototype.hasOwnProperty.call(node, 'fact'))).length;
+    });
+    assert.equal(requestNodes, 0,
+      'the canvas draft carries a request-fact condition node');
   } finally {
     await ensureBaselineTree();
   }
@@ -6464,8 +6357,8 @@ test('agent edge · negate hidden on yes/no edges and negated condition rejected
 await runIfMain(import.meta.url);
 
 test('reasoning UI · target model rows hide tier controls and hints', async () => {
-  /* 无状态契约：画布内嵌快照是模型元数据唯一来源；用一份自带 runtime 的树覆盖
-     「模型未声明推理档位」的行内提示（不依赖已删除的模型目录）。 */
+  /* 画布契约：画布内嵌快照是画布模型元数据的唯一来源；用一份自带 runtime 的树
+     覆盖「模型未声明推理档位」的行内提示（不依赖 SQLite 执行目录）。 */
   await ensureBaselineTree();
   const baseline = await serverTree(TREE_ID);
   const TREE2 = 'qa-no-reasoning';

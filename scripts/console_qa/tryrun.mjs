@@ -1165,10 +1165,11 @@ test('try result keeps the graph and verdict without an execution trace drawer',
    resource/id/field/canvas/catalog，目录侧文案「全局 JSON 目录」），且结论/
    运行态保持正常，不能升级成 routing_error。模型不再比较（JSON 没有模型目录），
    所以漂移必须来自 provider 字段而不是 model profile。
-   注：QA 基座已收口到无状态形态——bootstrap 不再调用已移除的目录写端点，
-   三段目录（providers / jev.services / time_periods）由 core.json 启动
-   （Task 13 已落地）。因此本用例的运行时验证就是真实路径：/admin/try 按同一份
-   core.json 目录比较画布快照，下面断言的是服务端真实返回的 hint-only 漂移。 */
+   注：内核目录三段（providers / jev.services / time_periods）由 core.json +
+   jev-services.json 在启动时写入（Task 13 已落地）；bootstrap 另外种子开源
+   SQLite 执行目录（指向同一 QA mock）。因此本用例的运行时验证就是真实路径：
+   /admin/try 按内核 core.json 目录比较画布快照，下面断言的是服务端真实返回的
+   hint-only 漂移。 */
 test('Task 16 · catalog drift renders hint-only rows and never flips the run to an error', async () => {
   await prepareTryCanvas();
   const drift = await page.evaluate(async () => {
@@ -1282,119 +1283,57 @@ test('Task 16 · catalog drift renders hint-only rows and never flips the run to
    真实 /admin/try 的严格 DTO 要求每次试算都携带完整 request_facts；控制组由
    request-facts.js 的注册表生成。断言：勾选 → payload true；重跑复用 lastRun
    快照（不读实时控件）；内置样例复位 false；运行中控件禁用。 */
-test('Task 9 · tool-history fact controls drive the strict try payload and rerun snapshot', async () => {
+test('Task 9 · strict try DTO: every run carries the complete neutral fact vector (no fact UI)', async () => {
+  /* v7：控制台不再在任何地方收集请求事实——严格 DTO 的 request_facts 恒为完整
+     中性向量（后端 request_facts_required 422 是同一契约的另一面）。手工试算、
+     内置样例与重跑都用同一向量；重跑复用上一次请求快照，其事实也是中性向量。 */
   await prepareTryCanvas();
-  const tryUrl = url => url.pathname === '/admin/try';
   const tryPost = request => request.method() === 'POST' &&
     new URL(request.url()).pathname === '/admin/try';
   const replayId = () => page.evaluate(async () => {
-    const { app } = await import('/console/routing/app.js');
+    const { app, store } = await import('/console/routing/app.js');
     return app.replay ? app.replay.id : null;
   });
   const waitNewReplay = previous => waitFor(async before => {
-    const { app } = await import('/console/routing/app.js');
+    const { app, store } = await import('/console/routing/app.js');
     return !!(app.replay && !app.tryRunning && app.replay.id !== before);
   }, previous, { timeout: 15000 });
-  const replayFacts = () => page.evaluate(async () => {
-    const { app } = await import('/console/routing/app.js');
-    return app.replay ? app.replay.requestFacts : null;
-  });
-  const factsOn = { has_tool_history: true };
-  const factsOff = { has_tool_history: false };
+  const NEUTRAL = { has_tool_history: false };
   try {
-    /* 控制组由注册表生成：一条事实一个复选框，id 稳定、默认未勾选且可编辑。 */
-    const controls = await page.evaluate(async () => {
-      const { REQUEST_FACT_DEFINITIONS } = await import('/console/routing/request-facts.js');
-      const host = document.getElementById('cvTryFacts');
-      const inputs = host ? Array.from(host.querySelectorAll('[data-try-fact]')) : [];
-      return {
-        registry: REQUEST_FACT_DEFINITIONS.map(definition => definition.id),
-        ids: inputs.map(input => input.id),
-        facts: inputs.map(input => input.dataset.tryFact),
-        checked: inputs.map(input => input.checked),
-        disabled: inputs.map(input => input.disabled),
-      };
-    });
-    assert.deepEqual(controls.ids, controls.registry.map(id => 'cvTryFact-' + id),
-      'the try fact controls are not generated from the request fact registry');
-    assert.deepEqual(controls.facts, controls.registry,
-      'the try fact controls carry drifted fact ids');
-    assert.deepEqual(controls.checked, controls.registry.map(() => false),
-      'a fresh try bar starts with a checked request fact');
-    assert.deepEqual(controls.disabled, controls.registry.map(() => false),
-      'request fact controls start disabled on an editable canvas');
+    /* 没有事实控件：宿主与生成的复选框都已移除。 */
+    const controls = await page.evaluate(() => ({
+      host: !!document.getElementById('cvTryFacts'),
+      inputs: document.querySelectorAll('[data-try-fact]').length,
+    }));
+    assert.deepEqual(controls, { host: false, inputs: 0 },
+      'the try panel still renders request-fact controls');
 
-    /* 勾选工具历史 → test payload 必须带完整事实向量（true）。 */
-    await page.locator('#cvTryFact-has_tool_history').check();
+    /* 手工试算：payload 带完整中性向量。 */
     const beforeFirst = await replayId();
     const firstRequest = page.waitForRequest(tryPost);
     await page.locator('#cvTryInput').fill(TRY_SAMPLES[0].text);
     await page.locator('#cvTryRun').click();
     const firstPayload = (await firstRequest).postDataJSON();
-    assert.deepEqual(firstPayload.request_facts, factsOn,
-      'the try payload did not carry the complete request_facts vector');
+    assert.deepEqual(firstPayload.request_facts, NEUTRAL,
+      'the manual try payload did not carry the complete neutral vector');
     await waitNewReplay(beforeFirst);
-    const firstId = await replayId();
-    assert.deepEqual(await replayFacts(), factsOn,
-      'the try result snapshot dropped the server-normalized request facts');
 
-    /* 重跑复用 lastRun 快照：控件被改回 false，payload 仍必须 true。 */
-    await page.locator('#cvTryFact-has_tool_history').uncheck();
+    /* 重跑：复用上一次请求快照（事实仍是中性向量）。 */
     const rerunRequest = page.waitForRequest(tryPost);
     await page.locator('#cvTryRerun').click();
     const rerunPayload = (await rerunRequest).postDataJSON();
-    assert.deepEqual(rerunPayload.request_facts, factsOn,
-      'rerun re-read the live controls instead of the last run request facts');
-    await waitNewReplay(firstId);
-    assert.deepEqual(await replayFacts(), factsOn);
+    assert.deepEqual(rerunPayload.request_facts, NEUTRAL,
+      'rerun did not reuse the neutral request facts snapshot');
 
-    /* 内置样例复位控制组：新一轮 payload 是完整 false 向量。 */
+    /* 内置样例：同样是完整中性向量。 */
     const beforeSample = await replayId();
     const sampleRequest = page.waitForRequest(tryPost);
     await page.locator('[data-try-sample="0"]').click();
     const samplePayload = (await sampleRequest).postDataJSON();
-    assert.deepEqual(samplePayload.request_facts, factsOff,
-      'a built-in sample did not reset the request facts to the complete false vector');
+    assert.deepEqual(samplePayload.request_facts, NEUTRAL,
+      'a built-in sample did not carry the complete neutral vector');
     await waitNewReplay(beforeSample);
-    assert.equal(await page.locator('#cvTryFact-has_tool_history').isChecked(), false,
-      'a built-in sample left the tool-history control checked');
-    assert.deepEqual(await replayFacts(), factsOff);
-
-    /* 样例之后的快照同样是 false：重跑不得把事实翻回 true。 */
-    const beforeSampleRerun = await replayId();
-    const sampleRerunRequest = page.waitForRequest(tryPost);
-    await page.locator('#cvTryRerun').click();
-    const sampleRerunPayload = (await sampleRerunRequest).postDataJSON();
-    assert.deepEqual(sampleRerunPayload.request_facts, factsOff,
-      'rerun of a sample run flipped the request facts snapshot');
-    await waitNewReplay(beforeSampleRerun);
-
-    /* 运行中事实控件禁用：请求在途时不能改事实。 */
-    let release = null;
-    const gate = new Promise(resolve => { release = resolve; });
-    const beforeLocked = await replayId();
-    await page.route(tryUrl, async route => { await gate; await route.continue(); });
-    try {
-      await page.locator('#cvTryRun').click();
-      await waitFor(async () => {
-        const { app } = await import('/console/routing/app.js');
-        return app.tryRunning === true;
-      }, null, { timeout: 5000 });
-      const locked = await page.evaluate(async () => {
-        const { REQUEST_FACT_DEFINITIONS } = await import('/console/routing/request-facts.js');
-        return REQUEST_FACT_DEFINITIONS.map(definition => {
-          const input = document.getElementById('cvTryFact-' + definition.id);
-          return input ? input.disabled : null;
-        });
-      });
-      assert.deepEqual(locked, locked.map(() => true),
-        'request fact controls stayed editable while the try request was in flight');
-    } finally {
-      release();
-    }
-    await waitNewReplay(beforeLocked);
   } finally {
-    await page.unroute(tryUrl).catch(() => {});
     await page.evaluate(async () => {
       const RTTryRun = await import('/console/routing/tryrun.js');
       return RTTryRun.clear();

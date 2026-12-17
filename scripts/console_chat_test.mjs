@@ -74,24 +74,18 @@ test('requestBytes measures the complete UTF-8 envelope', () => {
   assert.equal(MAX_REQUEST_BYTES, 10 * 1024 * 1024);
 });
 
-/* ---- Task 9 · 管理端测试对话的可信部门 Header ---- */
+/* ---- v7 · 部门图选择已退役：chatHeaders 不再产生 x-sr-department ---- */
 
-test('admin chat sends a percent-encoded department when provided', () => {
-  const headers = chatHeaders({ sessionId: 's1', department: '财务部' });
-  assert.equal(headers['x-sr-session-id'], 's1');
-  assert.equal(headers['x-sr-department'], encodeURIComponent('财务部'));
-  /* 部门只作为可信 Header 传输，绝不进入 OpenAI 请求体（body 契约由
-     requestAssistant 保持原样：model/messages/stream 三字段）。 */
-  assert.deepEqual(Object.keys(headers).sort(), ['x-sr-department', 'x-sr-session-id']);
-});
-
-test('admin chat omits the department header when empty or absent', () => {
-  for (const department of [undefined, null, '']) {
-    const headers = chatHeaders({ sessionId: 's2', department: department });
-    assert.equal(headers['x-sr-session-id'], 's2');
-    assert.equal('x-sr-department' in headers, false,
-      `department ${JSON.stringify(department)} must not add a header`);
-  }
+test('admin chat headers never carry the removed department header', () => {
+  const headers = chatHeaders({ sessionId: 's1' });
+  assert.deepEqual(headers, { 'x-sr-session-id': 's1' });
+  /* spec §4.4 不保留部门图选择，v7 后端对 x-sr-department 直接 400
+     department_removed：遗留调用方即使传入 department 也必须被忽略，
+     该头绝不能上线（部门也绝不进入 OpenAI 请求体）。 */
+  const legacy = chatHeaders({ sessionId: 's2', department: '财务部' });
+  assert.deepEqual(Object.keys(legacy).sort(), ['x-sr-session-id']);
+  assert.equal('x-sr-department' in legacy, false,
+    'a legacy department argument must not resurrect the removed header');
 });
 
 test('normalizeContent keeps text and known/unknown multimodal parts', () => {

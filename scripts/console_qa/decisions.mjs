@@ -28,6 +28,7 @@ import {
   assertIncludes,
   expectHttpStatusError,
   page,
+  qaToken,
   routerBase,
   runIfMain,
   test,
@@ -334,6 +335,8 @@ async function typeDeleteId(value) {
 /* ── 真实后端助手（decisions-live 用） ─────────────────────── */
 async function raw(method, apiPath, body) {
   const init = { method, headers: {} };
+  /* 登录必需的界面：/admin/* 一律要求 Bearer 会话（qaToken 由基座登录后导出）。 */
+  init.headers['authorization'] = 'Bearer ' + qaToken;
   if (body !== undefined) {
     init.headers['content-type'] = 'application/json';
     init.body = JSON.stringify(body);

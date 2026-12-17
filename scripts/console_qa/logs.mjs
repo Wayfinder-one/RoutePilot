@@ -1008,7 +1008,7 @@ test('decision replay shows the windowed analysis input from the event', async (
 /* ── Task 9 · 只读回放携带请求事实 ─────────────────────────────────────
    持久化事件（schema 5）的 request.request_facts 是严格 DTO 成员：回放页必须
    只读展示该事实，且事实只是元数据——条件状态仍只来自 trace 事件。 */
-test('Task 9 · decision replay shows persisted request facts read-only', async () => {
+test('Task 9 · decision replay keeps persisted request facts as read-only metadata (no fact controls)', async () => {
   const matcher = '**/admin/requests/facts-readonly/replay';
   const requestFacts = { has_tool_history: true };
   /* trace 里条件事件为 false：事实为 true 时也绝不能把条件画成命中。 */
@@ -1042,15 +1042,12 @@ test('Task 9 · decision replay shows persisted request facts read-only', async 
 
     const state = await page.evaluate(async () => {
       const { app } = await import('/console/routing/app.js');
-      const input = document.getElementById('cvTryFact-has_tool_history');
       const runButton = document.getElementById('cvTryRun');
       return {
         replayMode: document.body.classList.contains('is-log-replay'),
-        controls: document.querySelectorAll('#cvTryFacts [data-try-fact]').length,
-        checked: input ? input.checked : null,
-        disabled: input ? input.disabled : null,
-        visible: !!(input && (input.offsetWidth || input.offsetHeight)),
-        replayFacts: app.replay.requestFacts || null,
+        /* v7：回放不再渲染事实控件（宿主与生成的复选框都已移除）。 */
+        factControls: document.querySelectorAll(
+          '#cvTryFacts, [data-try-fact], [id^="cvTryFact-"]').length,
         requestFacts: app.replay.request ? app.replay.request.request_facts : null,
         conditionPorts: app.replay.nodeStates['cond-text'].ports,
         rerunButtons: document.querySelectorAll('[data-try-act="rerun"]').length,
@@ -1058,12 +1055,9 @@ test('Task 9 · decision replay shows persisted request facts read-only', async 
       };
     });
     assert.equal(state.replayMode, true, 'the page did not boot as a read-only replay');
-    assert.equal(state.controls, 1, 'the replay did not render the generated fact control');
-    assert.equal(state.checked, true, 'the replay did not show the persisted true fact');
-    assert.equal(state.disabled, true, 'replay request fact controls stayed editable');
-    assert.equal(state.visible, true, 'the replay fact control is hidden');
-    assert.deepEqual(state.replayFacts, requestFacts,
-      'the replay object lost the persisted request facts');
+    assert.equal(state.factControls, 0,
+      'the read-only replay still renders request-fact controls');
+    /* 持久化的 request_facts 只作为请求元数据（provenance）保留。 */
     assert.deepEqual(state.requestFacts, requestFacts,
       'the replay request panel lost the persisted request facts');
     /* 事实只是元数据：条件状态来自 trace 事件（false），不是请求事实（true）。 */
@@ -1638,7 +1632,6 @@ test('Agent 请求判断（实验）· persisted replay paints the answer read-o
             const node = document.querySelector(selector);
             return node ? getComputedStyle(node).display : 'missing';
           };
-          const factInput = document.getElementById('cvTryFact-has_tool_history');
           return {
             title: el ? text((el.querySelector('.rtc-title') || {}).textContent) : '',
             desc: el ? text((el.querySelector('.rtc-instr') || {}).textContent) : '',
@@ -1656,7 +1649,9 @@ test('Agent 请求判断（实验）· persisted replay paints the answer read-o
             inspector: display('#cvInspector'),
             inspectorBody: document.getElementById('cvInspectorBody').innerHTML,
             inputReadOnly: document.getElementById('cvTryInput').readOnly,
-            factDisabled: factInput ? factInput.disabled : null,
+            /* v7：回放不渲染事实控件。 */
+            factControls: document.querySelectorAll(
+              '#cvTryFacts, [data-try-fact], [id^="cvTryFact-"]').length,
             bodyText: text(document.body.textContent)
           };
         }, agentId);
@@ -1679,7 +1674,8 @@ test('Agent 请求判断（实验）· persisted replay paints the answer read-o
         assert.equal(view.inspector, 'none', 'the read-only replay renders the inspector');
         assert.equal(view.inspectorBody, '', 'the read-only replay rendered inspector forms');
         assert.equal(view.inputReadOnly, true, 'the replay request input is editable');
-        assert.equal(view.factDisabled, true, 'the replay request-fact controls are editable');
+        assert.equal(view.factControls, 0,
+          'the read-only replay still renders request-fact controls');
         /* 隐私：回放 DOM 里绝不出现工具名 / 参数 / 结果 / 路径 / 系统提示词。 */
         assert.equal(/tool_calls|iscputils|read_file|\/Users\/|system prompt/i.test(view.cardText),
           false, 'the replayed agent card leaked tool content: ' + view.cardText);

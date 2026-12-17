@@ -5,13 +5,15 @@
    入口：`QA_ONLY='overview' node scripts/console_qa.mjs`（全量时由 main() 注册）；
          也可单独执行：`node scripts/console_qa/overview.mjs`。
    覆盖：
-   * 深紫顶栏 + 左侧四项导航（路由概览 / 决策组管理 / 日志管理 / 决策服务管理）与当前页高亮；
+   * 深紫顶栏 + 左侧七项导航（路由概览 / 决策组管理 / 日志管理 / 决策服务管理 /
+     测试 / 模型 / 用户管理）与当前页高亮；用户管理项仅 admin 身份探针应答后显示；
+   * 登录必需的壳：用户芯片（GET /admin/me → 邮箱 + 角色）与退出入口；
    * 5 张 KPI 卡、双轴趋势 SVG、TOP5、活跃决策组表、决策组请求占比环形图、刷新按钮；
    * 真实 /admin/overview 契约渲染；字段缺失时 — / 空态降级；
    * 空 payload 与契约 payload 的确定性渲染（路由拦截，不改后端）；
    * 环形图数据路径：null 组 → 未知、停用组 → 已停用、>6 组 → 其他、图例降序；
    * 1440×900 / 1920×1080 / 390×844 无横向溢出；中英切换重绘；
-   * 页面源码不含设计图示例数字/版本；退役页面（test.html/models.html 等）保持 404。
+   * 页面源码不含设计图示例数字/版本；开源账号页面（test/models/users/login）已恢复。
    ------------------------------------------------------------------ */
 
 import path from 'node:path';
@@ -23,6 +25,7 @@ import {
   api,
   expectHttpStatusError,
   page,
+  QA_ADMIN_EMAIL,
   resetExpectedHttpStatusErrors,
   routerBase,
   runIfMain,
@@ -99,6 +102,12 @@ async function openOverview({ lang = 'zh', waitReady = true } = {}) {
   }
 }
 
+/* 等身份探针（GET /admin/me）应答：admin-only 的用户管理侧栏项在探针给出
+   admin 角色前保持 hidden（fail closed）。QA 会话是 admin，探针必然应答。 */
+async function waitIdentityProbe() {
+  await page.waitForSelector('.side-item[data-admin-only]:not([hidden])', { timeout: 15000 });
+}
+
 async function withOverviewRoute(payload, fn) {
   const pattern = '**/admin/overview';
   await page.route(pattern, route => route.fulfill({
@@ -122,8 +131,9 @@ function hasWindowContract(payload) {
 
 /* ── 壳与 KPI 骨架 ─────────────────────────────────────────────────── */
 
-test('overview shell renders top bar, four side items and five KPI cards', async () => {
+test('overview shell renders top bar, seven side items and five KPI cards', async () => {
   await openOverview();
+  await waitIdentityProbe();
   assert.equal(await page.locator('body').getAttribute('data-page'), 'overview');
   assert.equal(await page.locator('#ovKpis .ov-kpi').count(), 5,
     'the overview must render exactly five KPI cards');
@@ -140,15 +150,19 @@ test('overview shell renders top bar, four side items and five KPI cards', async
   assert.equal(await page.locator('.top nav').count(), 0,
     'the removed top-bar page tabs must not come back');
 
-  /* 左侧栏：四项、顺序，只有主标签（不显示右侧提示词），当前页高亮。 */
+  /* 左侧栏：七项（9a 加回 测试/模型/用户管理）、顺序，只有主标签（不显示右侧
+     提示词），当前页高亮；用户管理项在 admin 身份探针应答后可见。 */
   const labels = await page.locator('.side a .si-label').allInnerTexts();
-  assert.deepEqual(labels, ['路由概览', '决策组管理', '日志管理', '决策服务管理'],
+  assert.deepEqual(labels,
+    ['路由概览', '决策组管理', '日志管理', '决策服务管理', '测试', '模型', '用户管理'],
     'side navigation labels are wrong: ' + JSON.stringify(labels));
   assert.equal(await page.locator('.side a .si-tag').count(), 0,
     'side navigation must not render secondary hint labels');
   const hrefs = await page.locator('.side a').evaluateAll(nodes =>
     nodes.map(node => node.getAttribute('href')));
-  assert.deepEqual(hrefs, ['index.html', 'decisions.html', 'logs.html', 'jev.html']);
+  assert.deepEqual(hrefs,
+    ['index.html', 'decisions.html', 'logs.html', 'jev.html',
+     'test.html', 'models.html', 'users.html']);
   const current = await page.locator('.side a.on');
   assert.equal(await current.count(), 1, 'exactly one side item must be highlighted');
   assert.match(await current.innerText(), /路由概览/);
@@ -220,8 +234,8 @@ test('overview keeps the two cards of each grid row at the same height', async (
 test('overview remaining pages inherit the shell and highlight their own side item', async () => {
   await page.goto(consoleUrl('jev.html'));
   await page.waitForSelector('header.top', { timeout: 15000 });
-  assert.equal(await page.locator('.side a').count(), 4,
-    'jev.html did not get the four-item side navigation');
+  assert.equal(await page.locator('.side a').count(), 7,
+    'jev.html did not get the seven-item side navigation');
   assert.equal(await page.locator('.shell-main').count(), 1,
     'jev.html content was not moved into .shell-main');
   assert.equal(await page.locator('.pagehead .crumb').innerText(), '智能路由',
@@ -648,6 +662,9 @@ test('overview JEV card stays unknown when the latest-call verdict is missing', 
 
 test('overview language toggle repaints KPI titles and side navigation', async () => {
   await openOverview({ lang: 'zh' });
+  /* 七项侧栏包含 admin-only 的用户管理项：等身份探针应答后再比较标签
+     （hidden 的项没有渲染文本，allInnerTexts 会漏掉它）。 */
+  await waitIdentityProbe();
   const zhFirst = await page.locator('.ov-kpi-h').first().innerText();
   assert.equal(zhFirst, '请求数');
   const zhStamp = await page.locator('#ovUpdated').innerText();
@@ -666,7 +683,8 @@ test('overview language toggle repaints KPI titles and side navigation', async (
   assert.equal(enStamp.match(/(\d{2}:\d{2}:\d{2})/)[1], stampClock,
     'switching language must repaint the updated-at stamp, not reset it');
   assert.deepEqual(await page.locator('.side a .si-label').allInnerTexts(),
-    ['Overview', 'Decision groups', 'Log management', 'Decision services'],
+    ['Overview', 'Decision groups', 'Log management', 'Decision services',
+     'Test', 'Models', 'Users'],
     'the side navigation did not switch to English');
   await page.locator('.langtog button[data-lang="zh"]').click();
   await page.waitForFunction(() => document.documentElement.lang === 'zh-CN');
@@ -735,40 +753,62 @@ test('overview has no horizontal overflow at 1440×900, 1920×1080 and 390×844'
   }
 });
 
-/* ── 退役页面 ──────────────────────────────────────────────────────── */
+/* ── 首页职责与账号页面（9a 回归）──────────────────────────────────── */
 
-test('overview index is the dashboard and retired pages stay gone', async () => {
-  await openOverview();
-  assert.equal(await page.locator('#testStatus').count(), 0,
-    'the dashboard must not keep the old test-chat DOM');
-  assert.equal(await page.locator('#testMessages').count(), 0);
-
-  /* 无账号模式 + 无工具菜单（模型/测试/全局配置页已退役）：页面不请求
-     GET /admin/me，也没有身份、用户管理与退出入口。 */
+test('overview index is the dashboard; account pages are back and the identity chip probes /admin/me', async () => {
+  /* 身份芯片探针发生在页面加载时：先登记监听，再打开概览页。 */
   const meRequests = [];
   const onRequest = request => {
-    if (new URL(request.url()).pathname === '/admin/me') meRequests.push(request.url());
+    if (new URL(request.url()).pathname === '/admin/me') {
+      meRequests.push({
+        url: request.url(),
+        authorization: request.headers()['authorization'] || '',
+      });
+    }
   };
   page.on('request', onRequest);
   try {
-    /* 退役页面（测试对话/模型）不再被服务：catch-all 不得把它们回退成首页。 */
+    await openOverview();
+    assert.equal(await page.locator('#testStatus').count(), 0,
+      'the dashboard must not keep the old test-chat DOM (Test Chat lives on test.html)');
+    assert.equal(await page.locator('#testMessages').count(), 0);
+
+    /* 9a 界面回归：测试对话/模型页重新被服务（Test Chat 在 test.html，不在首页）。 */
     for (const name of ['test.html', 'models.html', 'test.js', 'models.js']) {
       const response = await fetch(consoleUrl(name));
-      assert.equal(response.status, 404, name + ' must be gone in the stateless console');
+      assert.equal(response.status, 200,
+        name + ' must be served again in the open-source console');
     }
+
+    /* 登录必需的壳：用户芯片请求 GET /admin/me（带 Bearer 会话），应答后显示
+       邮箱 + 角色 + 用户管理/退出入口；工具菜单仍然退役。 */
+    await waitIdentityProbe();
     assert.equal(await page.locator('#toolBox').count(), 0,
       'the removed tool menu must not come back');
     assert.equal(await page.locator('#toolTrigger').count(), 0,
       'the removed tool menu trigger must not come back');
-    assert.equal(await page.locator('#userEmail, .u-avatar').count(), 0,
-      'the removed identity chip must not come back');
-    assert.equal(await page.locator('#logoutBtn').count(), 0,
-      'the removed logout entry must not come back');
+    await page.waitForSelector('#userBox:not([hidden])', { timeout: 15000 });
+    assert.equal(await page.locator('#userEmail').innerText(), QA_ADMIN_EMAIL,
+      'the identity chip must show the signed-in admin email');
+    assert.equal(await page.locator('#logoutBtn').count(), 1,
+      'the logout entry must exist in the user menu');
+    /* 用户菜单默认收起：打开后 admin 会话必须看到 用户管理 + 退出。 */
+    await page.locator('#userTrigger').click();
+    await page.waitForSelector('#userMenu:not([hidden])', { timeout: 4000 });
+    assert.equal(await page.locator('#menuUsers').isVisible(), true,
+      'the admin session must see the 用户管理 menu entry');
+    assert.equal(await page.locator('#logoutBtn').isVisible(), true,
+      'the admin session must see the 退出 menu entry');
+
+    assert.ok(meRequests.length >= 1,
+      'the dashboard identity chip must probe GET /admin/me');
+    for (const request of meRequests) {
+      assert.match(request.authorization, /^Bearer /,
+        'the /admin/me probe must carry the Bearer session token');
+    }
   } finally {
     page.off('request', onRequest);
   }
-  assert.equal(meRequests.length, 0,
-    'the dashboard must not request the removed /admin/me endpoint');
 });
 
 test('overview README asset retake (QA_SCREENSHOTS=1 only)', async () => {

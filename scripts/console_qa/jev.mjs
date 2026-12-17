@@ -25,6 +25,7 @@ import {
   mockBase,
   mockState,
   page,
+  qaToken,
   resetExpectedHttpStatusErrors,
   routerBase,
   runIfMain,
@@ -84,7 +85,9 @@ async function assertNoSecrets(label) {
     assert.equal(html.includes(secret), false,
       label + ' leaked a plaintext key/credential: ' + secret);
   }
-  const catalog = await (await fetch(routerBase + '/admin/jev')).text();
+  /* 登录必需的界面：目录扫描也走 Bearer 会话（匿名只会拿到 401 错误体）。 */
+  const catalog = await (await fetch(routerBase + '/admin/jev',
+    { headers: { authorization: 'Bearer ' + qaToken } })).text();
   for (const secret of ['qa-admin-token', 'qa-jev-key-']) {
     assert.equal(catalog.includes(secret), false,
       label + ' leaked a plaintext key through the catalog API: ' + secret);
@@ -96,7 +99,7 @@ async function deleteServiceIfPresent(id) {
   if (!catalog.services.some(service => service.id === id)) return;
   await fetch(routerBase + '/admin/jev/' + encodeURIComponent(id), {
     method: 'DELETE',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + qaToken },
     body: JSON.stringify({ base_revision: catalog.revision }),
   });
 }
