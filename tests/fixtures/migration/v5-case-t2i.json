@@ -1,0 +1,147 @@
+{
+  "kind": "sr-routing-graph",
+  "version": 5,
+  "name": "案例 · 文生图分流",
+  "enabled": false,
+  "default": false,
+  "timezone": "Asia/Shanghai",
+  "sticky": {
+    "enabled": false,
+    "ttl_seconds": 1800
+  },
+  "root": {
+    "id": "root",
+    "type": "graph",
+    "nodes": [
+      {
+        "id": "start",
+        "type": "start",
+        "title": "开始"
+      },
+      {
+        "id": "intent",
+        "type": "question",
+        "question_type": "choice",
+        "instructions": "你是文生图请求的路由器。输入是一段用于生成图片的提示词（prompt）。请判断这段提示词的最终交付意图，并在两个候选模型中选择更合适的一个：艺术创作以审美表达、情绪氛围、风格探索和视觉冲击为目标，常见于插画、概念设定、电影感场景、海报与封面，允许夸张、写意和虚构；专业绘图以信息准确、结构清晰、可直接交付为目标，常见于产品三视图、工程示意、建筑或室内效果图、信息图与版式设计，要求比例、透视、尺寸、标注、材质和文字排版可靠。判断时只依据提示词本身，不要臆测用户身份或使用场景；如果同时包含两类特征，以最终交付物更接近哪一类为准。",
+        "options": [
+          {
+            "key": "artistic",
+            "label": "艺术创作生成模型",
+            "capability": "文生图模型，面向艺术表达与创意视觉。擅长插画、概念艺术、电影感场景、海报与风格化图像；优先保证构图张力、色彩情绪、光影氛围和笔触质感，允许夸张、写意与虚构。适用于以审美效果和视觉冲击为目标的提示词。"
+          },
+          {
+            "key": "professional",
+            "label": "专业绘图生成模型",
+            "capability": "文生图模型，面向专业制图与精准表达。擅长产品外观、三视图、工程示意、建筑或室内效果图、信息图与版式设计；优先保证结构、比例、透视、尺寸标注、材质分区和文字排版准确，画面干净、可直接交付。适用于以信息传达和落地制图为目标的提示词。"
+          }
+        ],
+        "title": "绘图意图"
+      },
+      {
+        "id": "art-target",
+        "type": "target",
+        "models": [
+          {
+            "model": "qwen-image-3.0"
+          }
+        ],
+        "priority": 1,
+        "title": "艺术创作（qwen-image-3.0）"
+      },
+      {
+        "id": "pro-target",
+        "type": "target",
+        "models": [
+          {
+            "model": "qwen-image-3.0-pro"
+          }
+        ],
+        "priority": 2,
+        "title": "专业绘图（qwen-image-3.0）"
+      }
+    ],
+    "edges": [
+      {
+        "id": "e-start-intent",
+        "source": "start",
+        "source_port": "out",
+        "target": "intent",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-intent-art",
+        "source": "intent",
+        "source_port": "selected.artistic",
+        "target": "art-target",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-intent-pro",
+        "source": "intent",
+        "source_port": "selected.professional",
+        "target": "pro-target",
+        "target_port": "in_1",
+        "condition": null
+      }
+    ],
+    "error_fallback": "art-target"
+  },
+  "canvas": {
+    "start": {
+      "x": 40.0,
+      "y": 220.0
+    },
+    "intent": {
+      "x": 320.0,
+      "y": 220.0
+    },
+    "art-target": {
+      "x": 680.0,
+      "y": 130.0
+    },
+    "pro-target": {
+      "x": 680.0,
+      "y": 310.0
+    }
+  },
+  "backends": {
+    "providers": [
+      {
+        "name": "gateway",
+        "base_url": "http://sandlake-token-factory.sandlake.svc.cluster.local:8881/v1",
+        "key_env": "",
+        "reasoning_format": "openai"
+      }
+    ],
+    "models": [
+      {
+        "id": "qwen-image-3.0",
+        "upstream": "qwen-image-3.0",
+        "provider": "gateway",
+        "profile": {}
+      },
+      {
+        "id": "qwen-image-3.0-pro",
+        "upstream": "qwen-image-3.0-pro",
+        "provider": "gateway",
+        "profile": {}
+      }
+    ]
+  },
+  "jev": {
+    "id": "demo-jev",
+    "base_url": "http://sandlake-token-factory.sandlake.svc.cluster.local:8881",
+    "model": "d1-2b",
+    "key_env": "",
+    "timeout_seconds": 10.0,
+    "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
+  },
+  "jev_window": {
+    "input_tokens": 2048,
+    "context_tokens": 8192
+  },
+  "time_periods": [],
+  "token_ids": []
+}

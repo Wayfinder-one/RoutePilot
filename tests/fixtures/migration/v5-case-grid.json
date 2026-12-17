@@ -1,0 +1,499 @@
+{
+  "kind": "sr-routing-graph",
+  "version": 5,
+  "name": "案例 · 国网 27 题",
+  "enabled": true,
+  "default": false,
+  "timezone": "Asia/Shanghai",
+  "sticky": {
+    "enabled": false,
+    "ttl_seconds": 1800
+  },
+  "root": {
+    "id": "root",
+    "type": "graph",
+    "nodes": [
+      {
+        "id": "start",
+        "type": "start",
+        "title": "开始"
+      },
+      {
+        "id": "q-intent",
+        "type": "question",
+        "question_type": "choice",
+        "instructions": "判断这条用户请求属于哪个业务场景，只需选一个最贴近的。",
+        "options": [
+          {
+            "key": "code",
+            "label": "编程与代码",
+            "capability": "写代码、读代码、调试、脚本，或 Python/Java 等编程语言的问题"
+          },
+          {
+            "key": "power_biz",
+            "label": "电力业务办理",
+            "capability": "用电业务、负荷转供、调度操作、电价电费、计量采集、营销服务"
+          },
+          {
+            "key": "power_device",
+            "label": "电力设备运检",
+            "capability": "变电站、变压器、线路等设备的缺陷、渗漏油、抢修与检修"
+          },
+          {
+            "key": "weather",
+            "label": "气象与天气",
+            "capability": "天气预报、暴雨台风预警、防汛防台、气温与降水"
+          },
+          {
+            "key": "engineering",
+            "label": "工程建设",
+            "capability": "土建施工、电缆铺设、工程施工方案、验收监理、工程造价"
+          },
+          {
+            "key": "writing",
+            "label": "写作与整理",
+            "capability": "写周报、写总结、润色、翻译、把材料整理成要点"
+          },
+          {
+            "key": "general",
+            "label": "常识与其他",
+            "capability": "闲聊、常识问答、生活建议，或不属于以上任何场景"
+          }
+        ],
+        "title": "场景判定"
+      },
+      {
+        "id": "q-complexity",
+        "type": "question",
+        "question_type": "choice",
+        "instructions": "判断完成这条请求需要的工作量深度，只需选一个最贴近的。",
+        "options": [
+          {
+            "key": "light",
+            "label": "简单问答",
+            "capability": "一句话能答完，或直接的代码/操作步骤"
+          },
+          {
+            "key": "medium",
+            "label": "整理改写",
+            "capability": "把现成材料总结、润色、改写、翻译成要点"
+          },
+          {
+            "key": "heavy",
+            "label": "分析评估",
+            "capability": "需要多步推理、分析评估、方案设计与结论建议"
+          }
+        ],
+        "title": "深度判定"
+      },
+      {
+        "id": "target-dsv3",
+        "type": "target",
+        "models": [
+          {
+            "model": "deepseek-v4.1-flash"
+          }
+        ],
+        "priority": 2,
+        "title": "深度分析（deepseek-v4.1-flash）"
+      },
+      {
+        "id": "target-32b",
+        "type": "target",
+        "models": [
+          {
+            "model": "qwen3.8-27b"
+          }
+        ],
+        "priority": 3,
+        "title": "qwen3.8-27b"
+      },
+      {
+        "id": "target-8b",
+        "type": "target",
+        "models": [
+          {
+            "model": "qwen3.8-27b"
+          }
+        ],
+        "priority": 4,
+        "title": "轻量问答（qwen3.8-27b）"
+      },
+      {
+        "id": "target-fallback",
+        "type": "target",
+        "models": [
+          {
+            "model": "qwen3.8-27b"
+          }
+        ],
+        "priority": 1,
+        "title": "兜底（决策失败）"
+      },
+      {
+        "id": "l-gate-heavy",
+        "type": "logic",
+        "operator": "and",
+        "title": "未命中业务 且 heavy"
+      },
+      {
+        "id": "l-gate-medium",
+        "type": "logic",
+        "operator": "and",
+        "title": "未命中业务 且 medium"
+      },
+      {
+        "id": "l-gate-light",
+        "type": "logic",
+        "operator": "and",
+        "title": "未命中业务 且 light"
+      }
+    ],
+    "edges": [
+      {
+        "id": "e-start-intent",
+        "source": "start",
+        "source_port": "out",
+        "target": "q-intent",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-start-complexity",
+        "source": "start",
+        "source_port": "out",
+        "target": "q-complexity",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-intent-power_biz",
+        "source": "q-intent",
+        "source_port": "prob.power_biz",
+        "target": "target-dsv3",
+        "target_port": "in_1",
+        "condition": {
+          "op": "gte",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-intent-weather",
+        "source": "q-intent",
+        "source_port": "prob.weather",
+        "target": "target-dsv3",
+        "target_port": "in_2",
+        "condition": {
+          "op": "gte",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-intent-power_device",
+        "source": "q-intent",
+        "source_port": "prob.power_device",
+        "target": "target-32b",
+        "target_port": "in_1",
+        "condition": {
+          "op": "gte",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-intent-engineering",
+        "source": "q-intent",
+        "source_port": "prob.engineering",
+        "target": "target-32b",
+        "target_port": "in_2",
+        "condition": {
+          "op": "gte",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-intent-code",
+        "source": "q-intent",
+        "source_port": "prob.code",
+        "target": "target-8b",
+        "target_port": "in_1",
+        "condition": {
+          "op": "gte",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-l-gate-heavy-nobiz-power_biz",
+        "source": "q-intent",
+        "source_port": "prob.power_biz",
+        "target": "l-gate-heavy",
+        "target_port": "in_1",
+        "condition": {
+          "op": "lt",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-l-gate-heavy-nobiz-power_device",
+        "source": "q-intent",
+        "source_port": "prob.power_device",
+        "target": "l-gate-heavy",
+        "target_port": "in_2",
+        "condition": {
+          "op": "lt",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-l-gate-heavy-nobiz-weather",
+        "source": "q-intent",
+        "source_port": "prob.weather",
+        "target": "l-gate-heavy",
+        "target_port": "in_3",
+        "condition": {
+          "op": "lt",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-l-gate-heavy-nobiz-engineering",
+        "source": "q-intent",
+        "source_port": "prob.engineering",
+        "target": "l-gate-heavy",
+        "target_port": "in_4",
+        "condition": {
+          "op": "lt",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-l-gate-heavy-depth",
+        "source": "q-complexity",
+        "source_port": "prob.heavy",
+        "target": "l-gate-heavy",
+        "target_port": "in_6",
+        "condition": {
+          "op": "gte",
+          "value": 0.5
+        }
+      },
+      {
+        "id": "e-l-gate-heavy-out",
+        "source": "l-gate-heavy",
+        "source_port": "out",
+        "target": "target-dsv3",
+        "target_port": "in_3",
+        "condition": null
+      },
+      {
+        "id": "e-l-gate-medium-nobiz-power_biz",
+        "source": "q-intent",
+        "source_port": "prob.power_biz",
+        "target": "l-gate-medium",
+        "target_port": "in_1",
+        "condition": {
+          "op": "lt",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-l-gate-medium-nobiz-power_device",
+        "source": "q-intent",
+        "source_port": "prob.power_device",
+        "target": "l-gate-medium",
+        "target_port": "in_2",
+        "condition": {
+          "op": "lt",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-l-gate-medium-nobiz-weather",
+        "source": "q-intent",
+        "source_port": "prob.weather",
+        "target": "l-gate-medium",
+        "target_port": "in_3",
+        "condition": {
+          "op": "lt",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-l-gate-medium-nobiz-engineering",
+        "source": "q-intent",
+        "source_port": "prob.engineering",
+        "target": "l-gate-medium",
+        "target_port": "in_4",
+        "condition": {
+          "op": "lt",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-l-gate-medium-depth",
+        "source": "q-complexity",
+        "source_port": "prob.medium",
+        "target": "l-gate-medium",
+        "target_port": "in_6",
+        "condition": {
+          "op": "gte",
+          "value": 0.5
+        }
+      },
+      {
+        "id": "e-l-gate-medium-out",
+        "source": "l-gate-medium",
+        "source_port": "out",
+        "target": "target-32b",
+        "target_port": "in_3",
+        "condition": null
+      },
+      {
+        "id": "e-l-gate-light-nobiz-power_biz",
+        "source": "q-intent",
+        "source_port": "prob.power_biz",
+        "target": "l-gate-light",
+        "target_port": "in_1",
+        "condition": {
+          "op": "lt",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-l-gate-light-nobiz-power_device",
+        "source": "q-intent",
+        "source_port": "prob.power_device",
+        "target": "l-gate-light",
+        "target_port": "in_2",
+        "condition": {
+          "op": "lt",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-l-gate-light-nobiz-weather",
+        "source": "q-intent",
+        "source_port": "prob.weather",
+        "target": "l-gate-light",
+        "target_port": "in_3",
+        "condition": {
+          "op": "lt",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-l-gate-light-nobiz-engineering",
+        "source": "q-intent",
+        "source_port": "prob.engineering",
+        "target": "l-gate-light",
+        "target_port": "in_4",
+        "condition": {
+          "op": "lt",
+          "value": 0.55
+        }
+      },
+      {
+        "id": "e-l-gate-light-depth",
+        "source": "q-complexity",
+        "source_port": "prob.light",
+        "target": "l-gate-light",
+        "target_port": "in_6",
+        "condition": {
+          "op": "gte",
+          "value": 0.5
+        }
+      },
+      {
+        "id": "e-l-gate-light-out",
+        "source": "l-gate-light",
+        "source_port": "out",
+        "target": "target-8b",
+        "target_port": "in_2",
+        "condition": null
+      }
+    ],
+    "error_fallback": "target-fallback"
+  },
+  "canvas": {
+    "start": {
+      "x": -1100.0,
+      "y": 0.0
+    },
+    "q-intent": {
+      "x": -820.0,
+      "y": -220.0
+    },
+    "q-complexity": {
+      "x": -820.0,
+      "y": 140.0
+    },
+    "target-dsv3": {
+      "x": 120.0,
+      "y": -240.0
+    },
+    "target-32b": {
+      "x": 120.0,
+      "y": -140.0
+    },
+    "target-8b": {
+      "x": 120.83848920863309,
+      "y": -40.0
+    },
+    "target-fallback": {
+      "x": -93.15716911764704,
+      "y": 657.4402573529412
+    },
+    "l-gate-heavy": {
+      "x": -160.0,
+      "y": 240.0
+    },
+    "l-gate-medium": {
+      "x": -160.0,
+      "y": 340.0
+    },
+    "l-gate-light": {
+      "x": -160.0,
+      "y": 440.0
+    }
+  },
+  "backends": {
+    "providers": [
+      {
+        "name": "gateway",
+        "base_url": "http://sandlake-token-factory.sandlake.svc.cluster.local:8881/v1",
+        "key_env": "",
+        "reasoning_format": "openai"
+      }
+    ],
+    "models": [
+      {
+        "id": "deepseek-v4.1-flash",
+        "upstream": "deepseek-v4.1-flash",
+        "provider": "gateway",
+        "profile": {}
+      },
+      {
+        "id": "qwen3.8-27b",
+        "upstream": "qwen3.8-27b",
+        "provider": "gateway",
+        "profile": {}
+      }
+    ]
+  },
+  "jev": {
+    "id": "demo-jev",
+    "base_url": "http://sandlake-token-factory.sandlake.svc.cluster.local:8881",
+    "model": "d1-2b",
+    "key_env": "",
+    "timeout_seconds": 10.0,
+    "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
+  },
+  "jev_window": {
+    "input_tokens": 2048,
+    "context_tokens": 8192
+  },
+  "time_periods": [],
+  "token_ids": [
+    2,
+    3
+  ]
+}

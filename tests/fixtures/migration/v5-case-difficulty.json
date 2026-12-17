@@ -1,0 +1,212 @@
+{
+  "kind": "sr-routing-graph",
+  "version": 5,
+  "name": "案例 · 难易程度",
+  "enabled": false,
+  "default": false,
+  "timezone": "Asia/Shanghai",
+  "sticky": {
+    "enabled": false,
+    "ttl_seconds": 1800
+  },
+  "root": {
+    "id": "root",
+    "type": "graph",
+    "nodes": [
+      {
+        "id": "start",
+        "type": "start",
+        "title": "开始"
+      },
+      {
+        "id": "difficulty",
+        "type": "question",
+        "question_type": "choice",
+        "instructions": "你是大模型请求的难度分档器。请判断下面这条用户请求需要哪一档能力，并选择最合适的一档：简单：单步即可完成，例如常识问答、简单解释、短文本改写、简单翻译、格式转换、一句话建议；不需要多步推理，也不需要检索或整合外部资料。中等：需要一定领域知识或多段信息整合，例如结构化写作、方案草稿、常规代码实现、带条件的分析、长文摘要；通常几步内可以完成。困难：需要多步推理、跨文档或跨表分析、复杂权衡、长文组织、严谨论证，或高难度代码、数学、工程问题；容易出错，需要反复校验。只依据请求本身判断，不要臆测用户身份或使用场景；如果介于两档之间，选择更接近的一档。",
+        "options": [
+          {
+            "key": "easy",
+            "label": "简单",
+            "capability": "单步任务：常识问答、简单解释、短文本改写、简单翻译、格式转换、一句话建议；优先低延迟与低成本。"
+          },
+          {
+            "key": "medium",
+            "label": "中等",
+            "capability": "需要领域知识或多段信息整合：结构化写作、方案草稿、常规代码实现、带条件分析、长文摘要；通常几步内可以完成。"
+          },
+          {
+            "key": "hard",
+            "label": "困难",
+            "capability": "需要多步推理或跨文档分析：复杂权衡、严谨论证、长文组织、高难度代码、数学或工程问题；容易出错，需要反复校验。"
+          }
+        ],
+        "title": "难度分档"
+      },
+      {
+        "id": "easy-target",
+        "type": "target",
+        "models": [
+          {
+            "model": "qwen3.8-flash"
+          }
+        ],
+        "priority": 1,
+        "title": "简单（qwen3.8-flash）"
+      },
+      {
+        "id": "medium-target",
+        "type": "target",
+        "models": [
+          {
+            "model": "qwen3.8-27b"
+          }
+        ],
+        "priority": 2,
+        "title": "中等（qwen3.8-27b）"
+      },
+      {
+        "id": "hard-target",
+        "type": "target",
+        "models": [
+          {
+            "model": "deepseek-v4.1-flash",
+            "reasoning": "high"
+          }
+        ],
+        "priority": 3,
+        "title": "困难（deepseek-v4.1-flash · high）"
+      }
+    ],
+    "edges": [
+      {
+        "id": "e-start-difficulty",
+        "source": "start",
+        "source_port": "out",
+        "target": "difficulty",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-difficulty-easy",
+        "source": "difficulty",
+        "source_port": "selected.easy",
+        "target": "easy-target",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-difficulty-medium",
+        "source": "difficulty",
+        "source_port": "selected.medium",
+        "target": "medium-target",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-difficulty-hard",
+        "source": "difficulty",
+        "source_port": "selected.hard",
+        "target": "hard-target",
+        "target_port": "in_1",
+        "condition": null
+      }
+    ],
+    "error_fallback": "medium-target"
+  },
+  "canvas": {
+    "start": {
+      "x": 40.0,
+      "y": 240.0
+    },
+    "difficulty": {
+      "x": 340.0,
+      "y": 240.0
+    },
+    "easy-target": {
+      "x": 700.0,
+      "y": 120.0
+    },
+    "medium-target": {
+      "x": 700.0,
+      "y": 240.0
+    },
+    "hard-target": {
+      "x": 700.0,
+      "y": 360.0
+    }
+  },
+  "backends": {
+    "providers": [
+      {
+        "name": "gateway",
+        "base_url": "http://sandlake-token-factory.sandlake.svc.cluster.local:8881/v1",
+        "key_env": "",
+        "reasoning_format": "openai"
+      }
+    ],
+    "models": [
+      {
+        "id": "qwen3.8-flash",
+        "upstream": "qwen3.8-flash",
+        "provider": "gateway",
+        "profile": {
+          "domains": [],
+          "tier": "small",
+          "capability": "轻量快速模型：承接常识问答、简单解释、短文本改写、翻译与格式转换，优先低延迟与低成本。"
+        }
+      },
+      {
+        "id": "qwen3.8-27b",
+        "upstream": "qwen3.8-27b",
+        "provider": "gateway",
+        "profile": {
+          "domains": [],
+          "tier": "large",
+          "capability": "通用对话模型：适合日常问答、写作、总结、翻译与常规代码。",
+          "reasoning": {
+            "efforts": {
+              "low": "low",
+              "medium": "medium",
+              "high": "high"
+            },
+            "format": "openai",
+            "default": "low"
+          }
+        }
+      },
+      {
+        "id": "deepseek-v4.1-flash",
+        "upstream": "deepseek-v4.1-flash",
+        "provider": "gateway",
+        "profile": {
+          "domains": [],
+          "tier": "large",
+          "capability": "增强推理模型：承接复杂推理、跨文档分析、严谨论证与高难度代码问题。",
+          "reasoning": {
+            "efforts": {
+              "low": "low",
+              "medium": "medium",
+              "high": "high"
+            },
+            "format": "openai",
+            "default": "medium"
+          }
+        }
+      }
+    ]
+  },
+  "jev": {
+    "id": "demo-jev",
+    "base_url": "http://sandlake-token-factory.sandlake.svc.cluster.local:8881",
+    "model": "d1-2b",
+    "key_env": "",
+    "timeout_seconds": 10.0,
+    "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
+  },
+  "jev_window": {
+    "input_tokens": 2048,
+    "context_tokens": 8192
+  },
+  "time_periods": [],
+  "token_ids": []
+}
