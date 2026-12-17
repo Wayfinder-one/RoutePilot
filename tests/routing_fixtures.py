@@ -1,18 +1,38 @@
+import json
 from pathlib import Path
 
 import httpx
 
 from router.config import Settings
-from router.jev.config import DEFAULT_INSTRUCTIONS, DEFAULT_STATE_TEMPLATE
+from router.jev.config import DEFAULT_STATE_TEMPLATE
 from router.jev.window import DEFAULT_CONTEXT_TOKENS, DEFAULT_INPUT_TOKENS
 from router.routing.graph.validate import EnableContext
+from router.routing.request_facts import RequestFacts
+
+
+def test_request_facts(value=False):
+    """测试专用 RequestFacts 构造器；生产代码不得有任何事实默认值。"""
+    return RequestFacts({"has_tool_history": value})
+
+
+test_request_facts.__test__ = False
 
 
 def test_settings(tmp_path, **overrides):
+    """无状态外围配置：只有监听/内核边界/token-factory/全局 JSON 字段。
+
+    默认带一套 token-factory 管理面配置：Core/Console 的 JEV 凭据都来自它，
+    测试用 :class:`TokenFactoryMockTransport` 应答（不访问网络）。
+
+
+    ``config_path`` 默认指向 ``tmp_path`` 下不存在的 core.json（确定性空目录 +
+    warning），不再依赖 CWD 里恰好有没有 ``config.json``；需要真实目录的用例
+    显式覆盖 ``config_path``。
+    """
     values = {
-        "db_path": str(tmp_path / "control.db"),
-        "graph_dir": str(tmp_path / "routing-graph"),
-        "user_auth": False,
+        "config_path": str(Path(tmp_path) / "core.json"),
+        "token_factory_base_url": "http://token-factory.test",
+        "token_factory_admin_token": "test-admin-token",
     }
     values.update(overrides)
     return Settings(**values)
@@ -81,14 +101,17 @@ def _target_model_ids(root) -> list[str]:
 
 
 def default_jev_dict() -> dict:
-    """默认 JEV 服务（非密钥字段）：与历史数据库种子同端点/模型/id。"""
+    """默认 JEV 服务（非密钥字段）：与托管目录的默认行同端点/模型/id。
+
+    ``key_env`` 固定为空串：v7 schema 保留该字段，但它不再提供凭据；Key 由
+    Core 按 ``jev.id`` 查 ``jev-services.json`` 后向 token-factory 取回。
+    """
     return {
         "id": "default",
         "base_url": "http://jev.test",
         "model": "NeoHorse-Jev-4B",
-        "key_env": "ROUTER_JEV_API_KEY",
+        "key_env": "",
         "timeout_seconds": 10.0,
-        "instructions": DEFAULT_INSTRUCTIONS,
         "state_template": DEFAULT_STATE_TEMPLATE,
     }
 
@@ -118,7 +141,7 @@ def runtime_for_models(model_ids, *, base_url=DEFAULT_PROVIDER_BASE_URL,
 
 
 def tree_dict(tree_id="main", *, root=None, enabled=False, default=False,
-              departments=None, sticky=None, canvas=None, runtime=None):
+              root_token_id=0, sticky=None, canvas=None, runtime=None):
     """自包含决策组文档：root 的 target 模型自动进入运行目录。
 
     严格契约下不存在「无运行字段」的树文档；需要测试缺字段拒绝时显式删除字段。
@@ -127,9 +150,9 @@ def tree_dict(tree_id="main", *, root=None, enabled=False, default=False,
     if default_root:
         root = graph_dict()
     raw = {
-        "id": tree_id, "name": "测试图", "enabled": enabled,
+        "id": tree_id, "name": "测试图", "description": "", "enabled": enabled,
         "default": default,
-        "departments": list(departments or []),
+        "root_token_id": root_token_id,
         "timezone": "Asia/Shanghai",
         "sticky": sticky or {"enabled": False, "ttl_seconds": 1800},
         "root": root,
@@ -169,10 +192,9 @@ def runtime_dict(**overrides):
             "id": "json-jev-service",
             "base_url": "http://jev-json.test",
             "model": "json-jev",
-            "key_env": "ROUTER_JEV_API_KEY",
+            "key_env": "",
             "timeout_seconds": 5.0,
-            "instructions": DEFAULT_INSTRUCTIONS,
-            "state_template": DEFAULT_STATE_TEMPLATE,
+                "state_template": DEFAULT_STATE_TEMPLATE,
         },
         "jev_window": {"input_tokens": 1024, "context_tokens": 4096},
         "time_periods": [
@@ -185,8 +207,12 @@ def runtime_dict(**overrides):
     return raw
 
 
-def portable_tree_dict(tree_id="portable", *, root=None):
-    """自包含决策组文档：四组运行字段齐全，root 引用 runtime_dict 里的 fast 模型。"""
+def portable_tree_dict(tree_id="portable", *, root=None, root_token_id=5):
+    """自包含决策组文档：四组运行字段齐全，root 引用 runtime_dict 里的 fast 模型。
+
+    默认绑定主 KEY 5：v6 启用要求每张启用图绑定一个 root 令牌，测试里普遍直接
+    ``enable`` 这份文档，绑定默认值让它们继续成立。
+    """
     if root is None:
         root = {
             "id": "root", "type": "graph",
@@ -201,7 +227,7 @@ def portable_tree_dict(tree_id="portable", *, root=None):
             }],
             "error_fallback": "direct",
         }
-    raw = tree_dict(tree_id, root=root)
+    raw = tree_dict(tree_id, root=root, root_token_id=root_token_id)
     raw.update(runtime_dict())
     return raw
 
@@ -214,50 +240,6 @@ def default_tree(repo):
     if default_id is None:
         return None
     return next(tree for tree in trees if tree.id == default_id)
-
-
-def runtime_from_catalog(conn) -> dict:
-    """从数据库目录构造一组四字段运行配置（测试辅助，生产已无此回退）。
-
-    仅用于历史用例把「当前目录」显式固化进画布，模拟控制台显式刷新快照的动作。
-    """
-    from router.reasoning import ReasoningError, validate_model_profile
-    from router.store.jev_services import JevServiceRepo
-    from router.store.repositories import ModelRepo, ProviderRepo, TimePeriodRepo
-    from router.upstream.catalog import parse_profile_text
-
-    providers = [
-        {key: value for key, value in row.items() if key != "api_key"}
-        for row in ProviderRepo(conn).list()
-    ]
-    formats = {
-        row["name"]: row.get("reasoning_format") or "openai"
-        for row in providers
-    }
-    models = []
-    for row in ModelRepo(conn).list():
-        profile = parse_profile_text(row.get("profile"))
-        try:
-            profile = validate_model_profile(
-                profile, formats.get(row["provider"], "openai"))
-        except ReasoningError:
-            profile = dict(profile)
-            profile.pop("reasoning", None)
-        models.append({
-            "id": row["id"], "upstream": row["upstream"],
-            "provider": row["provider"], "profile": profile,
-        })
-    services = JevServiceRepo(conn).list()
-    service = services[0] if services else None
-    return {
-        "backends": {"providers": providers, "models": models},
-        "jev": service.snapshot_dict() if service is not None else None,
-        "jev_window": (service.window_dict() if service is not None else {
-            "input_tokens": DEFAULT_INPUT_TOKENS,
-            "context_tokens": DEFAULT_CONTEXT_TOKENS,
-        }),
-        "time_periods": TimePeriodRepo(conn).load(),
-    }
 
 
 def huge_chain_graph(count=1200):
@@ -305,22 +287,199 @@ class _KernelTransport(httpx.AsyncBaseTransport):
         http = getattr(self.app.state, "http", None)
         if http is not None:
             await http.aclose()
+        # 同步 token-factory 客户端由内核 lifespan 关闭；测试不启动 lifespan。
+        key_client = getattr(self.app.state, "jev_key_client", None)
+        if key_client is not None:
+            key_client.close()
 
 
 def default_graph_dir(base) -> str:
-    """``test_settings(base)`` 的图目录（与 ``create_app`` 共享同一目录）。"""
+    """测试布局的内核图目录（``<base>/routing-graph``）。"""
     return str(Path(base) / "routing-graph")
 
 
-def core_app(base=None, *, graph_dir=None, transport=None):
-    """A real ``create_core_app`` over the peripheral's graph directory."""
+#: 托管目录的默认服务行：与 :func:`default_jev_dict` 同 id/端点/模型/窗口。
+DEFAULT_MANAGED_SERVICE = {
+    "id": "default", "token_id": 2, "base_url": "http://jev.test",
+    "model": "NeoHorse-Jev-4B", "timeout_seconds": 10,
+    "state_template": DEFAULT_STATE_TEMPLATE,
+    "input_tokens": DEFAULT_INPUT_TOKENS,
+    "context_tokens": DEFAULT_CONTEXT_TOKENS,
+}
+
+
+#: :func:`runtime_dict` 的 JEV 服务（json-only 夹具）也要能在目录里解析到 Key。
+JSON_MANAGED_SERVICE = {
+    "id": "json-jev-service", "token_id": 3, "base_url": "http://jev-json.test",
+    "model": "json-jev", "timeout_seconds": 5.0,
+    "state_template": DEFAULT_STATE_TEMPLATE,
+    "input_tokens": DEFAULT_INPUT_TOKENS,
+    "context_tokens": DEFAULT_CONTEXT_TOKENS,
+}
+
+
+def default_managed_services() -> list[dict]:
+    """默认托管目录：同时覆盖 ``tree_dict()`` 与 ``runtime_dict()`` 的 JEV 服务 id。"""
+    return [dict(DEFAULT_MANAGED_SERVICE), dict(JSON_MANAGED_SERVICE)]
+
+
+def write_managed_jev_catalog(graph_dir, services=None) -> Path:
+    """写 ``<graph_dir>/jev-services.json``；缺省覆盖两个夹具服务（传 ``[]`` 清空）。"""
+    root = Path(graph_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    rows = default_managed_services() if services is None else list(services)
+    path = root / "jev-services.json"
+    path.write_text(
+        json.dumps({"kind": "routepilot-jev-services", "version": 1,
+                    "services": rows}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8")
+    return path
+
+
+def managed_catalog_rows(graph_dir) -> list[dict]:
+    """读 ``<graph_dir>/jev-services.json`` 的服务行（缺失/非法 → 空列表）。"""
+    path = Path(graph_dir) / "jev-services.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    rows = raw.get("services") if isinstance(raw, dict) else None
+    return [item for item in rows or [] if isinstance(item, dict)]
+
+
+class TokenFactoryMockTransport(httpx.AsyncBaseTransport):
+    """按「托管目录 + 图引用」动态应答 token-factory，其余请求转发给用例 transport。
+
+    Console 的凭据守卫（root / JEV）在启用、换绑、已启用保存前会读令牌目录与
+    ``/v1/models``，这些调用与模型上游共用 ``app.state.http``。这个假 TF 保证
+    测试不必为每个用例单独再 mock 一遍管理面：目录行与图里出现的 ``token_id``
+    都能解析，图引用的模型都声明支持 openai+systemone；模型上游 / JEV 请求仍
+    交给用例自己的 transport。
+    """
+
+    def __init__(self, inner, graph_dir, *, key: str = "test-jev-key"):
+        self.inner = inner
+        self.graph_dir = Path(graph_dir)
+        self.key = key
+        self.requests: list[httpx.Request] = []
+
+    def _documents(self) -> list[dict]:
+        documents = []
+        for path in sorted((self.graph_dir / "graphs").glob("*.json")):
+            try:
+                documents.append(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                continue
+        return documents
+
+    def _token_rows(self) -> list[dict]:
+        ids = {row["token_id"] for row in managed_catalog_rows(self.graph_dir)
+               if isinstance(row.get("token_id"), int)}
+        for document in self._documents():
+            root = document.get("root_token_id")
+            if isinstance(root, int) and not isinstance(root, bool) and root:
+                ids.add(root)
+        return [{"id": token_id, "name": f"token-{token_id}", "status": 1,
+                 "expired_time": -1, "parent_id": 0, "token_type": 0,
+                 "sub_tokens": []} for token_id in sorted(ids)]
+
+    def _models(self) -> list[str]:
+        models = {row["model"] for row in managed_catalog_rows(self.graph_dir)
+                  if isinstance(row.get("model"), str)}
+        for document in self._documents():
+            # 与 root 守卫同一口径：KEY 的 /v1/models 只列实际上游名；
+            # 逻辑 id 只有在没有 upstream 映射时才回退成上游名。
+            upstreams: dict[str, str] = {}
+            for entry in ((document.get("backends") or {}).get("models") or ()):
+                if not isinstance(entry, dict):
+                    continue
+                model_id = entry.get("id")
+                if not isinstance(model_id, str):
+                    continue
+                upstream = entry.get("upstream")
+                effective = (upstream.strip()
+                             if isinstance(upstream, str) and upstream.strip()
+                             else model_id)
+                upstreams[model_id] = effective
+                models.add(effective)
+            for node in (document.get("root") or {}).get("nodes") or ():
+                if not isinstance(node, dict) or node.get("type") != "target":
+                    continue
+                for slot in node.get("models") or ():
+                    model = slot.get("model") if isinstance(slot, dict) else slot
+                    if isinstance(model, str):
+                        models.add(upstreams.get(model, model))
+        return sorted(models)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        self.requests.append(request)
+        if path == "/api/v1/api-gateway/token/":
+            rows = self._token_rows()
+            return httpx.Response(200, json={"data": {
+                "page": 1, "page_size": 100, "total": len(rows), "items": rows}})
+        if path.startswith("/api/v1/api-gateway/token/") and path.endswith("/key"):
+            return httpx.Response(200, json={"data": {"key": self.key}})
+        if path == "/v1/models":
+            data = [{"id": "auto", "supported_endpoint_types": ["openai"]}]
+            data += [{"id": model,
+                      "supported_endpoint_types": ["openai", "systemone"]}
+                     for model in self._models()]
+            return httpx.Response(200, json={"data": data, "object": "list"})
+        return await self.inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self.inner.aclose()
+
+
+def peripheral_transport(inner, graph_dir):
+    """包一层 token-factory 假服务（``inner`` 为 ``None`` 时只应答 TF）。"""
+    return TokenFactoryMockTransport(
+        inner if inner is not None else httpx.MockTransport(
+            lambda request: httpx.Response(404, json={"detail": "not found"})),
+        graph_dir)
+
+
+def token_factory_handler(key: str = "test-jev-key"):
+    """token-factory 管理面 mock：任何按 ID 取 Key 的请求都返回同一个测试 Key。
+
+    测试 Key 只是可用性标记：断言里绝不出现它，从而能证明它没有泄漏进图、
+    目录、API 出参或决策事件。
+    """
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/api/v1/api-gateway/token/"):
+            return httpx.Response(200, json={"data": {"key": key}})
+        return httpx.Response(404, json={"detail": "not found"})
+    return httpx.MockTransport(handler)
+
+
+def core_app(base=None, *, graph_dir=None, transport=None,
+             jev_services=None, token_factory_transport=None):
+    """A real ``create_core_app`` over the peripheral's graph directory.
+
+    Pre-seeds the managed JEV catalog with :data:`DEFAULT_MANAGED_SERVICE` (pass
+    ``jev_services=[]`` for a genuinely empty catalog) and gives the kernel a
+    token-factory mock, so graphs carrying the default JEV service resolve a
+    credential without a network fixture in every test.
+    """
     from router.api.core_app import create_core_app
     from router.core_config import CoreSettings, LogSinkSettings
 
     directory = str(graph_dir) if graph_dir is not None else default_graph_dir(base)
+    # 已经预写目录的用例保留自己的行（Core 生产路径也是「缺失才创建空目录」）。
+    if not (Path(directory) / "jev-services.json").exists():
+        write_managed_jev_catalog(directory, jev_services)
     return create_core_app(
-        CoreSettings(graph_dir=directory, logging=LogSinkSettings(type="disabled")),
-        transport=transport)
+        CoreSettings(
+            graph_dir=directory, logging=LogSinkSettings(type="disabled"),
+            token_factory_base_url="http://token-factory.test",
+            token_factory_admin_token="test-admin-token",
+        ),
+        transport=transport,
+        token_factory_transport=(
+            token_factory_transport if token_factory_transport is not None
+            else token_factory_handler()),
+    )
 
 
 class RecordingSink:
@@ -352,51 +511,70 @@ def recording_core_app(base=None, *, graph_dir=None, transport=None):
 
 
 def split_app(base=None, *, kernel=None, settings=None, transport=None,
-              graph_dir=None, core_transport=None):
+              graph_dir=None, core_transport=None, wrap_token_factory=True):
     """Peripheral app wired to an in-process kernel (``core_transport``).
 
-    ``base`` is the directory passed to :func:`test_settings`; pass ``settings``
-    for a custom peripheral layout and ``graph_dir`` when the kernel graph
-    directory is not ``<base>/routing-graph``.  ``core_transport`` overrides the
-    kernel transport entirely (unreachable-kernel / forbidden-call tests); the
-    kernel app itself stays reachable from tests as ``app.test_kernel`` (never
-    read by the application itself).
+    ``base`` is the directory whose graph directory is ``<base>/routing-graph``;
+    pass ``settings`` for a custom peripheral config and ``graph_dir`` when the
+    kernel graph directory is not ``<base>/routing-graph``.  ``core_transport``
+    overrides the kernel transport entirely (unreachable-kernel /
+    forbidden-call tests); the kernel app itself stays reachable from tests as
+    ``app.test_kernel`` (never read by the application itself).
     """
     from router.api.internal_app import create_service_apps
 
     settings = settings if settings is not None else test_settings(base)
     if core_transport is None:
-        core_transport = core_app_for(
-            graph_dir=settings.graph_dir, app=kernel)
+        if graph_dir is None:
+            if base is None:
+                raise TypeError("split_app needs `base` or `graph_dir`")
+            graph_dir = default_graph_dir(base)
+        core_transport = core_app_for(graph_dir=graph_dir, app=kernel)
     # Mirror the production wiring: the public console app and the internal
     # event receiver are two apps sharing one decision-log store.
+    peripheral_graph_dir = graph_dir
+    if peripheral_graph_dir is None:
+        peripheral_graph_dir = (
+            default_graph_dir(base) if base is not None
+            else str(Path(settings.config_path).parent / "routing-graph"))
     app, internal = create_service_apps(
-        settings, transport=transport, core_transport=core_transport)
+        settings,
+        transport=(transport if wrap_token_factory is False
+                   else peripheral_transport(transport, peripheral_graph_dir)),
+        core_transport=core_transport)
     app.test_kernel = kernel
     app.test_internal = internal
     return app
 
 
 def split_app_for(base=None, *, settings=None, transport=None,
-                  kernel_transport=None):
+                  kernel_transport=None, graph_dir=None,
+                  wrap_token_factory=True):
     """Peripheral app backed by a fresh in-process kernel over the same directory.
 
     ``transport`` serves the peripheral's model-upstream client; ``kernel_transport``
     serves the kernel's own HTTP client (JEV calls).  Graph files already written
-    to ``<settings.graph_dir>`` are loaded by the kernel at construction.
+    to the kernel graph directory (``<base>/routing-graph`` unless overridden by
+    ``graph_dir``) are loaded by the kernel at construction.
     """
     settings = settings if settings is not None else test_settings(base)
-    kernel = core_app(graph_dir=settings.graph_dir, transport=kernel_transport)
-    return split_app(settings=settings, kernel=kernel, transport=transport)
+    if graph_dir is None:
+        if base is None:
+            raise TypeError("split_app_for needs `base` or `graph_dir`")
+        graph_dir = default_graph_dir(base)
+    kernel = core_app(graph_dir=graph_dir, transport=kernel_transport)
+    return split_app(
+        settings=settings, kernel=kernel, transport=transport,
+        graph_dir=graph_dir, wrap_token_factory=wrap_token_factory)
 
 
 def kernel_state(app):
     """State of the in-process kernel behind a split-test peripheral app.
 
     Graph/routing assertions belong to the kernel after the split: tests keep
-    using the peripheral ``app`` for HTTP and SQLite, and reach the kernel app
-    explicitly (``app.test_kernel`` / ``app.state.kernel_app``) for the route
-    set, graph repository and graph publisher.
+    using the peripheral ``app`` for HTTP, and reach the kernel app explicitly
+    (``app.test_kernel`` / ``app.state.kernel_app``) for the route set, graph
+    repository and graph publisher.
     """
     kernel = getattr(app, "test_kernel", None)
     if kernel is None:
@@ -424,32 +602,6 @@ def remove_graph(kernel, tree_id: str) -> None:
     path = Path(kernel.state.settings.graph_dir) / "graphs" / f"{tree_id}.json"
     path.unlink(missing_ok=True)
     kernel.state.publisher.refresh()
-
-
-def seed_execution_catalog(conn, *, provider="local",
-                           base_url=DEFAULT_PROVIDER_BASE_URL,
-                           key="peripheral-secret",
-                           reasoning_format="openai",
-                           models=None) -> None:
-    """Insert one provider + its models into the peripheral SQLite catalog.
-
-    ``models`` is a list of ``(model_id, upstream, profile_json)`` triples; the
-    default mirrors :data:`DEFAULT_PROVIDER`/graph fixture model ids with
-    ``upstream == model_id`` and an empty profile.
-    """
-    rows = models if models is not None else [
-        (model, model, "{}") for model in ("fast", "strong", "power", "safe")
-    ]
-    conn.execute(
-        "INSERT INTO providers (name, base_url, key_env, reasoning_format, api_key) "
-        "VALUES (?, ?, '', ?, ?)",
-        (provider, base_url, reasoning_format, key))
-    for model_id, upstream, profile in rows:
-        conn.execute(
-            "INSERT INTO models (id, upstream, provider, profile) "
-            "VALUES (?, ?, ?, ?)",
-            (model_id, upstream, provider, profile))
-    conn.commit()
 
 
 def deliver_decision_events(peripheral, sink) -> list[dict]:
@@ -487,19 +639,3 @@ def core_app_for(base=None, *, graph_dir=None, app=None,
     kernel = app if app is not None else core_app(
         base, graph_dir=graph_dir, transport=transport)
     return _KernelTransport(kernel)
-
-
-def wire_catalog_sync(app, transport) -> None:
-    """Production catalog-wiring for hand-built peripheral test apps.
-
-    ``create_app()`` sets ``app.state.core``/``catalog_sync_factory`` itself; a
-    test app mounting only some routers needs the same two attributes for the
-    migrated catalog routes (models/JEV/time-periods).
-    """
-    from router.control.remote_catalog_sync import RemoteCatalogSyncService
-    from router.core_client import CoreClient
-
-    app.state.core = CoreClient(
-        "http://core", http=httpx.AsyncClient(transport=transport))
-    app.state.catalog_sync_factory = lambda conn: RemoteCatalogSyncService(
-        conn, app.state.core)

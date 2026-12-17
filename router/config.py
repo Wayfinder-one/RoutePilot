@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 #: 首次部署的默认管理员凭据：未设置 ROUTER_ADMIN_EMAIL / ROUTER_ADMIN_PASSWORD
@@ -56,6 +57,31 @@ class Settings:
     # 决策内核的内部 API（图管理 + 决策）；外围不再直接写图 JSON。
     core_url: str = "http://127.0.0.1:8400"
     core_timeout_seconds: float = 60.0
+    #: 同步图片生成的上游超时（秒）：图片不流式，客户端 60s 超时不够用。
+    image_upstream_timeout_seconds: float = 300.0
+    #: token-factory 管理面（列令牌 / 取令牌可用模型）。ADMIN_TOKEN 只从环境
+    #: 变量/Secret 读取：不写 SQLite、不进日志、不回显；未配置时相关端点 503。
+    token_factory_base_url: str = ""
+    token_factory_admin_token: str = field(default="", repr=False)
+    #: 管理 access token 所属的 token-factory 用户 ID。该 fork 的 UserAuth 在
+    #: 用 access token 鉴权时要求同时带 ``New-Api-User`` 头（防跨用户使用）；
+    #: 0 表示不发送（老版本/直连 X-User-ID 的部署不需要）。
+    token_factory_admin_user_id: int = 0
+    token_factory_timeout_seconds: float = 10.0
+    #: VictoriaLogs 可选 Basic Auth（只在 Console 侧读取；URL/超时属于 core.json
+    #: 的 ``logging.victorialogs``，凭据绝不写进 core.json）。
+    victorialogs_username: str = ""
+    victorialogs_password: str = field(default="", repr=False)
+    #: 全局 JSON（与内核同一份 core.json）：providers/jev.services/time_periods。
+    config_path: str = "config.json"
+
+    def __post_init__(self):
+        value = self.image_upstream_timeout_seconds
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or not 1 <= float(value) <= 3600):
+            raise ValueError(
+                "ROUTER_IMAGE_UPSTREAM_TIMEOUT_SECONDS must be a finite number "
+                "in [1, 3600]")
 
     @staticmethod
     def from_env() -> "Settings":
@@ -81,4 +107,19 @@ class Settings:
             core_url=os.environ.get("ROUTER_CORE_URL", "http://127.0.0.1:8400"),
             core_timeout_seconds=float(
                 os.environ.get("ROUTER_CORE_TIMEOUT_SECONDS", "60")),
+            image_upstream_timeout_seconds=float(
+                os.environ.get("ROUTER_IMAGE_UPSTREAM_TIMEOUT_SECONDS", "300")),
+            token_factory_base_url=os.environ.get(
+                "ROUTER_TOKEN_FACTORY_BASE_URL", "").strip(),
+            token_factory_admin_token=os.environ.get(
+                "ROUTER_TOKEN_FACTORY_ADMIN_TOKEN", "").strip(),
+            token_factory_admin_user_id=int(
+                os.environ.get("ROUTER_TOKEN_FACTORY_ADMIN_USER_ID", "0") or 0),
+            token_factory_timeout_seconds=float(
+                os.environ.get("ROUTER_TOKEN_FACTORY_TIMEOUT_SECONDS", "10")),
+            victorialogs_username=os.environ.get(
+                "ROUTER_VICTORIALOGS_USERNAME", "").strip(),
+            victorialogs_password=os.environ.get(
+                "ROUTER_VICTORIALOGS_PASSWORD", ""),
+            config_path=os.environ.get("ROUTER_CONFIG", "config.json"),
         )

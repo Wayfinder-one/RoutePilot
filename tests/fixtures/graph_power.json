@@ -257,6 +257,22 @@
       "target": "strong-target",
       "target_port": "in_1",
       "condition": null
+    },
+    {
+      "id": "e-start-cond-text",
+      "source": "start",
+      "source_port": "out",
+      "target": "cond-text",
+      "target_port": "in_1",
+      "condition": null
+    },
+    {
+      "id": "e-start-cond-peak",
+      "source": "start",
+      "source_port": "out",
+      "target": "cond-peak",
+      "target_port": "in_1",
+      "condition": null
     }
   ],
   "error_fallback": "light-target"

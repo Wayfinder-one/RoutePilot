@@ -5,7 +5,7 @@ import math
 import re
 from dataclasses import dataclass
 
-from router.jev.config import DEFAULT_INSTRUCTIONS, DEFAULT_STATE_TEMPLATE
+from router.jev.config import DEFAULT_STATE_TEMPLATE
 from router.jev.service import JevService
 from router.jev.window import JevWindow
 from router.reasoning import FORMAT_IDS, validate_model_profile
@@ -76,23 +76,6 @@ def reject_runtime_secret_fields(value, field: str = "runtime") -> None:
         elif isinstance(current, list):
             for index, item in enumerate(current):
                 stack.append((f"{path}[{index}]", item))
-
-
-def without_runtime_secret_fields(value):
-    """返回递归脱敏副本；用于兼容旧库的只读出参，不校验或修改输入。
-
-    与 ``reject_runtime_secret_fields()`` 共用同一固定字段规则，但职责不同：
-    读取投影只剔除，写入与图解析仍然拒绝，绝不静默清洗后保存。
-    """
-    if isinstance(value, dict):
-        return {
-            key: without_runtime_secret_fields(item)
-            for key, item in value.items()
-            if not isinstance(key, str) or not _secret_key(key)
-        }
-    if isinstance(value, list):
-        return [without_runtime_secret_fields(item) for item in value]
-    return value
 
 
 def _json_copy(value, field: str):
@@ -190,7 +173,7 @@ def _jev(raw, window: JevWindow) -> JevService | None:
     reject_unknown_fields(
         "jev", raw,
         {"id", "base_url", "model", "key_env", "timeout_seconds",
-         "instructions", "state_template"})
+         "state_template"})
     if "id" not in raw:
         raise ValueError("jev.id is required")
     return JevService(
@@ -199,7 +182,6 @@ def _jev(raw, window: JevWindow) -> JevService | None:
         model=raw.get("model"),
         key_env=raw.get("key_env", ""),
         timeout_seconds=raw.get("timeout_seconds", 10.0),
-        instructions=raw.get("instructions", DEFAULT_INSTRUCTIONS),
         state_template=raw.get("state_template", DEFAULT_STATE_TEMPLATE),
         input_tokens=window.input_tokens,
         context_tokens=window.context_tokens,

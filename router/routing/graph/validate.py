@@ -1,4 +1,4 @@
-"""Graph v4 校验器：结构校验（保存/试算/导入）与启用校验（启用/已启用组保存）。
+"""Graph v7 校验器：结构校验（保存/试算/导入）与启用校验（启用/已启用组保存）。
 
 纯函数：不打印、不抛业务异常（解析错误由严格解析器负责，dict 输入的解析失败
 折叠为 `graph_parse_error`）。Issue 列表按 (level, code, node_id, edge_id, port) 稳定
@@ -25,6 +25,7 @@ from router.routing.graph.model import (
 )
 from router.routing.graph.ports import output_ports
 from router.routing.tree import RoutingTree, tree_from_dict
+from router.upstream.catalog import is_valid_upstream_model
 
 _LOGIC_OPERATORS = frozenset({"and", "or"})
 _LIMIT_NODES = 200
@@ -62,12 +63,19 @@ class Issue:
 
 @dataclass(frozen=True)
 class EnableContext:
-    """启用校验上下文：模型目录、推理档位、时段定义与 JEV 配置存在性（不做在线探测）。"""
+    """启用校验上下文：模型目录、推理档位、时段定义、JEV 存在性与凭据可用性。
+
+    ``jev_service_id`` 只在调用方**已经解析过凭据**时填写（快照构建）；普通
+    结构/草稿校验不查询 token-factory，因此留空——「凭据不可用」这条检查只在
+    真实发布路径上生效，而不是在浏览器草稿里误报。
+    """
 
     known_models: frozenset[str] | set[str] = frozenset()
     model_reasoning: Mapping[str, Mapping[str, object] | None] = field(default_factory=dict)
     known_periods: frozenset[str] | set[str] = frozenset()
     jev_available: bool = False
+    jev_service_id: str = ""
+    jev_key_available: bool = True
 
 
 def _params_key(params) -> tuple:
@@ -97,6 +105,22 @@ def _coerce(value) -> tuple[GraphRoot | None, str | None]:
         except ValueError:
             return None, None
     raise TypeError(f"validate expects a RoutingTree, GraphRoot or raw dict, got {type(value).__name__}")
+
+
+def _runtime_of(value):
+    """启用校验需要的运行目录：``RoutingTree``/含 ``root`` 的文档 → runtime。
+
+    ``GraphRoot``（纯画布）没有运行配置，返回 ``None``：上游模型名的启用级
+    检查只在文档携带 ``backends`` 时生效。
+    """
+    if isinstance(value, RoutingTree):
+        return value.runtime
+    if isinstance(value, dict) and "root" in value:
+        try:
+            return tree_from_dict(value).runtime
+        except ValueError:
+            return None
+    return None
 
 
 def _is_slot(port: str) -> bool:
@@ -143,7 +167,7 @@ def _cycle_back_edges(adjacency: dict[str, list[tuple[str, str, str]]]) -> list[
 
 
 def _question_chain_depth(by_id: dict[str, GraphNode], adjacency: dict[str, list[str]], preds: dict[str, list[str]]) -> int:
-    """DAG 拓扑深度：start/condition 0，question = max(前驱)+1，logic = max(前驱)；取 question 最大值。"""
+    """DAG 拓扑深度：start 0，question = max(前驱)+1，condition 与 logic = max(前驱)；取 question 最大值。"""
     indegree = {node_id: len(preds[node_id]) for node_id in by_id}
     queue = [node_id for node_id in sorted(indegree) if indegree[node_id] == 0]
     order: list[str] = []
@@ -159,11 +183,12 @@ def _question_chain_depth(by_id: dict[str, GraphNode], adjacency: dict[str, list
     depth: dict[str, int] = {}
     for node_id in order:
         node = by_id[node_id]
-        if isinstance(node, (StartNode, ConditionNode)):
+        if isinstance(node, StartNode):
             depth[node_id] = 0
         elif isinstance(node, QuestionNode):
             depth[node_id] = max((depth.get(source, 0) for source in preds[node_id]), default=0) + 1
         else:
+            # v7：condition 与 logic 同规则 = max(前驱)——condition 不消耗 JEV 波次。
             depth[node_id] = max((depth.get(source, 0) for source in preds[node_id]), default=0)
     questions = [depth[node.id] for node in by_id.values() if isinstance(node, QuestionNode) and node.id in depth]
     return max(questions, default=0)
@@ -178,6 +203,9 @@ _CONDITION_ISSUE_CODES = {
     "numeric_threshold_out_of_range": "numeric_edge_condition_invalid",
     "boolean_operator_invalid": "boolean_edge_condition_invalid",
     "boolean_value_invalid": "boolean_edge_condition_invalid",
+    # Agent yes/no 输出边的取反是独立语义缺陷（spec §3.2.1 / §6.3）：普通布尔
+    # 取反合法、Agent 取反非法，不能折进 boolean_edge_condition_invalid。
+    "agent_boolean_negated": "agent_edge_condition_negated",
     # 端口缺失会先命中 edge_port_missing；保留与旧兜底一致的归类。
     "source_port_missing": "boolean_edge_condition_invalid",
 }
@@ -272,7 +300,20 @@ def validate_graph_structure(value) -> list[Issue]:
                         params={"kind": "periods_blank"},
                     ))
         elif isinstance(node, QuestionNode):
-            if not node.instructions.strip():
+            if node.question_type == "agent":
+                # Agent（实验）：指令与配置字段都由服务端固定，文档携带即拒绝。
+                if node.instructions.strip():
+                    kind = "agent_instructions_forbidden"
+                elif node.options or node.criteria is not None:
+                    kind = "agent_fields_forbidden"
+                else:
+                    kind = None
+                if kind is not None:
+                    issues.append(Issue(
+                        "question_incomplete", node_id=node.id,
+                        params={"kind": kind},
+                    ))
+            elif not node.instructions.strip():
                 issues.append(Issue(
                     "question_incomplete", node_id=node.id,
                     params={"kind": "instructions"},
@@ -402,7 +443,7 @@ def validate_graph_structure(value) -> list[Issue]:
         back_edges[edge.source].append((edge.target, edge.id, edge.target_port))
         incoming[edge.target].append(edge)
         source_port_ok = edge.source_port in {port.name for port in output_ports(source)}
-        slot_ok = not isinstance(target, (StartNode, ConditionNode)) and _is_slot(edge.target_port)
+        slot_ok = not isinstance(target, StartNode) and _is_slot(edge.target_port)
         if not source_port_ok:
             issues.append(Issue(
                 "edge_port_missing", node_id=edge.source, edge_id=edge.id,
@@ -446,9 +487,9 @@ def validate_graph_structure(value) -> list[Issue]:
                     params={"kind": "and_or", "count": incoming_count},
                 ))
 
-    sources = [node.id for node in by_id.values() if isinstance(node, (StartNode, ConditionNode))]
+    fallback_ref = root.error_fallback
     reachable: set[str] = set()
-    queue = [node_id for node_id in sources]
+    queue = [node.id for node in by_id.values() if isinstance(node, StartNode)]
     while queue:
         node_id = queue.pop()
         if node_id in reachable or node_id not in by_id:
@@ -456,8 +497,12 @@ def validate_graph_structure(value) -> list[Issue]:
         reachable.add(node_id)
         queue.extend(adjacency.get(node_id, ()))
     for node in sorted(by_id.values(), key=lambda item: item.id):
-        if isinstance(node, QuestionNode) and node.id not in reachable:
-            issues.append(Issue("question_unreachable", node_id=node.id))
+        if node.id == fallback_ref or node.id in reachable:
+            continue
+        issues.append(Issue(
+            "node_unreachable", node_id=node.id,
+            params={"kind": type(node).__name__.removesuffix("Node").lower()},
+        ))
 
     question_count = sum(isinstance(node, QuestionNode) for node in by_id.values())
     if question_count > _LIMIT_QUESTIONS:
@@ -478,6 +523,20 @@ def validate_graph_for_enable(value, context: EnableContext) -> list[Issue]:
     root, _ = _coerce(value)
     if root is None:
         return issues
+    runtime = _runtime_of(value)
+    if runtime is not None:
+        # 启用是唯一发布门：空 upstream 会向上游发空 model，``auto`` 会让请求
+        # 递归回路由器本身，两者都必须在这里被拒（design §10.1.1）。解析层保持
+        # 对存量文档可读可修复，因此判定放在启用级而非 ``runtime._models``。
+        for entry in runtime.backends.models:
+            upstream = entry.get("upstream")
+            if is_valid_upstream_model(upstream):
+                continue
+            issues.append(Issue(
+                "upstream_model_invalid",
+                params={"model": entry.get("id"),
+                        "upstream": upstream if isinstance(upstream, str) else ""},
+            ))
     by_id = {}
     for node in root.nodes:
         if node.id not in by_id:
@@ -519,4 +578,9 @@ def validate_graph_for_enable(value, context: EnableContext) -> list[Issue]:
     has_questions = any(isinstance(node, QuestionNode) for node in by_id.values())
     if has_questions and not context.jev_available:
         issues.append(Issue("decision_service_unavailable"))
+    if context.jev_service_id and not context.jev_key_available:
+        issues.append(Issue(
+            "jev_key_unavailable",
+            params={"service_id": context.jev_service_id},
+        ))
     return _finish(issues)

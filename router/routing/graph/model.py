@@ -1,4 +1,4 @@
-"""Graph v4 数据模型：五类节点、边、条件与两个序列化视图（storage/behavior）。"""
+"""Graph v7 数据模型：五类节点、边、条件与两个序列化视图（storage/behavior）。"""
 from __future__ import annotations
 
 import hashlib
@@ -128,7 +128,9 @@ class GraphRoot:
     error_fallback: str | None = None
 
 
-_QUESTION_TYPES = ("choice", "noul", "score")
+#: question_type 含实验 `agent`（Agent 请求判断，决策图规范 §3.2.1）：判定指令服务端
+#: 固定、文档不携带 instructions/options/criteria，输出互补布尔端口；wire 协议适配为 noul。
+_QUESTION_TYPES = ("choice", "noul", "score", "agent")
 _LOGIC_OPERATORS = ("and", "or")
 _CONDITION_SOURCES = ("text", "periods")
 
@@ -222,14 +224,20 @@ def _node_from_dict(raw, canvas: dict) -> GraphNode:
         criteria = raw.get("criteria")
         # 每类问题只接受自己的配置字段（spec §2.3）：惰性字段若进入 behavior canonical，
         # 语义无变化的编辑也会 bump revision、让粘性失效（违反 §2.8）。
-        if question_type != "choice" and options:
+        # agent 是例外：跨类型字段不在解析层拒绝，而是放进节点交给语义校验
+        # 报 question_incomplete（agent_instructions_forbidden / agent_fields_forbidden）。
+        if question_type not in ("choice", "agent") and options:
             raise ValueError(f"{question_type} question must not declare options")
-        if question_type != "score" and criteria is not None:
+        if question_type not in ("score", "agent") and criteria is not None:
             raise ValueError(f"{question_type} question must not declare criteria")
+        instructions = raw.get("instructions")
+        if instructions is None and question_type == "agent":
+            # Agent 指令由服务端固定：文档省略 instructions 时按空串构造。
+            instructions = ""
         return QuestionNode(
             node_id,
             question_type,
-            optional_text_field(raw.get("instructions"), "question.instructions"),
+            optional_text_field(instructions, "question.instructions"),
             tuple(_option_from_dict(option) for option in options),
             _criteria_from_dict(criteria) if criteria is not None else None,
             optional_title(raw, "question"),
@@ -243,22 +251,24 @@ def _node_from_dict(raw, canvas: dict) -> GraphNode:
             raise ValueError(f"logic.operator must be one of {'/'.join(_LOGIC_OPERATORS)}, got {operator!r}")
         return LogicNode(node_id, operator, optional_title(raw, "logic"), _position(canvas, node_id, "logic"))
     if node_type == "condition":
+        node_id = _node_id(raw)
+        # source 成员检查先于未知字段拒绝：已下线的 request 节点（常同时携带
+        # 已删除的 fact 键）必须报出 source 错误，而不是笼统的未知字段。
+        source = raw.get("source")
+        if source not in _CONDITION_SOURCES:
+            raise ValueError(f"condition.source must be one of {'/'.join(_CONDITION_SOURCES)}, got {source!r}")
         reject_unknown_fields(
             "condition node",
             raw,
             {"id", "type", "source", "contains_any", "periods", "title"},
         )
-        node_id = _node_id(raw)
-        source = raw.get("source")
-        if source not in _CONDITION_SOURCES:
-            raise ValueError(f"condition.source must be one of {'/'.join(_CONDITION_SOURCES)}, got {source!r}")
         return ConditionNode(
-            node_id,
-            source,
-            _string_list(raw.get("contains_any", []), "condition.contains_any"),
-            _string_list(raw.get("periods", []), "condition.periods"),
-            optional_title(raw, "condition"),
-            _position(canvas, node_id, "condition"),
+            id=node_id,
+            source=source,
+            contains_any=_string_list(raw.get("contains_any", []), "condition.contains_any"),
+            periods=_string_list(raw.get("periods", []), "condition.periods"),
+            title=optional_title(raw, "condition"),
+            position=_position(canvas, node_id, "condition"),
         )
     if node_type == "target":
         # strategy / capability 已下线：仍接受旧文档里的这两个键（读取时忽略），
@@ -272,6 +282,8 @@ def _node_from_dict(raw, canvas: dict) -> GraphNode:
         models = raw.get("models", [])
         if not isinstance(models, list):
             raise ValueError("target.models must be a list")
+        if len(models) > 1:
+            raise ValueError("target.models must contain at most one model")
         priority = raw.get("priority")
         # 类型在这里保持「数字」层校验（bool/非数字/非有限 → 解析错误）；
         # 整数性留给 validate，好让 §5.2 的 target_priority_invalid 覆盖 1.5 这类值。
@@ -346,10 +358,13 @@ def _node_to_dict(node: GraphNode) -> dict:
     if isinstance(node, StartNode):
         result: dict = {"id": node.id, "type": "start"}
     elif isinstance(node, QuestionNode):
-        result = {"id": node.id, "type": "question", "question_type": node.question_type, "instructions": node.instructions}
-        if node.options:
+        result = {"id": node.id, "type": "question", "question_type": node.question_type}
+        # agent 不投影 instructions/options/criteria：存储 JSON 只保留契约字段。
+        if node.question_type != "agent":
+            result["instructions"] = node.instructions
+        if node.question_type == "choice" and node.options:
             result["options"] = [{"key": option.key, "label": option.label, "capability": option.capability} for option in node.options]
-        if node.criteria is not None:
+        if node.question_type == "score" and node.criteria is not None:
             result["criteria"] = list(node.criteria)
     elif isinstance(node, LogicNode):
         result = {"id": node.id, "type": "logic", "operator": node.operator}
@@ -407,9 +422,12 @@ def _node_behavior_dict(node: GraphNode) -> dict:
     if isinstance(node, StartNode):
         return {"id": node.id, "type": "start"}
     if isinstance(node, QuestionNode):
-        result = {"id": node.id, "type": "question", "question_type": node.question_type, "instructions": node.instructions}
+        result = {"id": node.id, "type": "question", "question_type": node.question_type}
         # 只把该类型的语义字段写进 behavior：解析层已禁止跨类型字段，
         # 这里再按类型投影一次，防止直接构造的节点制造惰性 revision 变化。
+        # agent 同理不投影 instructions：服务端固定指令不参与行为哈希。
+        if node.question_type != "agent":
+            result["instructions"] = node.instructions
         if node.question_type == "choice" and node.options:
             result["options"] = [{"key": option.key, "label": option.label, "capability": option.capability} for option in node.options]
         if node.question_type == "score" and node.criteria is not None:

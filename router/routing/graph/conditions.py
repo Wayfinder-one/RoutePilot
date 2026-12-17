@@ -78,6 +78,13 @@ def conditionInvalidReason(edge: Edge, source_node: GraphNode) -> ConditionProbl
         return ConditionProblem(
             "boolean_value_invalid",
             "boolean condition value must be true or false")
+    # Agent（实验）的 yes/no 输出端口直接表达端口语义：取反边会静默反转路由，
+    # 必须由结构校验拒绝（spec §3.2.1 / §6.3）。只影响 agent 源边；其它布尔源
+    # （start / condition / logic / choice 的 selected.*）的 is false 取反不变。
+    if getattr(source_node, "question_type", None) == "agent" and condition.value is False:
+        return ConditionProblem(
+            "agent_boolean_negated",
+            "agent yes/no output edges express their port semantics directly and cannot be negated")
     return None
 
 

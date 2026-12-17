@@ -166,6 +166,53 @@ def test_condition_invalid_reason_helper():
     assert oversized.message != missing.message
 
 
+def _agent():
+    return QuestionNode("q-agent", "agent", "")
+
+
+def test_agent_yes_no_ports_reject_negated_condition():
+    """Agent 端口直接表达端口语义：is false 取反是结构缺陷（R1 server guard）。"""
+    agent = _agent()
+    for port in ("yes", "no"):
+        negated = conditionInvalidReason(
+            Edge("e", "q-agent", port, "safe", "in_1", Condition("is", False)), agent)
+        assert negated is not None and negated.code == "agent_boolean_negated"
+        assert isinstance(negated.message, str) and negated.message
+    # is true 与无条件的默认直通仍然合法。
+    assert conditionInvalidReason(
+        Edge("e", "q-agent", "yes", "safe", "in_1", Condition("is", True)), agent) is None
+    assert conditionInvalidReason(
+        Edge("e", "q-agent", "no", "safe", "in_1", None), agent) is None
+
+
+def test_non_agent_boolean_negation_stays_valid():
+    """取反语义只影响 Agent 源边：其它布尔源（start/condition/logic/choice）不受影响。"""
+    for source_node in (_start(), ConditionNode("cond", "text"), LogicNode("gate", "and")):
+        assert conditionInvalidReason(
+            Edge("e", source_node.id, "out", "q", "in_1", Condition("is", False)),
+            source_node) is None
+    assert conditionInvalidReason(
+        Edge("e", "q", "selected.easy", "safe", "in_1", Condition("is", False)),
+        _question()) is None
+
+
+def test_evaluate_condition_rejects_negated_agent_edge():
+    """运行时不再静默兑现取反：invalid → UNKNOWN，永不按 is false 翻转。"""
+    agent = _agent()
+    for port in ("yes", "no"):
+        result = evaluate_condition(
+            Edge("e", "q-agent", port, "safe", "in_1", Condition("is", False)),
+            agent, True)
+        assert result.status == "invalid", port
+        assert result.value == UNKNOWN
+        assert isinstance(result.reason, str) and result.reason
+    # 对照：非 Agent 源的 is false 仍然被正常兑现（raw=false → true）。
+    start = _start()
+    honored = evaluate_condition(
+        Edge("e", "start", "out", "q", "in_1", Condition("is", False)), start, False)
+    assert honored.status == "true" and honored.value is True
+
+
 def test_output_ports_follow_node_types():
     assert [port.name for port in output_ports(_start())] == ["out"]
     choice_ports = [(port.name, port.kind) for port in output_ports(_question())]
@@ -206,8 +253,7 @@ def test_next_slot_uses_smallest_unoccupied_positive_number():
         next_slot(root, "ghost")
     condition_root_raw = graph_dict()
     condition_root_raw["nodes"].append({"id": "cond", "type": "condition", "source": "text", "contains_any": ["抢修"]})
-    with pytest.raises(ValueError, match="no input slots"):
-        next_slot(graph_from_dict(condition_root_raw), "cond")
+    assert next_slot(graph_from_dict(condition_root_raw), "cond") == "in_1"
 
 
 def test_slot_keys_reject_invalid_forms():

@@ -1,6 +1,6 @@
-"""跨运行时图契约：同一组 v4 fixture 同时驱动 Python 服务端与 Node 控制台。
+"""跨运行时图契约：同一组 v6 fixture 同时驱动 Python 服务端与主站前端。
 
-每项 fixture 是手写的 ``sr-routing-graph`` v4 文档，含：
+每项 fixture 是手写的 ``sr-routing-graph`` v6 文档，含：
 
 * ``issue_codes``：硬校验码集合（排序、去重、不含 hint）；
 * ``behavior_sha256``：有效文档的 ``tree_revision_of``（hash of
@@ -8,8 +8,9 @@
 
 Python 侧的管线与生产一致：``parse_graph_document``（严格解析）→
 ``validate_graph_structure``（结构校验）→ ``tree_revision_of``（canonical hash）。
-Node 侧由 ``scripts/graph_contract_test.mjs`` 走 ``RTGraph.parseImport`` /
-``RTGraph.validate`` / ``RTGraph.behaviorCanonical``；两端对同一 fixture 必须得到
+JS 契约测试位于前端仓库 ``hn-computing-front/tests/routepilot/graph_contract_test.mjs``，
+两边共用 ``tests/fixtures/graph_contracts.json``：Node 侧走 ``RTGraph.parseImport`` /
+``RTGraph.validate`` / ``RTGraph.behaviorCanonical``，两端对同一 fixture 必须得到
 相同的 issue code 集合与相同的 64 位小写十六进制 hash。
 """
 from __future__ import annotations
@@ -39,7 +40,7 @@ REQUIRED_FIXTURES = {
     "valid-condition-periods",
     "valid-small-float-threshold",
     "valid-envelope-variation",
-    "valid-unicode-departments",
+    "valid-multi-token-binding",
     "valid-old-field-control",
     "valid-self-contained-runtime",
     "invalid-runtime-api-key",
@@ -148,10 +149,13 @@ def test_fixture_set_covers_the_contract_matrix() -> None:
     )
     envelope = BY_NAME["valid-envelope-variation"]["document"]
     assert envelope["timezone"] != "Asia/Shanghai"
-    unicode_departments = BY_NAME["valid-unicode-departments"]["document"]["departments"]
-    assert unicode_departments and any(
-        ord(char) > 0xFFFF for value in unicode_departments for char in value
-    ), "no non-BMP department in the valid fixture set"
+    for fixture in valid:
+        root_token_id = fixture["document"]["root_token_id"]
+        assert isinstance(root_token_id, int) and not isinstance(root_token_id, bool), (
+            "every valid fixture must carry an integer root_token_id"
+        )
+    bound = BY_NAME["valid-multi-token-binding"]["document"]["root_token_id"]
+    assert bound > 0, "no non-zero root token binding in the valid fixture set"
 
     assert envelope["sticky"] == {"enabled": False, "ttl_seconds": 600}
     assert envelope["root"]["error_fallback"] == "target-a"

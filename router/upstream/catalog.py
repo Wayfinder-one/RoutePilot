@@ -96,3 +96,20 @@ def parse_profile_text(text: str | None) -> dict:
     except (TypeError, ValueError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+#: 逻辑模型选路用的哨兵值；真实上游模型绝不能等于它（大小写不敏感）。
+AUTO_MODEL = "auto"
+
+
+def is_valid_upstream_model(name) -> bool:
+    """Whether ``name`` is a concrete upstream model id.
+
+    Invalid means: not a string, blank after ``strip()``, or the ``auto``
+    sentinel in any case/whitespace spelling.  Callers reject rather than
+    rewrite so an abnormal decision can never reach a provider.
+    """
+    if not isinstance(name, str):
+        return False
+    stripped = name.strip()
+    return bool(stripped) and stripped.casefold() != AUTO_MODEL

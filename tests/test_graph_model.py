@@ -413,6 +413,22 @@ def test_huge_int_raises_value_error():
         tree_from_dict(tree_dict(root=raw))
 
 
+def test_next_slot_allows_condition_targets():
+    """v7：condition 与 target/logic 一样拥有输入槽位（in_N）。"""
+    from router.routing.graph.ports import next_slot
+
+    root = graph_from_dict({
+        "id": "root", "type": "graph", "error_fallback": "t",
+        "nodes": [
+            {"id": "start", "type": "start"},
+            {"id": "cond-x", "type": "condition", "source": "text", "contains_any": ["命中"]},
+            {"id": "t", "type": "target", "models": [{"model": "fast"}], "priority": 100},
+        ],
+        "edges": [],
+    })
+    assert next_slot(root, "cond-x") == "in_1"   # v6 在这里抛 ValueError
+
+
 def test_public_surface_lives_in_concrete_modules():
     """No re-export barrel: graph primitives come from their concrete modules."""
     import router.routing.graph as graph_package
@@ -448,8 +464,8 @@ def test_shared_sample_revision_is_order_and_display_invariant():
     同时锁定当前 revision 值：移除 target.strategy 后的行为 canonical 必须逐字节一致。
     """
     samples = {
-        "fixture": (tree_dict(), "bf07cc90acf8112514f0e8e72bb571e48cc9b9de29d70e09a25753fa8790c638"),
-        "power": (tree_dict(root=POWER_GRAPH), "589b1be6285b297d5685aea1e102c6846c9252c510e4277dc8f208e6b12f3cd5"),
+        "fixture": (tree_dict(), "77fc24d65b8fac561729ab603b7e1572d7068333449a2e5e6bafdf68a545ca9c"),
+        "power": (tree_dict(root=POWER_GRAPH), "17074f5add42685e7ffa7bc5c5ca68a37d1964bed9a2fec98a6eb54580053d71"),
     }
     for name, (raw, expected) in samples.items():
         assert tree_revision_of(tree_from_dict(raw)) == expected, name
@@ -564,3 +580,55 @@ def test_legacy_not_cannot_reduce_the_node_limit_before_rejection():
         })
     with pytest.raises(ValueError, match="and/or"):
         graph_from_dict(raw)
+
+
+# ── description：展示元数据，不属于路由行为 revision ─────────────────────
+
+
+def test_description_roundtrips_outside_the_behavior_revision():
+    assert tree_from_dict(tree_dict()).description == ""
+    raw = tree_dict()
+    raw["description"] = "面向财务部门的快速路由"
+    described = tree_from_dict(raw)
+    assert described.description == "面向财务部门的快速路由"
+    assert tree_storage_dict(described)["description"] == "面向财务部门的快速路由"
+    assert tree_to_dict(described)["description"] == "面向财务部门的快速路由"
+    assert tree_from_dict(tree_to_dict(described)) == described
+    # 只有行为字段参与 tree_revision：description 是外部展示元数据。
+    assert "description" not in tree_behavior_dict(described)
+    assert tree_revision_of(described) == tree_revision_of(tree_from_dict(tree_dict()))
+
+
+def test_description_must_be_a_string_when_present():
+    for value in (42, None, [], {"zh": "描述"}):
+        raw = tree_dict()
+        raw["description"] = value
+        with pytest.raises(ValueError, match="description"):
+            tree_from_dict(raw)
+
+
+def test_description_does_not_change_behavior_revision_but_changes_storage():
+    first = tree_from_dict(tree_dict())
+    raw = tree_dict()
+    raw["description"] = "changed"
+    second = tree_from_dict(raw)
+    assert tree_revision_of(first) == tree_revision_of(second)
+    assert tree_storage_dict(first) != tree_storage_dict(second)
+
+
+def test_target_models_allow_blank_draft_or_single_but_reject_multiple():
+    for models in ([], [{"model": "fast", "reasoning": None}]):
+        raw = tree_dict()
+        raw["root"]["nodes"][-1]["models"] = models
+        parsed = tree_from_dict(raw).root.nodes[-1]
+        assert [item.model for item in parsed.models] == [item["model"] for item in models]
+
+    raw = tree_dict()
+    raw["root"]["nodes"][-1]["models"] = [
+        {"model": "fast", "reasoning": None},
+        {"model": "slow", "reasoning": "high"},
+    ]
+    with pytest.raises(
+        ValueError, match="target.models must contain at most one model",
+    ):
+        tree_from_dict(raw)

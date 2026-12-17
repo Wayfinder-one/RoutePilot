@@ -36,12 +36,12 @@ def present_issue(issue: Issue) -> dict[str, str]:
         detail = _param(issue, "detail")
         if detail:
             return _text(
-                f"图解析失败：root 不符合 sr-routing-graph v4 结构（{detail}）",
-                f"Graph parse failed: root does not conform to the sr-routing-graph v4 structure ({detail})",
+                f"图解析失败：root 不符合 sr-routing-graph v7 结构（{detail}）",
+                f"Graph parse failed: root does not conform to the sr-routing-graph v7 structure ({detail})",
             )
         return _text(
-            "图解析失败：root 不符合 sr-routing-graph v4 结构（未知字段或类型非法）",
-            "Graph parse failed: root does not conform to the sr-routing-graph v4 structure (unknown fields or invalid types)",
+            "图解析失败：root 不符合 sr-routing-graph v7 结构（未知字段或类型非法）",
+            "Graph parse failed: root does not conform to the sr-routing-graph v7 structure (unknown fields or invalid types)",
         )
     if code == "invalid_timezone":
         timezone = _param(issue, "timezone")
@@ -183,6 +183,13 @@ def present_issue(issue: Issue) -> dict[str, str]:
         tail = _edge_tail(issue)
         return _text(f"布尔边条件既不能为空（= true）也不能是非法 is 条件：{tail}",
                      f"Boolean edge condition must be null (=true) or a valid is condition: {tail}")
+    if code == "agent_edge_condition_negated":
+        tail = _edge_tail(issue)
+        return _text(
+            f"Agent 是/否输出端口直接表达端口语义，不允许取反（is false）：{tail}",
+            f"Agent yes/no output ports express their port semantics directly and "
+            f"cannot be negated (is false): {tail}",
+        )
     if code == "slot_conflict":
         return _text(f"同一槽位存在多条入边：{node_id}.{port}",
                      f"Multiple incoming edges on the same slot: {node_id}.{port}")
@@ -193,10 +200,10 @@ def present_issue(issue: Issue) -> dict[str, str]:
         if kind == "and_or":
             return _text(f"AND / OR 至少需要 2 个输入（当前 {count} 个）：{node_id}",
                          f"AND / OR need at least 2 inputs (found {count}): {node_id}")
-    if code == "question_unreachable":
+    if code == "node_unreachable":
         return _text(
-            f"问题节点从 start 与第 0 阶段条件均不可达：{node_id}",
-            f"Question node is reachable from neither the start node nor any phase-0 condition: {node_id}",
+            f"{kind} 节点不可达：{node_id}（v7 要求所有节点从 start 可达，兜底目标除外）",
+            f"{kind} node is unreachable from start: {node_id} (v7 requires every node reachable from start, except the fallback target)",
         )
     if code == "target_models_required":
         return _text(f"target 未配置任何模型：{node_id}",
@@ -205,6 +212,15 @@ def present_issue(issue: Issue) -> dict[str, str]:
         model = _param(issue, "model")
         return _text(f"目标引用了未登记模型：{model}（{node_id}）",
                      f"Target references an unknown model: {model} ({node_id})")
+    if code == "upstream_model_invalid":
+        # params 仍携带 upstream 原值供机器消费；文案只指出规则，避免把空白
+        # 值渲染成空括号。
+        model = _param(issue, "model")
+        return _text(
+            f"模型 {model} 的上游模型名为空或为 auto：必须填写真实上游模型名",
+            f"Model {model} has a blank or auto upstream model name: "
+            "a concrete upstream model id is required",
+        )
     if code == "reasoning_unsupported":
         model = _param(issue, "model")
         efforts = _param(issue, "efforts")
@@ -222,26 +238,75 @@ def present_issue(issue: Issue) -> dict[str, str]:
             "图包含问题节点，但决策服务（JEV）未配置或不可用",
             "The graph contains question nodes but the decision service (JEV) is not configured or unavailable",
         )
+    if code == "jev_key_unavailable":
+        service_id = _param(issue, "service_id")
+        return _text(
+            f"决策服务 {service_id} 的 token-factory Key 不可用："
+            "请检查服务目录的令牌与 token-factory 配置后重试",
+            f"The token-factory key for decision service {service_id} is unavailable: "
+            "check the catalog token and the token-factory configuration and retry",
+        )
     if code == "runtime_mismatch":
         # 只给定位，不把画布/目录值拼进文案：值可能很长（instructions/state_template），
         # 详细值由 params 交给控制台按字段展示（敏感字段在 consistency 侧已过滤）。
-        kind = {"provider": "provider", "model": "model", "jev": "JEV"}.get(
-            _param(issue, "resource_kind"), _param(issue, "resource_kind"))
-        resource_id = _param(issue, "resource_id")
+        kind = {"provider": "provider", "jev": "JEV", "jev_window": "JEV",
+                "period": "period"}.get(
+            _param(issue, "resource"), _param(issue, "resource"))
+        resource_id = _param(issue, "id")
         field = _param(issue, "field")
         return _text(
-            f"画布与数据库目录不一致：{kind} {resource_id} 的 {field}（仅提示，不阻断执行）",
-            f"Canvas and database catalog differ: {kind} {resource_id} field {field} (hint only, execution unaffected)",
+            f"画布与全局 JSON 目录不一致：{kind} {resource_id} 的 {field}（仅提示，不阻断执行）",
+            f"Canvas and global JSON catalog differ: {kind} {resource_id} field {field} (hint only, execution unaffected)",
         )
-    if code == "department_conflict":
-        # 跨启用图的部门唯一性冲突：部门名与涉事图 id 都是控制台定位所需。
-        department = _param(issue, "department")
+    if code == "root_token_conflict":
+        # 跨启用图的主 KEY 唯一性冲突：root 与涉事图 id 都是控制台定位所需。
+        root_token_id = _param(issue, "root_token_id")
         tree_ids = list(_param(issue, "tree_ids") or ())
         joined_zh = "、".join(str(item) for item in tree_ids)
         joined_en = ", ".join(str(item) for item in tree_ids)
         return _text(
-            f"部门冲突：{department} 已归属于其他启用图（{joined_zh}）",
-            f"Department conflict: {department} already belongs to another enabled graph ({joined_en})",
+            f"主 KEY 冲突：#{root_token_id} 已绑定其他启用图（{joined_zh}）",
+            f"Main KEY conflict: #{root_token_id} is already bound to another enabled graph ({joined_en})",
+        )
+    if code == "root_token_id_required":
+        # 每张启用图（含默认图）都必须绑定一个主 KEY：默认图没有绑定就没有模型来源。
+        tree_ids = list(_param(issue, "tree_ids") or ())
+        joined_zh = "、".join(str(item) for item in tree_ids)
+        joined_en = ", ".join(str(item) for item in tree_ids)
+        return _text(
+            f"启用图必须绑定一个主 KEY（{joined_zh}）",
+            f"An enabled graph must bind one main KEY ({joined_en})",
+        )
+    if code == "root_token_not_found":
+        root_token_id = _param(issue, "root_token_id")
+        return _text(
+            f"主 KEY 不存在或不可用：#{root_token_id}",
+            f"Main KEY not found or unusable: #{root_token_id}",
+        )
+    if code == "root_token_is_sub":
+        root_token_id = _param(issue, "root_token_id")
+        return _text(
+            f"#{root_token_id} 是子 KEY，不能作为画布主 KEY",
+            f"#{root_token_id} is a sub KEY and cannot be a canvas main KEY",
+        )
+    if code == "root_token_no_auto":
+        root_token_id = _param(issue, "root_token_id")
+        return _text(
+            f"主 KEY #{root_token_id} 没有 auto 渠道权限，无法服务 auto 流量",
+            f"Main KEY #{root_token_id} has no access to the auto channel and cannot serve auto traffic",
+        )
+    if code == "model_not_allowed":
+        model = _param(issue, "model")
+        upstream = _param(issue, "upstream")
+        root_token_id = _param(issue, "root_token_id")
+        if upstream and upstream != model:
+            return _text(
+                f"模型 {model}（上游 {upstream}）不在主 KEY #{root_token_id} 的可用列表",
+                f"Model {model} (upstream {upstream}) is not available to main KEY #{root_token_id}",
+            )
+        return _text(
+            f"模型 {model} 不在主 KEY #{root_token_id} 的可用列表",
+            f"Model {model} is not available to main KEY #{root_token_id}",
         )
     if code == "no_default_tree":
         return _text(
@@ -257,8 +322,8 @@ def issues_payload(issues) -> list[dict]:
 
     Issue 本身只存机器字段；中文/英文在这里由 issue_presenter 统一生成。
     除既有的 code/zh/en/node_id/edge_id/port/level 外，``params`` 原样透出给
-    控制台（如 ``runtime_mismatch`` 的 resource_kind/resource_id/field 与
-    canvas/database 两侧值）；敏感字段已在 consistency 侧过滤，呈现层不再改写。
+    控制台（如 ``runtime_mismatch`` 的 resource/id/field 与
+    canvas/catalog 两侧值）；敏感字段已在 consistency 侧过滤，呈现层不再改写。
     """
     payload = []
     for issue in issues:
