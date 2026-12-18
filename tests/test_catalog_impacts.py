@@ -1338,6 +1338,75 @@ def test_compensation_failure_is_503_catalog_sync_diverged_after_db_rollback(
     assert _audit_count(app) == before_audit
 
 
+def test_commit_and_rollback_double_failure_is_503_graph_storage_error_with_journal(
+        two_canvases, monkeypatch):
+    """内核 commit 失败且自身回滚也失败：503 ``graph_storage_error``、保留恢复日志。
+
+    用户已接受的 Option A 边界（冻结 ``RouteSetCommitter``）：``batch.commit()``
+    失败 → ``_rollback(batch)``；回滚本身再失败时内核记录并抛出
+    ``GraphStorageError``（「file batch rollback failed; dependent state refresh
+    required」），HTTP 层映射 503 ``graph_storage_error``。``CoreClient`` 把该码归为
+    **确定提交前拒绝**（``uncertain=False``），外围只回滚 SQLite，不探测、不补偿——
+    内核图文件可能半更新。失败的 rollback 保留 ``.routepilot-file-batch.json``，
+    下一次内核启动由 ``recover_file_batch()`` 恢复原字节。
+    """
+    app, client = two_canvases
+    kernel_repo = kernel_state(app).graph_repo
+    before = _canvas_state(app, ("main", "other"))
+    before_row = _db_row(app, "providers", "name", "local")
+    before_audit = _audit_count(app)
+
+    preview = client.put("/admin/providers/local",
+                         json={"base_url": "http://new.test/v1"})
+    confirmation = confirmation_from(preview)
+
+    from router.store import file_batch
+    from router.store.file_batch import RECOVERY_JOURNAL, recover_file_batch
+
+    real_replace = file_batch.replace_staged
+    calls = {"files": 0, "journal": 0}
+
+    def failing_replace(staged_path, path):
+        # 批次先写恢复日志（同走 atomic_write → replace_staged），再逐份替换
+        # 画布：第一份成功（非默认图 other 在前），第二份（默认图 main）失败，
+        # 回滚第一份时再次走这里也失败 → 真实的 rollback 失败路径。
+        if path.name == RECOVERY_JOURNAL:
+            calls["journal"] += 1
+            return real_replace(staged_path, path)
+        calls["files"] += 1
+        if calls["files"] >= 2:
+            raise OSError("injected commit/rollback failure")
+        return real_replace(staged_path, path)
+
+    monkeypatch.setattr(file_batch, "replace_staged", failing_replace)
+
+    response = client.put("/admin/providers/local", json={
+        "base_url": "http://new.test/v1", "impact_confirmation": confirmation})
+
+    assert response.status_code == 503, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "graph_storage_error"
+    assert "rollback failed" in detail["message"]
+    # 第一份提交成功、第二份提交失败、回滚第一份失败：恰好三次文件替换尝试。
+    assert calls == {"files": 3, "journal": 1}
+    # SQLite 已回滚、无审计行；没有探测/补偿（否则第一份文件会被恢复成原字节）。
+    assert _db_row(app, "providers", "name", "local") == before_row
+    assert _audit_count(app) == before_audit
+    after = _canvas_state(app, ("main", "other"))
+    changed = [tree_id for tree_id in ("main", "other")
+               if after[tree_id] != before[tree_id]]
+    assert len(changed) == 1, "expected a half-updated kernel graph batch (no compensation)"
+    # 恢复日志保留在内核图根目录；下一次内核启动会恢复原字节。
+    journal = kernel_repo.root / RECOVERY_JOURNAL
+    assert journal.is_file()
+
+    # 模拟下一次内核启动：还原 replace_staged 后执行启动恢复。
+    monkeypatch.setattr(file_batch, "replace_staged", real_replace)
+    assert recover_file_batch(kernel_repo.root) is True
+    assert _canvas_state(app, ("main", "other")) == before
+    assert not journal.exists()
+
+
 def test_probe_proving_not_committed_is_503_catalog_write_failed(
         two_canvases, monkeypatch):
     """探测证明内核未提交：503 ``catalog_write_failed``，不能复用 ``graph_batch_committed``。
