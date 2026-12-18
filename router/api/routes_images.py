@@ -2,18 +2,29 @@
 
 Both entries execute the *same* Auto decision chain as chat: the peripheral
 extracts ``prompt`` as the single Core decision text, asks the kernel, then
-executes the decided model against ``{provider.base_url}/images/generations``
-with the caller's own credential.  Only ``model`` is rewritten in the original
-upstream body: client extension fields (including explicit ``0``/``false``) are
-forwarded verbatim, while no synthesized ``messages``, no Core decision text
-and no chat reasoning injection are added, and no chat metadata chunk is
-injected (the response stays the provider's JSON).
+executes the decided model against ``{provider.base_url}/images/generations``.
+Only ``model`` is rewritten in the original upstream body: client extension
+fields (including explicit ``0``/``false``) are forwarded verbatim, while no
+synthesized ``messages``, no Core decision text and no chat reasoning injection
+are added, and no chat metadata chunk is injected (the response stays the
+provider's JSON).
+
+The two entries differ only in their upstream credential channel (spec §6.3;
+the channels never fall back to each other):
+
+* the public standalone ``/v1`` entry resolves the decided provider against the
+  peripheral SQLite catalog: the upstream credential is that Provider's stored
+  ``api_key`` first, then the environment variable named by ``key_env``.  It
+  never reads the caller's ``Authorization`` (nor ``X-RoutePilot-Authorization``)
+  as a credential, and its decision uses the default graph;
+* the trusted internal ``/internal/v1`` entry forwards the caller's
+  ``X-RoutePilot-Authorization`` (filled by the token-factory ``auto`` channel),
+  resolves its root identity exactly like the trusted chat entry, and restores
+  that value verbatim as the upstream ``Authorization`` against the global JSON
+  catalog.
 
 This module intentionally mounts **only** the two explicit image routes: no
-edits, variations, video, multipart or catch-all proxy.  The public ``/v1``
-entry uses the standard ``Authorization`` and the default graph; the internal
-``/internal/v1`` entry uses only ``X-RoutePilot-Authorization`` and resolves its
-root identity exactly like the trusted chat entry.
+edits, variations, video, multipart or catch-all proxy.
 """
 from __future__ import annotations
 
