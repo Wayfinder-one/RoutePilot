@@ -411,7 +411,9 @@ JSON 从不保存密钥，每种密钥只有一个归属与一条解析路径：
 
 ## 已知限制
 
-- **跨服务目录提交：已接受的双重失败边界。** 目录写先提交内核图批次、再提交外围 SQLite 行。若内核批次已提交，而 SQLite 提交**及其**反向补偿批次都失败，协调器在冻结的企业 `RouteSetCommitter` 协议下把这种情况折叠为确定的 503（`catalog_sync_diverged`）——外围 SQLite 已回滚，但内核图文件可能半更新。这是**已知、已接受的边界情形，不是常见故障**（正常路径都是全有或全无：基线拒绝、校验拒绝、干净补偿）。看到批次提交失败后的 `catalog_sync_diverged` 时，运维应**核对内核图目录状态**（把受影响画布的 `document_sha256` 与控制台影响清单比对）后再重试或继续。本迭代不做自动崩溃恢复——这是有意的非目标。
+- **跨服务目录提交：已接受的两种双重失败边界。** 目录写先提交内核图批次、再提交外围 SQLite 行。这是**已知、已接受的边界情形，不是常见故障**（正常路径都是全有或全无：基线拒绝、校验拒绝、干净补偿）。可能出现两种不同的双重失败路径：
+  - **补偿双重失败 → 503 `catalog_sync_diverged`。** 内核批次已提交，外围 SQLite 提交失败，且按新基线哈希发出的反向补偿批次也失败：SQLite 已回滚，内核保持在**已提交的候选状态**（不是半更新）。重试或继续之前，应人工核对内核图状态（把受影响画布的 `document_sha256` 与控制台影响清单比对）。
+  - **已接受的提交/回滚双重失败 → 503 `graph_storage_error`**（冻结的企业 `RouteSetCommitter` 协议）。内核批次提交——或紧随其后的发布——失败，且内核自己的回滚也失败：内核返回 503 `graph_storage_error`；`CoreClient` 把该错误归类为确定的提交前拒绝，因此外围回滚 SQLite，**不**探测、**不**补偿，内核图文件可能**半更新**。文件批次恢复日志（`.routepilot-file-batch.json`）会保留，下一次内核启动会尝试恢复原始字节；若第三方改动阻碍恢复，内核拒绝启动。本迭代没有自动的跨服务核对/对账循环——这是有意的非目标。运维在目录批次写中看到 `graph_storage_error` 时，必须先**核对内核图目录状态**（把受影响画布的 `document_sha256` 与控制台影响清单比对）再重试；不能只依赖 SQLite 回滚。
 - **跨服务目录提交的崩溃窗口。** 若在两次提交之间被 SIGKILL，内核图会领先 SQLite，直到下一次目录写才对齐；内核图是下一批次的基线，而对齐前 standalone 执行会以 503 `execution_catalog_mismatch` 失败关闭。
 - **决策日志接收口只靠网络边界保护，但已独立监听。** `POST /internal/v1/decision-logs` 没有共享 Token，但它只由外围的独立内部监听提供（`ROUTER_INTERNAL_HOST`/`ROUTER_INTERNAL_PORT`，默认 `127.0.0.1:8402`；compose 中为容器端口 8400，永不发布），公开控制台端口对该路径返回 404。非 compose 部署必须用防火墙限制该内部端口的来源。接收口单条事件上限 1 MiB（超限 413 `request_too_large`），写入双预算缓存。
 - **过期控制台会话不再自动清理。** 外围应用已不再接入旧的 `MaintenanceWorker`，过期 `user_sessions` 行会留在 SQLite，直到人工清理。
@@ -603,9 +605,9 @@ docker compose --env-file .env -f scripts/docker/compose.yml up -d
 | 409 | 字符串 `tree <id> already exists` | 图 id 重复（新建/复制）；`detail` 为纯字符串，无 `code` |
 | 422 | Issue 数组 | 图/配置校验失败 |
 | 422 | `unknown_jev_service` / `jev_token_not_found` | 图引用了未登记的 JEV 服务 / 其令牌已不存在 |
-| 503 | `graph_storage_error` | 内核图存储不可读/写入失败，或载入的路由集违反不变量 |
+| 503 | `graph_storage_error` | 内核图存储不可读/写入失败、载入的路由集违反不变量，或目录批次的内核提交/回滚双重失败导致图文件可能半更新（恢复日志保留供下次启动恢复；见已知限制） |
 | 503 | `core_unavailable` | 代理图管理时内核不可达 |
-| 503 | `catalog_sync_diverged` | 内核图批次已提交，但外围 SQLite 提交**及其**反向补偿批次都失败；需人工核对内核文件状态（见已知限制） |
+| 503 | `catalog_sync_diverged` | 内核图批次已提交，但外围 SQLite 提交**及其**反向补偿批次都失败；SQLite 已回滚，内核停留在已提交的候选状态；需人工核对内核状态（见已知限制） |
 | 503 | `catalog_write_failed` | 探测证明内核未应用本批；SQLite 已回滚，可安全重试 |
 | 502 | 字符串 | JEV 测试或上游模型发现失败 |
 
