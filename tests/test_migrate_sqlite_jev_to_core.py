@@ -7,8 +7,9 @@
    或 Authorization。
 2. ``base_url`` 取指定的 token-factory 地址（不是旧行的 base_url）；``token_id``
    来自逐项显式 ``--map service-id=token-id``，缺映射即中止。
-3. 服务级 ``instructions`` 不进入新目录；dry-run 列出每项非默认指令；含非默认
-   指令的 ``--apply`` 必须 ``--confirm-retire-instructions``，否则 exit 2 且不写。
+3. 服务级 ``instructions`` 不进入新目录；dry-run 只列出每项自定义指令（旧版默认
+   指令不算）；含自定义指令的 ``--apply`` 必须 ``--confirm-retire-instructions``，
+   否则 exit 2 且不写。
 4. 输出先经 ``JevServiceCatalog.from_dict`` 验证；默认 dry-run，``--apply`` 才写。
 """
 from __future__ import annotations
@@ -22,7 +23,10 @@ from pathlib import Path
 
 import pytest
 
-from scripts.migrate_sqlite_jev_to_core import build_core_catalog
+from scripts.migrate_sqlite_jev_to_core import (
+    LEGACY_DEFAULT_INSTRUCTIONS,
+    build_core_catalog,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "migrate_sqlite_jev_to_core.py"
@@ -182,6 +186,38 @@ def test_cli_apply_writes_catalog_without_secrets(tmp_path):
     assert SECRET_KEY not in text
     assert "instructions" not in service
     assert "old-jev" not in text
+
+
+def test_legacy_default_instructions_is_the_exact_oss_baseline_string():
+    """旧版出厂默认指令必须与 OSS baseline 逐字一致（老库普遍原样保留）。"""
+    assert LEGACY_DEFAULT_INSTRUCTIONS == (
+        "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，"
+        "选择最合适处理这条请求的模型。")
+
+
+def test_cli_legacy_default_instructions_need_no_retire_confirmation(tmp_path):
+    """旧版默认 instructions（含前后空白）不算自定义：dry-run 不报退役，
+    ``--apply`` 不带 ``--confirm-retire-instructions`` 也能写盘。"""
+    db = tmp_path / "source.db"
+    _create_db(db, [_row(
+        "default", instructions=f"  {LEGACY_DEFAULT_INSTRUCTIONS} \n")])
+    output = tmp_path / "jev-services.json"
+
+    dry = _run_cli(*_cli_args(db, output, "--map", "default=7"))
+    assert dry.returncode == 0, dry.stderr
+    assert not output.exists(), "dry-run 不得写输出"
+    report = json.loads(dry.stdout)
+    assert report["report"] == [], "旧版默认指令不得出现在 retire_instructions 报告"
+    assert "retire_instructions" not in dry.stdout
+
+    applied = _run_cli(*_cli_args(db, output, "--map", "default=7", "--apply"))
+    assert applied.returncode == 0, applied.stderr
+    assert output.exists()
+    catalog = json.loads(output.read_text(encoding="utf-8"))
+    assert catalog["kind"] == "routepilot-jev-services"
+    assert catalog["services"][0]["token_id"] == 7
+    assert "instructions" not in catalog["services"][0]
+    assert SECRET_KEY not in output.read_text(encoding="utf-8")
 
 
 def test_cli_apply_requires_confirm_retire_for_custom_instructions(tmp_path):
