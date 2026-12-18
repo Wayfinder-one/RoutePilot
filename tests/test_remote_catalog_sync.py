@@ -236,6 +236,33 @@ async def test_kernel_422_maps_to_validation_failed_and_nothing_commits(conn):
 
 
 @async_test
+async def test_catalog_sync_prevalidation_accepts_pending_draft_candidate(conn):
+    """待配置副本（空 target 模型）通过外围预校验：只有 ``draft_issues`` 放宽
+    ``target_models_required``，其余候选校验与反向补偿照旧。"""
+    source = tree("draft-copy", OLD_A_SHA, enabled=False)
+    document = tree_to_dict(source)
+    document["root_token_id"] = 0
+    for node in document["root"]["nodes"]:
+        if node.get("type") == "target":
+            node["models"] = []
+    document["backends"]["models"] = []
+    old = tree_from_dict(document)
+    candidate = replace(old, name="目录同步后的副本")
+    reply = batch_reply(replace(candidate, document_sha256=NEW_A_SHA))
+    client = FakeCoreClient(graphs=[old], batch_results=[reply])
+
+    synced = await _candidate_service(conn, client).commit(
+        db_write=write_catalog_row, candidates=[candidate], audit=record_audit)
+
+    assert synced == ["draft-copy"]
+    assert [call["method"] for call in client.calls] == [
+        "list_graphs", "replace_graph_batch"]
+    assert client.calls[1]["writes"][0]["tree"].enabled is False
+    assert _db_rows(conn, "catalog_writes") == [("written",)]
+    assert _db_rows(conn, "audit") == [(1, "model")]
+
+
+@async_test
 async def test_sqlite_failure_before_batch_does_not_call_the_kernel(conn):
     old_a = tree("a", OLD_A_SHA)
     client = FakeCoreClient(graphs=[old_a], batch_results=[])
@@ -404,6 +431,22 @@ def updated_tree(item: RoutingTree, *, name=None, upstream=None) -> RoutingTree:
     return tree_from_dict(document)
 
 
+def pending_copy(source: RoutingTree, new_id: str, name: str = "待配置副本") -> RoutingTree:
+    """待配置副本（同 ``GraphService.copy``）：停用、未绑 KEY、空 target/运行时
+    模型，保留 providers 等运行配置。"""
+    document = tree_to_dict(source)
+    document["id"] = new_id
+    document["name"] = name
+    document["enabled"] = False
+    document["default"] = False
+    document["root_token_id"] = 0
+    for node in document["root"]["nodes"]:
+        if node.get("type") == "target":
+            node["models"] = []
+    document["backends"]["models"] = []
+    return tree_from_dict(document)
+
+
 def batch_payload(*writes) -> dict:
     return {"writes": [
         {"tree": tree_to_dict(item), "base_document_sha256": base}
@@ -493,6 +536,89 @@ def test_kernel_batch_invalid_candidate_is_422_and_touches_no_file(tmp_path):
     assert response.status_code == 422, response.text
     issues = response.json()["detail"]
     assert any(issue["code"] == "reasoning_unsupported" for issue in issues)
+    assert graph_path(app, "first").read_bytes() == before
+
+
+def test_kernel_batch_accepts_pending_draft_with_empty_target_models(tmp_path):
+    """待配置副本（enabled=false、空 target models）是合法草稿候选：整批 200 且落盘。"""
+    from router.control.validation import draft_issues, tree_issues
+
+    app = kernel_app(tmp_path)
+    first = tree("first", "", enabled=True, default=True, root_token_id=1)
+    source = tree("source", "", enabled=False)
+    draft = pending_copy(source, "draft-copy")
+    install_kernel_graphs(app, first, source, draft)
+    current = app.state.graph_repo.get("draft-copy")
+    source_doc = tree_to_dict(source)
+    current_doc = tree_to_dict(current)
+    targets = [node for node in current_doc["root"]["nodes"]
+               if node["type"] == "target"]
+    assert current.enabled is False and current.root_token_id == 0
+    assert targets and all(node["models"] == [] for node in targets)
+    assert current_doc["backends"]["models"] == []
+    assert current_doc["backends"]["providers"] == source_doc["backends"]["providers"]
+    # 启用级校验会报 target_models_required；草稿校验放宽它，其余照旧。
+    assert any(issue.code == "target_models_required" for issue in tree_issues(current))
+    assert draft_issues(current) == []
+
+    document = tree_to_dict(current)
+    document["name"] = "目录同步后的副本"
+    candidate = tree_from_dict(document)
+    response = TestClient(app).post("/internal/v1/graph-batches", json=batch_payload(
+        (candidate, current.document_sha256)))
+
+    assert response.status_code == 200, response.text
+    committed = response.json()["trees"][0]
+    assert committed["id"] == "draft-copy"
+    assert committed["name"] == "目录同步后的副本"
+    assert committed["enabled"] is False and committed["root_token_id"] == 0
+    on_disk = json.loads(graph_path(app, "draft-copy").read_text(encoding="utf-8"))
+    assert on_disk["name"] == "目录同步后的副本"
+    assert all(node["models"] == [] for node in on_disk["root"]["nodes"]
+               if node["type"] == "target")
+
+
+def test_kernel_batch_still_rejects_disabled_draft_with_unknown_model(tmp_path):
+    """停用草稿只放宽空 target 模型；未知模型等真实非法结构仍 422 且不落盘。"""
+    app = kernel_app(tmp_path)
+    first = tree("first", "", enabled=True, default=True, root_token_id=1)
+    source = tree("source", "", enabled=False)
+    draft = pending_copy(source, "draft-copy")
+    install_kernel_graphs(app, first, source, draft)
+    current = app.state.graph_repo.get("draft-copy")
+    before = graph_path(app, "draft-copy").read_bytes()
+
+    document = tree_to_dict(current)
+    for node in document["root"]["nodes"]:
+        if node["type"] == "target":
+            node["models"] = [{"model": "ghost", "reasoning": None}]
+    response = TestClient(app).post("/internal/v1/graph-batches", json=batch_payload(
+        (tree_from_dict(document), current.document_sha256)))
+
+    assert response.status_code == 422, response.text
+    issues = response.json()["detail"]
+    assert any(issue["code"] == "unknown_model" for issue in issues)
+    assert graph_path(app, "draft-copy").read_bytes() == before
+
+
+def test_kernel_batch_still_rejects_enabled_candidate_with_empty_target_models(tmp_path):
+    """启用候选仍走启用级校验：空 target 模型必须 422 ``target_models_required``。"""
+    app = kernel_app(tmp_path)
+    first = tree("first", "", enabled=True, default=True, root_token_id=1)
+    install_kernel_graphs(app, first)
+    current = app.state.graph_repo.get("first")
+    before = graph_path(app, "first").read_bytes()
+
+    document = tree_to_dict(current)
+    for node in document["root"]["nodes"]:
+        if node["type"] == "target":
+            node["models"] = []
+    response = TestClient(app).post("/internal/v1/graph-batches", json=batch_payload(
+        (tree_from_dict(document), current.document_sha256)))
+
+    assert response.status_code == 422, response.text
+    issues = response.json()["detail"]
+    assert any(issue["code"] == "target_models_required" for issue in issues)
     assert graph_path(app, "first").read_bytes() == before
 
 

@@ -10,10 +10,13 @@ Design rules:
 * exactly the eleven routes below are proxied — no catch-all, so a new kernel
   management route is a conscious change here (and a visible one in the API);
 * ``/try`` is the one deliberate exception to "reply verbatim": the kernel owns
-  no global catalog, so the peripheral re-attaches the read-only
+  no catalog rows, so the peripheral re-attaches the read-only
   canvas-vs-catalog drift hints (``runtime_mismatch``, hint level) to the
-  kernel's ``warnings``.  This is the only place the comparison can run after the
-  split, and a comparison failure is dropped instead of failing the dry-run;
+  kernel's ``warnings``.  Providers/models/time periods are compared against
+  the peripheral SQLite catalog and JEV against the Core-managed catalog (the
+  optional ``core.json`` projection is not a comparison source).  This is the
+  only place the comparison can run after the split, and a comparison failure
+  is dropped instead of failing the dry-run;
 * the request JSON body is forwarded untouched (validation, including the 422
   issue arrays, belongs to the kernel) and the kernel status/body are returned
   verbatim (a non-object body is wrapped under ``detail``);
@@ -41,7 +44,7 @@ from router.api.root_token_guard import (
     guard_root_token_update,
     guard_tree_update,
 )
-from router.control.consistency import runtime_mismatch_issues
+from router.control.consistency import load_sqlite_catalog, runtime_mismatch_issues
 from router.routing.runtime import runtime_from_dict
 from router.store.repositories import ChangeRepo, now_iso
 
@@ -275,17 +278,34 @@ async def try_tree(request: Request):
 
 
 async def _merge_runtime_mismatch(request: Request, body: dict) -> None:
-    """Compare the kernel's effective runtime with the peripheral catalog."""
+    """Compare the kernel's effective runtime with the SQLite + Core catalogs."""
     if not isinstance(body.get("warnings"), list) or body.get("runtime") is None:
         return
     try:
         runtime = runtime_from_dict(body["runtime"])
+        catalog = _sqlite_catalog(request)
         issues = runtime_mismatch_issues(
-            request.app.state.catalog, runtime, await _jev_services(request))
+            catalog, runtime, await _jev_services(request))
         if issues:
             body["warnings"] = body["warnings"] + issues_payload(issues)
     except Exception:  # noqa: BLE001 - hints are best-effort by contract
         logger.exception("peripheral /try drift comparison failed")
+
+
+def _sqlite_catalog(request: Request):
+    """Best-effort peripheral SQLite catalog snapshot for drift hints.
+
+    Read failure (missing/corrupt database, migration gap) is logged and turns
+    into ``None`` so the provider/model/period sections are skipped while the
+    Core JEV comparison still runs; it can never fail ``/admin/try``.
+    """
+    try:
+        return load_sqlite_catalog(request.app.state.settings.db_path)
+    except Exception:  # noqa: BLE001 - hints are best-effort by contract
+        logger.warning(
+            "peripheral SQLite catalog read failed; skipping database drift hints",
+            exc_info=True)
+        return None
 
 
 async def _jev_services(request: Request) -> list[dict] | None:

@@ -27,6 +27,7 @@ from tests.routing_fixtures import (
     kernel_state,
     core_app,
     core_app_for,
+    default_graph_dir,
     portable_tree_dict,
     runtime_for_models,
     test_settings,
@@ -754,7 +755,7 @@ def test_model_write_previews_then_validates_a_closed_draft_canvas(client, app):
     created = client.post("/admin/trees", json={
         "id": "draft-tree", "name": "Draft", "root": root, **runtime})
     assert created.status_code == 201, created.text
-    graph_dir = Path(app.state.settings.graph_dir, "graphs")
+    graph_dir = kernel_state(app).graph_repo.graphs
 
     def canvas_files():
         return {path.name: path.read_bytes() for path in graph_dir.glob("*.json")}
@@ -1010,7 +1011,7 @@ def test_provider_endpoint_change_clears_stored_key_and_headers(tmp_path):
     """端点变更且请求省略 api_key：旧密钥不得跟随到新地址（spec §5）。"""
     settings = test_settings(tmp_path, db_path=str(tmp_path / "t.db"))
     make_app(tmp_path)                       # 先建库/建表
-    repo = RoutingTreeRepo(settings.graph_dir)
+    repo = RoutingTreeRepo(default_graph_dir(tmp_path))
     repo.initialize()
     document = portable_tree_dict("portable")
     repo.create(tree_from_dict({**document, "enabled": True, "default": True}))
@@ -1075,7 +1076,7 @@ def test_model_writes_reject_nested_profile_secrets(client, app, key):
         before_models = conn.execute("SELECT COUNT(*) FROM models").fetchone()[0]
     finally:
         conn.close()
-    graph_dir = Path(app.state.settings.graph_dir, "graphs")
+    graph_dir = kernel_state(app).graph_repo.graphs
     before_files = {path.name: path.read_bytes() for path in graph_dir.glob("*.json")}
 
     updated = client.put("/admin/models/qwen3-8b", json={"profile": profile})

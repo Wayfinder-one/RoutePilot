@@ -11,7 +11,10 @@ upgraded in place through the continuous sequential chain v1→v2→…→v7→v
 old database never has to be reset.  Historical decision logs are not migrated
 anywhere (design §9); the stored JEV key was discarded at v7 and the retired
 tables are dropped at v8 (design §7.2: only after the offline SQLite→Core JEV
-migration produced the new catalog).
+migration produced the new catalog).  The v7→v8 drop is therefore gated:
+``migrate()`` refuses to drop legacy ``jev_services`` rows unless the caller's
+verification callback confirms the Core catalog and snapshot assembly; a
+refusal rolls back the step and leaves the database at schema version 7.
 """
 from __future__ import annotations
 
@@ -374,7 +377,19 @@ def _upgrade_v6_to_v7(conn: sqlite3.Connection) -> None:
 # --------------------------------------------------------------------------- #
 # Destructive v7 → v8 cleanup: the JEV dual source of truth is gone
 # --------------------------------------------------------------------------- #
-def _upgrade_v7_to_v8(conn: sqlite3.Connection) -> None:
+def _legacy_jev_service_ids(conn: sqlite3.Connection) -> list[str]:
+    """Ids of the legacy ``jev_services`` rows that v7→v8 would discard.
+
+    An absent table means there is nothing left to lose (e.g. a partially built
+    v7 database); an existing table with no rows is equally safe to drop.
+    """
+    if "jev_services" not in _table_names(conn):
+        return []
+    return [str(row[0]) for row in conn.execute(
+        "SELECT id FROM jev_services ORDER BY id")]
+
+
+def _upgrade_v7_to_v8(conn: sqlite3.Connection, *, verify=None) -> None:
     """Drop the retired ``jev_services`` catalog and persistent ``breaker``.
 
     JEV administration is kernel-managed (``/internal/v1/jev-services*`` →
@@ -385,7 +400,28 @@ def _upgrade_v7_to_v8(conn: sqlite3.Connection) -> None:
     offline ``scripts/migrate_sqlite_jev_to_core.py`` migration produced the
     new Core catalog; the old rows (including any legacy key column) are
     discarded here, never copied forward.
+
+    When legacy rows are still present the drop is refused unless ``verify`` is
+    supplied and confirms (by returning normally) that the Core JEV catalog and
+    snapshot assembly already cover every pending id.  The callback runs inside
+    the caller's step transaction, so raising there rolls the whole step back and
+    leaves schema version 7 with both tables intact.  An empty or absent
+    ``jev_services`` table loses nothing and drops without ``verify``.
     """
+    pending = _legacy_jev_service_ids(conn)
+    if pending:
+        if verify is None:
+            raise RuntimeError(
+                "refusing the v7→v8 SQLite migration: legacy jev_services rows "
+                "would be dropped before the Core JEV catalog and snapshot "
+                "assembly were verified (run scripts/migrate_sqlite_jev_to_core.py, "
+                "start Core with the catalog and token-factory, then restart the "
+                "peripheral): " + ", ".join(pending)
+            )
+        # Any exception here must propagate out of the enclosing step transaction
+        # (migrate wraps this call in ``_in_transaction``): a failed verification
+        # rolls back and leaves version 7 with jev_services/breaker untouched.
+        verify(pending)
     conn.execute("DROP TABLE IF EXISTS jev_services")
     conn.execute("DROP TABLE IF EXISTS breaker")
     conn.execute("INSERT INTO schema_migrations VALUES (?)", (8,))
@@ -424,7 +460,17 @@ def _reject_legacy_routing_trees(conn: sqlite3.Connection) -> None:
     )
 
 
-def migrate(conn: sqlite3.Connection) -> None:
+def migrate(conn: sqlite3.Connection, *, verify_jev_migration=None) -> None:
+    """Bring ``conn`` to :data:`SCHEMA_VERSION` through the sequential chain.
+
+    ``verify_jev_migration`` is the v7→v8 gate: when legacy ``jev_services`` rows
+    are still present, the callback receives their ids inside the v7→v8 step
+    transaction and must raise to refuse the drop (the step rolls back, leaving
+    schema version 7 and both legacy tables intact).  It is never called for a
+    fresh database, an already-v8 database, or a v7 database whose legacy table
+    is empty/absent.  Chains starting below v7 that reach v8 with a legacy JEV
+    row (e.g. a v5/v6 database) must supply it too.
+    """
     conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)")
     applied = int(conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0])
     if applied > SCHEMA_VERSION:
@@ -440,12 +486,19 @@ def migrate(conn: sqlite3.Connection) -> None:
         return
     # Continuous chain: v(applied)→…→v8, one transaction (and one
     # ``schema_migrations`` row) per step; the destructive cleanups (v6→v7,
-    # v7→v8) are ordinary registered steps, never a special case after the loop.
+    # v7→v8) are never run after the loop.  v7→v8 is the one destructive step
+    # gated on external verification: its ``verify_jev_migration`` callback runs
+    # inside the step transaction, so raising there rolls the drop and the
+    # version row back together and the database stays at schema version 7.
     for version in range(applied + 1, SCHEMA_VERSION + 1):
         step, required, reject_legacy_trees = _UPGRADE_STEPS[version]
         if not required <= tables:
             raise RuntimeError("unsupported database contents; use a new database")
         if reject_legacy_trees:
             _reject_legacy_routing_trees(conn)
-        _in_transaction(conn, lambda step=step: step(conn))
+        if version == 8:
+            _in_transaction(conn, lambda: _upgrade_v7_to_v8(
+                conn, verify=verify_jev_migration))
+        else:
+            _in_transaction(conn, lambda step=step: step(conn))
         tables = _table_names(conn)

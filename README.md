@@ -29,7 +29,7 @@ The current graph format is **`sr-routing-graph` v7**: one main-KEY binding (`ro
 | Target selection | Priority competition among activated targets; one fallback target `error_fallback`; **one model per target** — multi-model targets are rejected, never randomly reduced |
 | Backend selection | Whole-session sticky short-circuits before graph evaluation and JEV; bounded re-decision with `X-SR-Exclude-Models`; Auto isolates circuit breaking and inflight per graph+model; fixed-model direct stays independent |
 | Portable canvases | Every saved v7 canvas embeds its lifecycle markers, `root_token_id`, `description` and complete non-secret run configuration, so one JSON file restores it on an empty database |
-| Check routing | `/admin/try` executes the same graph and trace format against a draft (a saved canvas or a supplied root) without touching affinity, inflight counters or upstream models; it requires the complete strict `request_facts` object, and database drift is reported as hints only |
+| Check routing | `/admin/try` executes the same graph and trace format against a draft (a saved canvas or a supplied root) without touching affinity, inflight counters or upstream models; it requires the complete strict `request_facts` object; drift between the canvas and the SQLite database catalog (providers/models/time periods) or the Core-managed JEV catalog is reported as hints only |
 | Operations | Volatile decision-event log (schema 5, default window 100 events / 64 MiB) with eviction/replay, optional VictoriaLogs delivery and startup recovery, confidence distribution, model/provider catalog, time periods, audit history, role-based users |
 | Console | Bilingual (zh/en) native ES Modules, no build step |
 

@@ -4,8 +4,9 @@
 可能同时触碰多份图文档。本端点给外围一个条件批次，使两个存储不会被批次本身写成
 半更新状态。提交协议与 v7 图生命周期写入（``GraphService``）完全一致：
 
-1. 严格校验每份候选（``tree_issues`` 启用级校验 + ``graph_document_bytes`` 即将
-   写出的字节可被仓库原样读回）——任一非法候选整批 422，一个文件都不动；
+1. 严格校验每份候选（启用候选走启用级 ``tree_issues``，停用草稿走
+   ``draft_issues``——只放宽空 target 模型；随后 ``graph_document_bytes`` 即将
+   写出的字节必须可被仓库原样读回）——任一非法候选整批 422，一个文件都不动；
 2. 候选写入后的完整启用集合必须能装配成合法路由集（``route_set_indices``：恰好
    一张默认图、主 KEY 唯一且必填）——不变量破坏在写盘前 422；
 3. ``RoutingTreeRepo.stage_updates`` 在发布锁内复核全部基线 ``document_sha256``
@@ -42,7 +43,7 @@ from router.api.issue_presenter import issues_payload
 from router.control.errors import ValidationFailed
 from router.control.graphs import graph_parse_failed
 from router.control.route_set_commit import RouteSetCommitter
-from router.control.validation import tree_issues
+from router.control.validation import draft_issues, tree_issues
 from router.routing.document import graph_document_bytes, parse_graph_document
 from router.routing.graph.validate import Issue
 from router.routing.route_set import RouteSetInvariantError, route_set_indices
@@ -109,15 +110,22 @@ def _parse_writes(raw) -> list[tuple[RoutingTree, str]]:
 
 
 def _candidate_issues(candidate: RoutingTree) -> list[Issue]:
-    """严格校验一份候选画布：启用级合法且写出的字节可被仓库原样读回。
+    """严格校验一份候选画布：按生命周期分档合法且写出的字节可被仓库原样读回。
 
-    先做启用级 ``tree_issues``（与 ``GraphService`` 同一入口，能给出可定位的
-    推理档位/时段/JEV issue），再按 ``graph_document_bytes`` 即将写出的字节做
-    一次完整 v7 文档解析。启用级校验不会用候选的 provider 推理协议重新校验模型
-    profile；只靠它会让「provider 协议翻转后非启用候选 profile 非法」这类候选
-    直接落盘，随后 ``trees.list()`` 抛 ``GraphStorageError``。
+    与 ``GraphService.update`` 同一分档（mirror ``graphs.py``）：
+
+    * 启用候选做启用级 ``tree_issues``（能给出可定位的推理档位/时段/JEV issue，
+      空 target 模型仍是 ``target_models_required`` 422）；
+    * 停用草稿（含待配置副本：``enabled=false``、``root_token_id=0``、target
+      models 为空）做 ``draft_issues``——只过滤 ``target_models_required``，
+      未知模型/provider/时段/JEV/推理档位等仍被拒绝。
+
+    随后对**所有**候选按 ``graph_document_bytes`` 即将写出的字节做一次完整 v7
+    文档解析。校验不会用候选的 provider 推理协议重新校验模型 profile；只靠
+    issue 校验会让「provider 协议翻转后非启用候选 profile 非法」这类候选直接
+    落盘，随后 ``trees.list()`` 抛 ``GraphStorageError``。
     """
-    issues = tree_issues(candidate)
+    issues = tree_issues(candidate) if candidate.enabled else draft_issues(candidate)
     if issues:
         return issues
     try:

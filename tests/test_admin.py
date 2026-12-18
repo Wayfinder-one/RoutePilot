@@ -14,6 +14,7 @@ from tests.routing_fixtures import (
     admin_session,
     core_app,
     core_app_for,
+    default_graph_dir,
     deliver_decision_events,
     kernel_state,
     recording_core_app,
@@ -188,10 +189,11 @@ def test_replay_endpoint_handles_encoded_decision_id(tmp_path):
 def test_live_decision_events_keep_request_secrets_out_of_the_memory_log(tmp_path):
     """Upstream Authorization / caller key / raw session never enter the decision event."""
     settings = test_settings(tmp_path)
+    graph_dir = default_graph_dir(tmp_path)
     # v7：JEV 目录由 Core 托管（jev-services.json + token-factory 取 Key），
     # 外围不再播种 SQLite JEV；图声明的 jev.id="default" 与内核托管目录的默认
     # 服务一致，内核经 token-factory mock 解析 Key 后调用 jev.test（下方 handler）。
-    repo = RoutingTreeRepo(settings.graph_dir)
+    repo = RoutingTreeRepo(graph_dir)
     repo.initialize()
     # v7：启用图必须绑定正整数主 KEY（root_token_id_required）。
     repo.create(tree_from_dict(tree_dict(
@@ -221,10 +223,10 @@ def test_live_decision_events_keep_request_secrets_out_of_the_memory_log(tmp_pat
     # 拆分后：内核执行决策与 JEV（mock transport），外围执行模型上游并接收事件。
     # 内核决策事件先由 recording sink 捕获，再按真实 sink 的 POST 语义投递给外围。
     kernel, sink = recording_core_app(
-        graph_dir=settings.graph_dir, transport=httpx.MockTransport(handler))
+        graph_dir=graph_dir, transport=httpx.MockTransport(handler))
     app = create_app(
         settings, transport=httpx.MockTransport(handler),
-        core_transport=core_app_for(graph_dir=settings.graph_dir, app=kernel))
+        core_transport=core_app_for(graph_dir=graph_dir, app=kernel))
     with TestClient(app) as client:
         admin_session(client)
         provider_payload = {
@@ -271,7 +273,7 @@ def test_live_decision_events_keep_request_secrets_out_of_the_memory_log(tmp_pat
     # 重启：内存日志清空，历史回放 404，不尝试从 SQLite 恢复。
     restarted = create_app(
         settings, transport=httpx.MockTransport(handler),
-        core_transport=core_app_for(graph_dir=settings.graph_dir, app=kernel))
+        core_transport=core_app_for(graph_dir=graph_dir, app=kernel))
     with TestClient(restarted) as client:
         admin_session(client)
         assert client.get(f"/admin/requests/{request_id}/replay").status_code == 404

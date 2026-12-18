@@ -29,9 +29,11 @@ The peripheral owns everything user-facing and execution-related:
 Enterprise assembly merged on top of the preserved open-source one (spec §5.2):
 the token catalog/identity caches (``app.state.token_*``), the bound-root cache,
 the global JSON catalog projection (``app.state.catalog`` from ``core.json``,
-used by the internal entries and the ``/try`` drift hints) and the decision-log
-store lifecycle.  The in-process JEV catalog seeding is gone with the SQLite JEV
-table (JEV administration is Core-managed; the peripheral only proxies it).
+used by the internal entries and the logging configuration; the ``/try`` drift
+hints compare the SQLite catalog and the Core-managed JEV catalog instead) and
+the decision-log store lifecycle.  The in-process JEV catalog seeding is gone
+with the SQLite JEV table (JEV administration is Core-managed; the peripheral
+only proxies it).
 
 Deliberately absent (kernel-owned): graph JSON, routing/JEV execution, decision
 events production and model upstream calls during a decision.  The peripheral
@@ -242,11 +244,13 @@ def _preflight_stale_admin_users(
         db_path: str, *, exempt_password: str | None = None) -> list[dict]:
     """C2 preflight: strictly read-only stale-account scan *before* migrating.
 
-    The v6→v7 migration is destructive (it drops the SQLite decision logs and
-    the stored JEV key), so an unauthorized start must decide whether to refuse
-    **before** ``migrate()`` runs; otherwise a rejected start has already lost
-    data.  This helper therefore opens the database with ``mode=ro`` and never
-    creates, migrates or writes anything:
+    The v6→v7 and v7→v8 migrations are destructive (v6→v7 drops the SQLite
+    decision logs and the stored JEV key; v7→v8 drops the legacy
+    ``jev_services``/``breaker`` tables once ``_verify_jev_migration`` confirms
+    the Core catalog and snapshot assembly), so an unauthorized start must
+    decide whether to refuse **before** ``migrate()`` runs; otherwise a rejected
+    start has already lost data.  This helper therefore opens the database with
+    ``mode=ro`` and never creates, migrates or writes anything:
 
     * the database file does not exist yet (fresh install) → ``[]``;
     * the file has no ``users`` table (pre-user-management build) → ``[]``;
@@ -321,12 +325,15 @@ def _stale_admin_runtime_error(
 
 
 def _guard_stale_admin_credentials(settings: Settings) -> list[dict] | None:
-    """C2 preflight: refuse before the destructive v6→v7 migration runs.
+    """C2 preflight: refuse before the destructive migrations run.
 
     Only decides "refuse before touching the database": with
     ``ROUTER_ADMIN_FORCE_RESET=1`` (or no stale account) the caller proceeds to
     migrate/seed/remediate exactly as before, and the post-migration remediation
-    remains the authority for the authorized reset path.
+    remains the authority for the authorized reset path.  Both destructive
+    steps are covered: v6→v7 (decision logs + stored JEV key) and the gated
+    v7→v8 drop (legacy JEV/breaker tables, only after
+    :func:`_verify_jev_migration` confirms Core).
 
     Returns the stale users the preflight found (``[]`` also covers a clean
     scan-cache hit, i.e. "already verified clean") so :func:`create_app` can
@@ -505,6 +512,116 @@ def _decision_log_store(catalog: PeripheralCatalog, settings: Settings) -> Decis
         cache_bytes_limit=catalog.logging.cache_bytes_limit)
 
 
+def _check_jev_migration_catalog(pending_ids: list[str], payload) -> None:
+    """Pure gate: Core's JEV catalog must already cover every legacy service id."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("services"), list):
+        raise RuntimeError(
+            "refusing the v7→v8 SQLite migration: Core's GET "
+            "/internal/v1/jev-services returned a malformed payload (expected a "
+            "JSON object with a 'services' list); the legacy jev_services table "
+            "is kept intact at schema version 7")
+    # 非字符串 id（例如 list）会让集合推导抛未捕获的 TypeError：只接受字符串
+    # id，畸形条目按「不覆盖」处理，仍走下方可操作的 RuntimeError。
+    known = {
+        item.get("id") for item in payload["services"]
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+    missing = [service_id for service_id in pending_ids if service_id not in known]
+    if missing:
+        raise RuntimeError(
+            "refusing the v7→v8 SQLite migration: Core's JEV catalog does not "
+            "cover the legacy jev_services id(s): "
+            f"{', '.join(missing)}. Run scripts/migrate_sqlite_jev_to_core.py, "
+            "start Core with the catalog and token-factory, then restart the "
+            "peripheral; the legacy jev_services table is kept intact at schema "
+            "version 7")
+
+
+def _check_jev_migration_ready(status_code: int, payload) -> None:
+    """Pure gate: Core snapshot assembly must report ready and not stale.
+
+    ``/readyz`` stays 200 while serving an older snapshot after a failed reload
+    (``stale``/``last_load_error``); that is not a verified current assembly, so
+    it is refused too.
+    """
+    if (status_code == 200 and isinstance(payload, dict)
+            and payload.get("ready") is True
+            and payload.get("stale") is not True
+            and not payload.get("last_load_error")):
+        return
+    detail = ""
+    if isinstance(payload, dict) and payload.get("last_load_error"):
+        detail = f"; last_load_error: {payload['last_load_error']}"
+    elif isinstance(payload, dict) and payload.get("stale") is True:
+        detail = "; Core reports a stale snapshot (stale=true)"
+    raise RuntimeError(
+        "refusing the v7→v8 SQLite migration: Core snapshot assembly is not "
+        f"verified (GET /readyz returned HTTP {status_code}{detail}). Start Core "
+        "with the JEV catalog and token-factory and wait until its snapshot "
+        "assembly reports ready, then restart the peripheral; the legacy "
+        "jev_services table is kept intact at schema version 7")
+
+
+def _verify_jev_migration(settings: Settings, pending_ids: list[str]) -> None:
+    """Verify Core before the destructive v7→v8 drop (design §7.2).
+
+    Runs inside the v7→v8 migration transaction with the legacy ``jev_services``
+    ids.  The kernel JEV catalog must already cover every pending id and the
+    kernel snapshot assembly must report ready; any failure (transport error,
+    malformed payload, missing id, not-ready) raises ``RuntimeError`` so the step
+    rolls back and schema version 7, ``jev_services`` and ``breaker`` stay
+    intact.  Operator-friendly messages name the failed check and the next step;
+    raw transport / JSON exceptions are never allowed to escape.
+    """
+    base = (settings.core_url or "").rstrip("/")
+    timeout = settings.core_timeout_seconds or 10
+    if not base:
+        raise RuntimeError(
+            "refusing the v7→v8 SQLite migration: ROUTER_CORE_URL is empty, so "
+            "Core's JEV catalog and snapshot assembly cannot be verified; the "
+            "legacy jev_services table is kept intact at schema version 7")
+    with httpx.Client(timeout=timeout) as client:
+        catalog_url = f"{base}/internal/v1/jev-services"
+        try:
+            catalog_response = client.get(catalog_url)
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise RuntimeError(
+                "refusing the v7→v8 SQLite migration: Core is unreachable at "
+                f"{catalog_url} ({exc}); start Core with the JEV catalog and "
+                "token-factory, then restart the peripheral; the legacy "
+                "jev_services table is kept intact at schema version 7") from exc
+        if catalog_response.status_code != 200:
+            raise RuntimeError(
+                "refusing the v7→v8 SQLite migration: Core's JEV catalog "
+                f"returned HTTP {catalog_response.status_code} from {catalog_url}; "
+                "run scripts/migrate_sqlite_jev_to_core.py, start Core with the "
+                "catalog and token-factory, then restart the peripheral; the "
+                "legacy jev_services table is kept intact at schema version 7")
+        try:
+            catalog_payload = catalog_response.json()
+        except ValueError as exc:
+            raise RuntimeError(
+                "refusing the v7→v8 SQLite migration: Core's JEV catalog returned "
+                f"invalid JSON from {catalog_url}; the legacy jev_services table "
+                "is kept intact at schema version 7") from exc
+        _check_jev_migration_catalog(pending_ids, catalog_payload)
+
+        ready_url = f"{base}/readyz"
+        try:
+            ready_response = client.get(ready_url)
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise RuntimeError(
+                "refusing the v7→v8 SQLite migration: Core is unreachable at "
+                f"{ready_url} ({exc}), so snapshot assembly is not verified; the "
+                "legacy jev_services table is kept intact at schema version 7"
+            ) from exc
+        try:
+            ready_payload = ready_response.json()
+        except ValueError:
+            ready_payload = None
+        _check_jev_migration_ready(ready_response.status_code, ready_payload)
+
+
 def create_app(
     settings: Settings,
     *,
@@ -522,17 +639,24 @@ def create_app(
     # C1 first: a start must never accept an unusable (blank/short) admin
     # password; the built-in default is a legal first-deployment value.
     _guard_admin_credentials(settings)
-    # C2 preflight BEFORE any write: the v6→v7 migration is destructive, so an
-    # unauthorized start must be refused while the old database is still intact.
-    # The scan is strictly read-only, cache-aware and a no-op for loopback /
-    # user_auth=False; its result is reused below so no hash is scanned twice.
+    # C2 preflight BEFORE any write: the v6→v7 and v7→v8 migrations are
+    # destructive (v7→v8 drops the legacy jev_services/breaker tables after
+    # _verify_jev_migration confirms the Core catalog and snapshot assembly), so
+    # an unauthorized start must be refused while the old database is still
+    # intact.  The scan is strictly read-only, cache-aware and a no-op for
+    # loopback / user_auth=False; its result is reused below so no hash is
+    # scanned twice.
     stale_admin_users = _guard_stale_admin_credentials(settings)
     # 请求事实抽取器必须与内核的事实注册表逐键一致：装配时一次性校验并在
     # 漂移时立即失败，绝不在每个请求上重复校验。
     validate_extractor_registry()
     conn = connect(settings.db_path)
     try:
-        migrate(conn)
+        # v7→v8 is gated: this callback runs only if legacy jev_services rows
+        # would be dropped, and raises (rolling the step back to schema 7) unless
+        # Core already serves every legacy id and reports its snapshots ready.
+        migrate(conn, verify_jev_migration=lambda pending: _verify_jev_migration(
+            settings, pending))
         seed_default(conn)
         if settings.user_auth:
             UserRepo(conn).seed_admin(settings.admin_email, settings.admin_password)
@@ -560,8 +684,9 @@ def create_app(
     app = FastAPI(title="RoutePilot", lifespan=lifespan)
     # 外围全局 JSON 目录（与内核同一份 core.json 的 providers/时段/日志段）：
     # 非法即启动失败（fail-fast），缺失为空目录 + warning。内部可信入口的
-    # provider 解析与 /try 目录漂移提示读它；公开 /v1 与固定模型测试对话的执行
-    # 目录仍是开源 SQLite（spec §4.3.2/§5.2）。
+    # provider 解析与日志后端配置读它；/try 目录漂移提示比较的是开源 SQLite
+    # 目录（provider/model/时段）与 Core 托管 JEV 目录，不读本投影；公开 /v1
+    # 与固定模型测试对话的执行目录仍是开源 SQLite（spec §4.3.2/§5.2）。
     app.state.catalog = load_peripheral_catalog(settings.config_path)
     app.state.settings = settings
     #: SQLite migrated at construction: readiness does not depend on the kernel.

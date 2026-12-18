@@ -12,8 +12,11 @@ v1），规则（spec §7.2）：
 - ``base_url`` 取指定的 token-factory 地址（``--token-factory-base-url``），不是旧行
   的 base_url；``token_id`` 来自逐项显式 ``--map service-id=token-id``，每个待迁移
   服务都必须映射，缺映射即整批中止。
-- 服务级 ``instructions`` 不再进入新目录。dry-run 列出每项非默认指令；含非默认指令
-  的 ``--apply`` 必须显式 ``--confirm-retire-instructions``，否则 exit 2 且不写输出。
+- 服务级 ``instructions`` 不再进入新目录。旧版外围的出厂默认指令
+  （``LEGACY_DEFAULT_INSTRUCTIONS``）不是自定义配置：空字符串/纯空白与旧版默认值都
+  不需要确认。只有运维真正写过的自定义指令才在 dry-run 的 ``retire_instructions``
+  中列出，且含自定义指令的 ``--apply`` 必须显式 ``--confirm-retire-instructions``，
+  否则 exit 2 且不写输出。
 - 输出先经 ``JevServiceCatalog.from_dict`` 严格校验（build_core_catalog 内部即校验），
   校验通过才允许写盘；SQLite schema v8 删除旧 ``jev_services``/``breaker`` 是
   ``router/store/db.py`` 的后续步骤，本脚本只产出并校验目录、不触碰库表。
@@ -45,6 +48,14 @@ NEW_DOCUMENT_MODE = 0o644
 #: ``instructions`` 读入只用于退役检查，build_core_catalog 不会把它写进目录。
 _SOURCE_COLUMNS = ("id", "model", "timeout_seconds", "state_template",
                    "input_tokens", "context_tokens", "instructions")
+
+#: 旧版外围的出厂服务级指令（OSS baseline ``e8ab10db`` ``router/jev/config.py``
+#: ``DEFAULT_INSTRUCTIONS``）。旧库里的这一行只是默认值而非运维自定义配置，退役
+#: 它不需要 ``--confirm-retire-instructions``。
+LEGACY_DEFAULT_INSTRUCTIONS = (
+    "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，"
+    "选择最合适处理这条请求的模型。"
+)
 
 
 class MigrationError(RuntimeError):
@@ -87,8 +98,15 @@ def build_core_catalog(rows: list[dict], *, token_by_service: dict[str, int],
 
 
 def _is_custom_instruction(instructions: object) -> bool:
-    """非默认指令 = 非空（去空白后）。空指令没有什么可退役。"""
-    return isinstance(instructions, str) and bool(instructions.strip())
+    """非默认指令 = 去空白后非空，且不等于旧版出厂默认指令。
+
+    空指令没有内容可退役；旧版默认 ``LEGACY_DEFAULT_INSTRUCTIONS`` 是出厂值，老库
+    通常原样保留，不应要求运维显式确认。只有真正自定义过的指令才需要确认退役。
+    """
+    if not isinstance(instructions, str):
+        return False
+    stripped = instructions.strip()
+    return bool(stripped) and stripped != LEGACY_DEFAULT_INSTRUCTIONS
 
 
 def _read_jev_rows(db_path: str) -> list[dict]:
@@ -166,7 +184,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true",
                         help="写盘（默认 dry-run 只打印计划）")
     parser.add_argument("--confirm-retire-instructions", action="store_true",
-                        help="确认退役自定义服务级 instructions（含非默认指令时必需）")
+                        help="确认退役自定义服务级 instructions（含自定义指令时必需；"
+                             "旧版默认指令不算）")
     args = parser.parse_args(argv)
 
     try:

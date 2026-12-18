@@ -1158,25 +1158,21 @@ test('try result keeps the graph and verdict without an execution trace drawer',
   assert.equal(state.execHeight, false, 'the removed execution resize left a pinned height');
 });
 
-/* ── Task 16 · 画布 / 全局 JSON 目录漂移是 hint-only ──────────────────
-   真实 /admin/try 路径：把**画布草稿快照**里的 provider base_url 改成与全局
-   JSON 目录（core.json providers 段）不同，服务端会把它作为 runtime_mismatch
-   （level=hint）返回；控制台必须渲染可见的提示行（新 params 形状
-   resource/id/field/canvas/catalog，目录侧文案「全局 JSON 目录」），且结论/
-   运行态保持正常，不能升级成 routing_error。模型不再比较（JSON 没有模型目录），
-   所以漂移必须来自 provider 字段而不是 model profile。
-   注：内核目录三段（providers / jev.services / time_periods）由 core.json +
-   jev-services.json 在启动时写入（Task 13 已落地）；bootstrap 另外种子开源
-   SQLite 执行目录（指向同一 QA mock）。因此本用例的运行时验证就是真实路径：
-   /admin/try 按内核 core.json 目录比较画布快照，下面断言的是服务端真实返回的
-   hint-only 漂移。 */
+/* ── Task 16 · 画布 / 目录漂移是 hint-only ────────────────────────────
+   真实 /admin/try 路径：把**画布草稿快照**里的 provider base_url 改成与外围
+   SQLite 数据库目录（providers 表）不同，服务端会把它作为 runtime_mismatch
+   （level=hint）返回；控制台必须渲染可见的提示行（params 形状
+   resource/id/field/canvas/catalog，目录侧文案「SQLite 数据库目录」），且结论/
+   运行态保持正常，不能升级成 routing_error。模型比较已恢复（SQLite models
+   表），bootstrap 已把画布模型/profile 同步进 SQLite；本用例只改 provider
+   base_url，因此只应出现一条 provider 漂移。 */
 test('Task 16 · catalog drift renders hint-only rows and never flips the run to an error', async () => {
   await prepareTryCanvas();
   const drift = await page.evaluate(async () => {
     const { app } = await import('/console/routing/app.js');
     const provider = app.tree.runtime.backends.providers[0];
     const previous = { name: provider.name, base_url: provider.base_url };
-    /* 画布侧 base_url 与 core.json providers 段的同名渠道不同 → provider 漂移。 */
+    /* 画布侧 base_url 与 SQLite providers 表的同名渠道不同 → provider 漂移。 */
     provider.base_url = provider.base_url.replace(/\/+$/, '') + '/qa-catalog-drift';
     return { previous, canvasBaseUrl: provider.base_url };
   });
@@ -1221,7 +1217,7 @@ test('Task 16 · catalog drift renders hint-only rows and never flips the run to
     assert.equal('database' in driftParams, false,
       'the drift params still expose the old database key');
 
-    /* 提示列表可见，并逐行给出画布 / 全局 JSON 目录两侧值。 */
+    /* 提示列表可见，并逐行给出画布 / SQLite 数据库目录两侧值。 */
     const hint = await page.evaluate(() => {
       const host = document.getElementById('cvTryResult');
       const box = host.querySelector('[data-runtime-mismatch]');
@@ -1254,10 +1250,10 @@ test('Task 16 · catalog drift renders hint-only rows and never flips the run to
       'the drift row does not name the differing field: ' + hint.rows[0].text);
     assert.match(hint.rows[0].text, /画布|canvas/,
       'the drift row does not show the canvas value: ' + hint.rows[0].text);
-    assert.match(hint.rows[0].text, /全局 JSON 目录|global JSON catalog|catalog/,
-      'the drift row does not show the catalog-side value: ' + hint.rows[0].text);
-    assert.doesNotMatch(hint.rows[0].text, /数据库|database/,
-      'the drift row still uses the old database wording: ' + hint.rows[0].text);
+    assert.match(hint.rows[0].text, /SQLite 数据库目录|SQLite database catalog/,
+      'the drift row does not name the SQLite catalog source: ' + hint.rows[0].text);
+    assert.doesNotMatch(hint.rows[0].text, /全局 JSON|global JSON|core\.json/,
+      'the drift row still uses the retired global JSON wording: ' + hint.rows[0].text);
     assert.ok(hint.rows[0].text.includes(drift.canvasBaseUrl),
       'the drift row does not show the drifted canvas base_url: ' + hint.rows[0].text);
     assert.equal(hint.rows[0].warn, true, 'the drift row is not styled as a warning hint');

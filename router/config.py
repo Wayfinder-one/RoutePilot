@@ -32,8 +32,6 @@ def _flag(name: str, default: bool = False) -> bool:
 @dataclass(frozen=True)
 class Settings:
     db_path: str = "router.db"
-    graph_dir: str = "./routing-graph"
-    graph_writer: bool = True
     #: 公开监听（控制台 + /admin + /v1），默认只绑定本机回环。
     host: str = "127.0.0.1"
     port: int = 8400
@@ -46,6 +44,9 @@ class Settings:
     # JEV 客户端（JEV 管理经内核），所以 ``ROUTER_JEV_URL/MODEL/TIMEOUT`` 与
     # 会话容量 ``ROUTER_SESSION_MAX_ENTRIES`` 均已退役、不再读取：会话容量在
     # Core 的 SessionAffinity 装配点使用自己的默认值。
+    # 外围也没有图客户端：图 JSON 归内核，``graph_dir``/``graph_writer`` 已退役
+    # （内核图目录是 core.json 的 ``graphs.directory``）；``ROUTER_GRAPH_DIR`` /
+    # ``ROUTER_GRAPH_WRITER`` 在 :meth:`from_env` 显式拒绝，绝不静默忽略。
     user_auth: bool = True
     admin_email: str = DEFAULT_ADMIN_EMAIL
     admin_password: str = DEFAULT_ADMIN_PASSWORD
@@ -84,10 +85,18 @@ class Settings:
 
     @staticmethod
     def from_env() -> "Settings":
+        retired_graph_env = [
+            name for name in ("ROUTER_GRAPH_DIR", "ROUTER_GRAPH_WRITER")
+            if os.environ.get(name, "").strip()
+        ]
+        if retired_graph_env:
+            verb = "is" if len(retired_graph_env) == 1 else "are"
+            raise RuntimeError(
+                f"{' / '.join(retired_graph_env)} {verb} retired: the peripheral "
+                "no longer reads or writes graph files; configure "
+                "graphs.directory in core.json for the kernel")
         return Settings(
             db_path=os.environ.get("ROUTER_DB", "router.db"),
-            graph_dir=os.environ.get("ROUTER_GRAPH_DIR", "./routing-graph"),
-            graph_writer=_flag("ROUTER_GRAPH_WRITER", True),
             host=os.environ.get("ROUTER_HOST", "127.0.0.1"),
             port=int(os.environ.get("ROUTER_PORT", "8400")),
             internal_host=os.environ.get("ROUTER_INTERNAL_HOST", "127.0.0.1"),

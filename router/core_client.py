@@ -1,8 +1,10 @@
 """Peripheral client for the decision kernel's internal APIs.
 
-Only the peripheral owns the Provider credentials (the service keeps no
-database); the core owns the graph JSON and every routing decision.  This module
-is the single HTTP boundary between them:
+The open-source peripheral keeps its own SQLite catalog (Providers, models,
+time periods, accounts, audit) and owns the Provider credentials used by the
+public data plane; the kernel owns the graph/JEV JSON and every routing
+decision and keeps no database.  This module is the single HTTP boundary
+between them:
 
 * ``decide`` posts one decision request to ``POST /internal/v1/route-decision``
   with the trusted token id/name percent-encoded (the kernel decodes those

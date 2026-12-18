@@ -1,11 +1,15 @@
+import pytest
+
 from router.config import Settings
 
 
 def test_defaults():
     settings = Settings.from_env()
     assert settings.db_path == "router.db"
-    assert settings.graph_dir == "./routing-graph"
-    assert settings.graph_writer is True
+    # The peripheral has no graph client: graph_dir/graph_writer are retired
+    # (the kernel owns graph JSON; its directory is graphs.directory in core.json).
+    assert not hasattr(settings, "graph_dir")
+    assert not hasattr(settings, "graph_writer")
     assert settings.port == 8400
     # C1/I5: the peripheral's public listener and its kernel-only internal
     # event receiver are separate listeners with separate settings.
@@ -26,8 +30,6 @@ def test_defaults():
 
 def test_env_override(monkeypatch):
     monkeypatch.setenv("ROUTER_DB", "/tmp/v3.db")
-    monkeypatch.setenv("ROUTER_GRAPH_DIR", "/tmp/routing-graph")
-    monkeypatch.setenv("ROUTER_GRAPH_WRITER", "0")
     monkeypatch.setenv("ROUTER_PORT", "9000")
     monkeypatch.setenv("ROUTER_HOST", "0.0.0.0")
     monkeypatch.setenv("ROUTER_INTERNAL_PORT", "9002")
@@ -40,8 +42,6 @@ def test_env_override(monkeypatch):
     monkeypatch.setenv("ROUTER_SESSION_MAX_ENTRIES", "123")
     settings = Settings.from_env()
     assert settings.db_path == "/tmp/v3.db"
-    assert settings.graph_dir == "/tmp/routing-graph"
-    assert settings.graph_writer is False
     assert settings.port == 9000
     assert settings.host == "0.0.0.0"
     assert settings.internal_port == 9002
@@ -75,3 +75,27 @@ def test_retired_gateway_token_is_not_read(monkeypatch):
     settings = Settings.from_env()
     assert not hasattr(settings, "gateway_token")
     assert "gateway-secret" not in repr(settings)
+
+
+@pytest.mark.parametrize("name,value", [
+    ("ROUTER_GRAPH_DIR", "/tmp/routing-graph"),
+    ("ROUTER_GRAPH_WRITER", "0"),
+])
+def test_retired_graph_env_vars_are_rejected(monkeypatch, name, value):
+    """Retired graph-location env vars fail fast instead of being silently ignored."""
+    monkeypatch.setenv(name, value)
+    with pytest.raises(RuntimeError, match="retired") as excinfo:
+        Settings.from_env()
+    message = str(excinfo.value)
+    assert name in message
+    assert "graphs.directory" in message
+    assert "core.json" in message
+
+
+def test_empty_retired_graph_env_var_is_tolerated(monkeypatch):
+    """An explicitly empty env var (e.g. chart default) is not a configuration."""
+    monkeypatch.setenv("ROUTER_GRAPH_DIR", "")
+    monkeypatch.setenv("ROUTER_GRAPH_WRITER", "")
+    settings = Settings.from_env()
+    assert not hasattr(settings, "graph_dir")
+    assert not hasattr(settings, "graph_writer")

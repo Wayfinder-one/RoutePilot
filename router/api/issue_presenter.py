@@ -249,14 +249,18 @@ def present_issue(issue: Issue) -> dict[str, str]:
     if code == "runtime_mismatch":
         # 只给定位，不把画布/目录值拼进文案：值可能很长（instructions/state_template），
         # 详细值由 params 交给控制台按字段展示（敏感字段在 consistency 侧已过滤）。
-        kind = {"provider": "provider", "jev": "JEV", "jev_window": "JEV",
-                "period": "period"}.get(
-            _param(issue, "resource"), _param(issue, "resource"))
+        resource = _param(issue, "resource")
+        kind = {"provider": "provider", "model": "model", "jev": "JEV",
+                "jev_window": "JEV", "period": "period"}.get(resource, resource)
+        if resource in ("jev", "jev_window"):
+            source_zh, source_en = "Core 托管 JEV 目录", "Core-managed JEV catalog"
+        else:
+            source_zh, source_en = "SQLite 数据库目录", "SQLite database catalog"
         resource_id = _param(issue, "id")
         field = _param(issue, "field")
         return _text(
-            f"画布与全局 JSON 目录不一致：{kind} {resource_id} 的 {field}（仅提示，不阻断执行）",
-            f"Canvas and global JSON catalog differ: {kind} {resource_id} field {field} (hint only, execution unaffected)",
+            f"画布与 {source_zh}不一致：{kind} {resource_id} 的 {field}（仅提示，不阻断执行）",
+            f"Canvas and {source_en} differ: {kind} {resource_id} field {field} (hint only, execution unaffected)",
         )
     if code == "root_token_conflict":
         # 跨启用图的主 KEY 唯一性冲突：root 与涉事图 id 都是控制台定位所需。

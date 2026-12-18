@@ -36,11 +36,9 @@ def test_settings(tmp_path, **overrides):
         # 用例 DROP 审计表会弄坏另一个用例的 best-effort 审计）。显式传 db_path
         # 的用例不受影响。
         "db_path": str(Path(tmp_path) / "router.db"),
-        # 图目录同理隔离到 tmp_path：与 default_graph_dir(tmp_path) 一致，
-        # prepare_active_tree 等直接用 settings.graph_dir 的用例不再共享 CWD 的
-        # ./routing-graph（否则先跑的用例留下的 main.json 会让后跑的
-        # GraphAlreadyExistsError）。显式传 graph_dir 的用例不受影响。
-        "graph_dir": str(Path(tmp_path) / "routing-graph"),
+        # 外围 Settings 不再持有 graph_dir（图 JSON 归内核，目录是 core.json 的
+        # graphs.directory）。测试的内核图目录统一由 default_graph_dir(tmp_path)
+        # 派生为 <tmp_path>/routing-graph；显式传 graph_dir 的用例不受影响。
         "token_factory_base_url": "http://token-factory.test",
         "token_factory_admin_token": "test-admin-token",
     }
@@ -587,9 +585,9 @@ def split_app(base=None, *, kernel=None, settings=None, transport=None,
             if base is not None:
                 graph_dir = default_graph_dir(base)
             else:
-                # 基线契约：显式 ``settings`` 自带图目录（test_settings 落在
-                # tmp_path 下），无需再传 base/graph_dir。
-                graph_dir = settings.graph_dir
+                # 外围 Settings 已无 graph_dir：从 db_path 所在目录派生与
+                # test_settings 相同的布局（<db_parent>/routing-graph）。
+                graph_dir = default_graph_dir(Path(settings.db_path).parent)
         core_transport = core_app_for(graph_dir=graph_dir, app=kernel)
     # Mirror the production wiring: the public console app and the internal
     # event receiver are two apps sharing one decision-log store.
@@ -623,8 +621,8 @@ def split_app_for(base=None, *, settings=None, transport=None,
         if base is not None:
             graph_dir = default_graph_dir(base)
         else:
-            # 基线契约：显式 ``settings`` 自带图目录（与 ``split_app`` 一致）。
-            graph_dir = settings.graph_dir
+            # 外围 Settings 已无 graph_dir：与 ``split_app`` 同一派生规则。
+            graph_dir = default_graph_dir(Path(settings.db_path).parent)
     kernel = core_app(graph_dir=graph_dir, transport=kernel_transport)
     return split_app(
         settings=settings, kernel=kernel, transport=transport,
