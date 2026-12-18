@@ -1,4 +1,8 @@
-"""决策组 envelope（Sticky / RoutingTree）与 tree_* 序列化视图；图模型在 router.routing.graph.model。"""
+"""决策组 envelope（Sticky / RoutingTree）与 tree_* 序列化视图；图模型在 router.routing.graph.model。
+
+``RoutingTree.description`` 是可选的展示元数据：进入存储/出参与
+``document_sha256``，但不参与 ``tree_behavior_dict``（``tree_revision`` 不变）。
+"""
 from __future__ import annotations
 
 import hashlib
@@ -45,7 +49,11 @@ class RoutingTree:
     enabled: bool
     root: GraphRoot
     runtime: GraphRuntime
-    departments: tuple[str, ...] = ()
+    #: 展示元数据（决策组描述）：进入存储/出参与文档哈希，但不进入行为 revision。
+    description: str = ""
+    #: token-factory 主 KEY 绑定：外围把请求解析成 root 后按此精确选图。
+    #: 0 = 未绑定，只对停用草稿合法（启用图由 route_set_indices 拒绝）。
+    root_token_id: int = 0
     default: bool = False
     sticky: Sticky = Sticky()
     timezone: str = "Asia/Shanghai"
@@ -54,23 +62,19 @@ class RoutingTree:
     document_sha256: str = ""
 
 
-def _departments_from_dict(raw) -> tuple[str, ...]:
-    """唯一的部门规范化入口：去空白、去重（重复即拒绝）、排序后返回 tuple。"""
+def _root_token_id_from_dict(raw) -> int:
+    """唯一的 root 绑定规范化入口：JSON 整数、0..2**31-1、缺失按 0。
+
+    与主站画布前端的 ``normalizeRootTokenId`` 逐条对齐：前端本地结果必须与
+    服务端回包一致，否则会制造假 dirty。
+    """
     if raw is None:
-        return ()
-    if not isinstance(raw, list):
-        raise ValueError("departments must be a list of strings")
-    values = set()
-    for item in raw:
-        if not isinstance(item, str):
-            raise ValueError("departments must be a list of strings")
-        value = item.strip()
-        if not value or len(value) > 64 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
-            raise ValueError("department is empty, too long, or contains control characters")
-        if value in values:
-            raise ValueError(f"duplicate department: {value}")
-        values.add(value)
-    return tuple(sorted(values))
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError("root_token_id must be an integer")
+    if not 0 <= raw <= 2 ** 31 - 1:
+        raise ValueError("root token id out of range")
+    return raw
 
 
 def _sticky_from_dict(raw) -> Sticky:
@@ -94,8 +98,9 @@ def tree_from_dict(raw) -> RoutingTree:
     reject_unknown_fields(
         "tree",
         raw,
-        {"id", "name", "enabled", "default", "departments", "timezone", "sticky", "root",
-         "canvas", "tree_revision", "updated_at", "document_sha256", *RUNTIME_FIELDS},
+        {"id", "name", "description", "enabled", "default", "root_token_id",
+         "timezone", "sticky", "root", "canvas", "tree_revision", "updated_at",
+         "document_sha256", *RUNTIME_FIELDS},
     )
     runtime_fields = set(raw) & RUNTIME_FIELDS
     if runtime_fields != RUNTIME_FIELDS:
@@ -113,7 +118,8 @@ def tree_from_dict(raw) -> RoutingTree:
         name=optional_text_field(raw.get("name", ""), "tree name"),
         enabled=enabled,
         root=graph_from_dict(raw.get("root"), raw.get("canvas")),
-        departments=_departments_from_dict(raw.get("departments")),
+        description=optional_text_field(raw.get("description", ""), "description"),
+        root_token_id=_root_token_id_from_dict(raw.get("root_token_id")),
         default=default,
         sticky=_sticky_from_dict(raw.get("sticky")),
         timezone=text_field(raw.get("timezone", "Asia/Shanghai"), "timezone"),
@@ -128,9 +134,10 @@ def tree_storage_dict(tree: RoutingTree) -> dict:
     document = {
         "id": tree.id,
         "name": tree.name,
+        "description": tree.description,
         "enabled": tree.enabled,
         "default": tree.default,
-        "departments": list(tree.departments),
+        "root_token_id": tree.root_token_id,
         "timezone": tree.timezone,
         "sticky": {"enabled": tree.sticky.enabled, "ttl_seconds": tree.sticky.ttl_seconds},
         "root": graph_to_dict(tree.root),
@@ -144,7 +151,7 @@ def tree_storage_dict(tree: RoutingTree) -> dict:
 
 def tree_behavior_dict(tree: RoutingTree) -> dict:
     document = {
-        "departments": list(tree.departments),
+        "root_token_id": tree.root_token_id,
         "timezone": tree.timezone,
         "sticky": {"enabled": tree.sticky.enabled, "ttl_seconds": tree.sticky.ttl_seconds},
         "root": graph_behavior_dict(tree.root),

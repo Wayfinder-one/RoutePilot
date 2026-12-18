@@ -23,6 +23,7 @@ from router.store.repositories import ModelRepo, ProviderRepo
 from router.store.routing_trees import RoutingTreeRepo
 from router.upstream.catalog import load_backends
 from tests.routing_fixtures import (
+    admin_session,
     kernel_state,
     core_app,
     core_app_for,
@@ -40,7 +41,12 @@ def make_app(tmp_path, handler=None):
     transport = httpx.MockTransport(handler) if handler is not None else None
     kernel = core_app(tmp_path)
     app = create_app(
-        test_settings(tmp_path, db_path=str(tmp_path / "t.db")),
+        # 本文件只测 Model/Provider 目录与投影：token-factory 保持未配置，
+        # root/画布模型校验按契约跳过（见 root_token_guard 模块 docstring），
+        # 启用图不再依赖凭据目录；画布也不声明 JEV 服务。
+        test_settings(tmp_path, db_path=str(tmp_path / "t.db"),
+                      token_factory_base_url="",
+                      token_factory_admin_token=""),
         transport=transport,
         core_transport=core_app_for(tmp_path, app=kernel),
     )
@@ -55,7 +61,10 @@ def app(tmp_path):
 
 @pytest.fixture
 def client(app):
-    return TestClient(app)
+    c = TestClient(app)
+    # 合并后的外围保留开源账号门（spec §4.3.4/§8）：/admin 需要会话。
+    admin_session(c)
+    return c
 
 
 def _confirmation_from(response) -> dict:
@@ -143,9 +152,9 @@ def test_get_models_reports_illegal_old_declaration_with_error(tmp_path):
                      (json.dumps({"reasoning": {"format": "nope",
                                                 "efforts": {"high": "high"}}}),))
     conn.close()
-    models = {m["id"]: m
-              for m in TestClient(make_app(tmp_path)).get(
-                  "/admin/models").json()["models"]}
+    c = TestClient(make_app(tmp_path))
+    admin_session(c)
+    models = {m["id"]: m for m in c.get("/admin/models").json()["models"]}
     reasoning = models["qwen3-8b"]["reasoning"]
     assert reasoning["declared"] is False
     assert reasoning["supported"] is None
@@ -160,8 +169,9 @@ def test_invalid_old_profile_json_normalizes_to_empty_object(tmp_path):
     with conn:
         conn.execute("UPDATE models SET profile = 'not-json' WHERE id = 'qwen3-8b'")
     conn.close()
-    model = {m["id"]: m for m in TestClient(make_app(tmp_path)).get(
-        "/admin/models").json()["models"]}["qwen3-8b"]
+    c = TestClient(make_app(tmp_path))
+    admin_session(c)
+    model = {m["id"]: m for m in c.get("/admin/models").json()["models"]}["qwen3-8b"]
     assert model["profile"] == {}
     assert model["capability"] == ""
 
@@ -184,7 +194,7 @@ def test_create_model_records_catalog_state_and_audit(client, app):
     assert model["reasoning"]["format"] == "openai"
     assert client.get("/admin/models").json()["models"]
     # 零启用图：路由集为空，目录写不再投影到 snapshot。
-    assert kernel_state(app).snapshot_set.snapshots == {}
+    assert kernel_state(app).publisher.current.snapshots == {}
     # audit row
     changes = client.get("/admin/changes").json()["changes"]
     assert changes[0]["kind"] == "model"
@@ -249,7 +259,7 @@ def test_model_writes_reject_non_finite_profile_floats(client, app, literal):
         before_audit = conn.execute("SELECT COUNT(*) FROM changes").fetchone()[0]
     finally:
         conn.close()
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
 
     # 1) profile 传 JSON 字符串：递归命中嵌套数组里的非有限值，并点名路径。
     nested = '{"metadata": {"labels": [{"score": %s}]}}' % literal
@@ -279,7 +289,7 @@ def test_model_writes_reject_non_finite_profile_floats(client, app, literal):
         conn.close()
     assert after_rows == before_rows
     assert after_audit == before_audit
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     assert client.get("/admin/models").status_code == 200
 
     # 合法有限浮点元数据照常保存（拒绝只针对非 JSON 兼容值）。
@@ -307,11 +317,15 @@ def test_create_model_inherits_provider_reasoning_format(client, app):
     runtime["backends"]["providers"][0]["base_url"] = "http://127.0.0.1:9000"
     runtime["backends"]["models"][0]["profile"] = {
         "reasoning": {"efforts": {"off": None, "high": None}}}
+    # v7：启用图必须绑定正整数主 KEY；本文件不 mock token-factory，画布不声明
+    # JEV 服务，启用就不依赖凭据解析（与 test_jev_admin 的无 JEV 启用同构）。
+    runtime["jev"] = None
     created = client.post("/admin/trees", json={
-        "id": "deep-canvas", "name": "Deep", "root": root, **runtime})
+        "id": "deep-canvas", "name": "Deep", "root": root,
+        "root_token_id": 1, **runtime})
     assert created.status_code == 201, created.text
     assert client.post("/admin/trees/deep-canvas/enable").status_code == 200
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["deep-model"].reasoning["format"] == "deepseek"
+    assert kernel_state(app).publisher.current.default_snapshot.backends["deep-model"].reasoning["format"] == "deepseek"
 
 
 # --------------------------------------------------------------------------- #
@@ -488,8 +502,10 @@ def _activate_provider_canvas(client, base_url, model="qwen3-8b", provider="loca
         "name": provider, "base_url": base_url, "key_env": key_env,
     })
     runtime["backends"]["models"][0]["provider"] = provider
+    runtime["jev"] = None  # 启用不依赖 token-factory（见 deep-canvas 处注释）。
     created = client.post("/admin/trees", json={
-        "id": "provider-canvas", "name": "Provider", "root": root, **runtime})
+        "id": "provider-canvas", "name": "Provider", "root": root,
+        "root_token_id": 1, **runtime})
     assert created.status_code == 201, created.text
     assert client.post("/admin/trees/provider-canvas/enable").status_code == 200
 
@@ -504,7 +520,7 @@ def test_provider_key_tristate_and_headers(client, app):
     assert r.json()["provider"]["key_source"] == "stored"
     assert "sk-secret-1" not in r.text
     # 内核快照不持有 Provider Key：目录密钥状态只体现在管理 API 的派生字段里。
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["qwen3-8b"].headers == {}
+    assert kernel_state(app).publisher.current.default_snapshot.backends["qwen3-8b"].headers == {}
 
     # omitted -> kept
     r = put_with_confirmation(client, "/admin/providers/local", base)
@@ -512,7 +528,7 @@ def test_provider_key_tristate_and_headers(client, app):
     assert r.json()["provider"]["key_present"] is True
     assert r.json()["provider"]["key_source"] == "stored"
     assert client.get("/admin/providers").text.count("sk-secret-1") == 0
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["qwen3-8b"].headers == {}
+    assert kernel_state(app).publisher.current.default_snapshot.backends["qwen3-8b"].headers == {}
 
     # "" -> cleared
     r = put_with_confirmation(
@@ -521,7 +537,7 @@ def test_provider_key_tristate_and_headers(client, app):
     provider = r.json()["provider"]
     assert provider["key_present"] is False
     assert provider["key_source"] == "none"
-    assert "Authorization" not in kernel_state(app).snapshot_set.default_snapshot.backends["qwen3-8b"].headers
+    assert "Authorization" not in kernel_state(app).publisher.current.default_snapshot.backends["qwen3-8b"].headers
 
 
 def test_provider_key_source_env_and_stored_priority(client, app, monkeypatch):
@@ -538,19 +554,19 @@ def test_provider_key_source_env_and_stored_priority(client, app, monkeypatch):
                               provider="envprov", key_env="SR_TEST_KEY")
     # 内核快照不持有 Provider Key：任何密钥状态下 headers 都为空，密钥状态只在
     # 管理 API 的 key_present/key_source 上体现。
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["env-model"].headers == {}
+    assert kernel_state(app).publisher.current.default_snapshot.backends["env-model"].headers == {}
     # a stored key wins over the environment (contract §5.3)
     stored = put_with_confirmation(client, "/admin/providers/envprov", {
         "base_url": "http://e/v1", "api_key": "stored-secret"})
     assert stored.status_code == 200, stored.text
     assert stored.json()["provider"]["key_source"] == "stored"
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["env-model"].headers == {}
+    assert kernel_state(app).publisher.current.default_snapshot.backends["env-model"].headers == {}
     # clearing the stored key falls back to the env
     cleared = put_with_confirmation(client, "/admin/providers/envprov", {
         "base_url": "http://e/v1", "api_key": ""})
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()["provider"]["key_source"] == "env"
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["env-model"].headers == {}
+    assert kernel_state(app).publisher.current.default_snapshot.backends["env-model"].headers == {}
 
 
 def test_put_provider_validation_and_audit(client):
@@ -608,6 +624,7 @@ def test_fetch_models_uses_provider_credentials_and_mock_transport(tmp_path):
             {"id": "m1", "name": "Model One"}, {"id": "m2"}]})
 
     client = TestClient(make_app(tmp_path, handler))
+    admin_session(client)
     client.put("/admin/providers/local", json={
         "base_url": "http://127.0.0.1:9000", "api_key": "sk-provider"})
     r = client.post("/admin/fetch-models", json={"provider": "local"})
@@ -632,6 +649,7 @@ def test_fetch_models_body_key_env(tmp_path, monkeypatch):
         return httpx.Response(200, json={"data": []})
 
     client = TestClient(make_app(tmp_path, handler))
+    admin_session(client)
     monkeypatch.setenv("SR_FETCH_KEY", "env-fetch")
     r = client.post("/admin/fetch-models", json={
         "base_url": "https://x/v1", "key_env": "SR_FETCH_KEY"})
@@ -647,6 +665,7 @@ def test_fetch_models_body_key_env(tmp_path, monkeypatch):
 ])
 def test_fetch_models_failure_modes(tmp_path, handler, status):
     client = TestClient(make_app(tmp_path, handler))
+    admin_session(client)
     r = client.post("/admin/fetch-models",
                     json={"base_url": "https://x/v1"})
     assert r.status_code == status
@@ -659,6 +678,7 @@ def test_fetch_models_connection_error_is_502(tmp_path):
         raise httpx.ConnectError("boom", request=request)
 
     client = TestClient(make_app(tmp_path, handler))
+    admin_session(client)
     r = client.post("/admin/fetch-models", json={"base_url": "https://x/v1"})
     assert r.status_code == 502
     assert "boom" in r.json()["detail"]
@@ -682,8 +702,9 @@ def test_old_illegal_declaration_does_not_break_startup(tmp_path):
     conn.close()
     # a missing provider and an illegal declaration must both be tolerated
     app = make_app(tmp_path)
-    assert kernel_state(app).snapshot_set.snapshots == {}
+    assert kernel_state(app).publisher.current.snapshots == {}
     client = TestClient(app)
+    admin_session(client)
     models = {m["id"]: m for m in client.get("/admin/models").json()["models"]}
     assert models["qwen3-8b"]["reasoning"]["declared"] is False
     assert models["qwen3-8b"]["reasoning"]["error"]
@@ -710,8 +731,10 @@ LOW_ONLY_REASONING = {"reasoning": {
 def _activate_reasoning_tree(client, tree_id="reasoning-tree"):
     root = _reasoning_tree_root()
     runtime = _tree_runtime(root, model_overrides={"qwen3-8b": OPENAI_REASONING})
+    runtime["jev"] = None  # 启用不依赖 token-factory（见 deep-canvas 处注释）。
     created = client.post("/admin/trees", json={
-        "id": tree_id, "name": "Reasoning", "root": root, **runtime})
+        "id": tree_id, "name": "Reasoning", "root": root,
+        "root_token_id": 1, **runtime})
     assert created.status_code == 201, created.text
     enabled = client.post(f"/admin/trees/{tree_id}/enable")
     assert enabled.status_code == 200, enabled.text
@@ -800,10 +823,10 @@ def test_model_write_keeping_the_referenced_reasoning_level_is_200(client):
 
 def test_model_update_rolls_back_when_active_graph_becomes_invalid(client, app):
     """非法提供方写入返回 422，快照不得被替换。"""
-    before = kernel_state(app).snapshot_set.snapshot_revision
+    before = kernel_state(app).publisher.current.snapshot_revision
     response = client.put("/admin/models/qwen3-8b", json={"provider": "missing-provider"})
     assert response.status_code == 422
-    assert kernel_state(app).snapshot_set.snapshot_revision == before
+    assert kernel_state(app).publisher.current.snapshot_revision == before
 
 
 def test_delete_referenced_model_is_409_and_changes_nothing(client, app):
@@ -812,7 +835,7 @@ def test_delete_referenced_model_is_409_and_changes_nothing(client, app):
     assert client.post("/admin/trees", json={
         "id": "ref-tree", "name": "Ref", "root": root,
         **_tree_runtime(root)}).status_code == 201
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
 
     response = client.delete("/admin/models/qwen3-8b")
 
@@ -829,7 +852,7 @@ def test_delete_referenced_model_is_409_and_changes_nothing(client, app):
     finally:
         conn.close()
     assert audit == 0
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
 
 
 @pytest.mark.parametrize(("method", "path", "payload"), [
@@ -1002,15 +1025,16 @@ def test_provider_endpoint_change_clears_stored_key_and_headers(tmp_path):
 
     app = make_app(tmp_path)
     # 内核快照不解析数据库已存密钥：即使目录里有端点匹配的密钥，headers 也为空。
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["fast"].headers == {}
+    assert kernel_state(app).publisher.current.default_snapshot.backends["fast"].headers == {}
     client = TestClient(app)
+    admin_session(client)
     preview = client.put(
         "/admin/providers/local", json={"base_url": "http://new-upstream.test/v1"})
     assert preview.status_code == 409, preview.text
     # 未确认：画布与快照都不变。
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["fast"].url == \
+    assert kernel_state(app).publisher.current.default_snapshot.backends["fast"].url == \
         "http://json-only.test/v1/chat/completions"
-    assert kernel_state(app).snapshot_set.default_snapshot.backends["fast"].headers == {}
+    assert kernel_state(app).publisher.current.default_snapshot.backends["fast"].headers == {}
 
     response = client.put("/admin/providers/local", json={
         "base_url": "http://new-upstream.test/v1",
@@ -1020,7 +1044,7 @@ def test_provider_endpoint_change_clears_stored_key_and_headers(tmp_path):
     assert response.status_code == 200, response.text
     # 确认后画布运行时 provider 同步到新端点；请求省略 api_key 且端点变更 →
     # 旧密钥不再注入（DB 行被清空），快照改用新端点。
-    backend = kernel_state(app).snapshot_set.default_snapshot.backends["fast"]
+    backend = kernel_state(app).publisher.current.default_snapshot.backends["fast"]
     assert backend.url == "http://new-upstream.test/v1/chat/completions"
     assert "Authorization" not in backend.headers
     conn = connect(app.state.settings.db_path)
@@ -1042,7 +1066,7 @@ SECRET_KEY_SPELLINGS = ["api_key", "API-KEY", "authorization", "key_present", "k
 def test_model_writes_reject_nested_profile_secrets(client, app, key):
     """模型 POST/PUT 收到嵌套密钥 → 422，且数据库/审计/快照/图文件都不变。"""
     profile = {"metadata": {"labels": [{"tier": "x", key: "review-secret"}]}}
-    before_revision = kernel_state(app).snapshot_set.snapshot_revision
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
     conn = connect(app.state.settings.db_path)
     try:
         before_profile = conn.execute(
@@ -1072,7 +1096,7 @@ def test_model_writes_reject_nested_profile_secrets(client, app, key):
     assert after_profile == before_profile
     assert after_audit == before_audit
     assert after_models == before_models
-    assert kernel_state(app).snapshot_set.snapshot_revision == before_revision
+    assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     assert {path.name: path.read_bytes() for path in graph_dir.glob("*.json")} == before_files
 
 

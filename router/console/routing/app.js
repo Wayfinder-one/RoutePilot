@@ -7,13 +7,22 @@
        configure*() 接收 store 与显式函数依赖（不使用 window 桥接）。
    所有编辑仍走一次 store.change(kind, mutate) = 一个历史项。
    ------------------------------------------------------------------ */
+import './i18n-extra.js';
 import '../nav.js';
 import { api, apiErrText } from '../api.js';
 import { LANG, onLangChange, t, tf } from '../i18n.js';
 import * as RTGraph from './graph.js';
+import {
+  NODE_LIBRARY_GROUPS,
+  NODE_LIBRARY_ITEMS,
+  createLibraryNode,
+  libraryItem,
+} from './node-library.js';
+import { runtimeBehaviorView } from './runtime-schema.js';
 import { DraftStore } from './draft.js';
 import { RoutingController } from './controller.js';
-import { addRuntimeModel } from './runtime.js';
+import { REASONING_UI_ENABLED } from './features.js';
+import { embedRuntimeModel } from './runtime.js';
 import { escape as esc, nodeName, render as renderCards } from './cards.js';
 import { create as createCanvas } from './canvas.js';
 import {
@@ -24,66 +33,59 @@ import {
   open as openCondPop,
   refresh as refreshCondPop,
 } from './condpop.js';
-import { configureInspector, render as renderInspectorBranch } from './inspector.js';
+import {
+  configureInspector,
+  hasUnsavedChanges as inspectorHasUnsaved,
+  render as renderInspectorBranch,
+  setModelRefreshPending
+} from './inspector.js';
+import { initHelp } from './help.js';
+import {
+  driftedModels,
+  inspectorModels as buildInspectorModels,
+  runtimeModels as buildRuntimeModels,
+  selectableModels as buildSelectableModels,
+  tokenCatalogOptions as buildTokenCatalogOptions,
+  tokenFactoryProvider,
+} from './model-catalog.js';
+import {
+  applyRootToken,
+  countClearedModels,
+  fetchTokenModels,
+  fetchTokens,
+  rootModelSource,
+  rootPickerMode,
+} from '../token-factory.js';
+import { MANUAL_ROOT_OPTION } from '../token-picker.js';
+import { rebuild } from './replay.js';
 import {
   apply as applyTryRun,
   configureTryRun,
   current as currentReplay,
   init as initTryRun,
   refresh as refreshTryRun,
-  rebuild as rebuildTryRun,
   reset as resetTryRun,
 } from './tryrun.js';
 
 const $ = (sel, scope) => (scope || document).querySelector(sel);
 /* 决策回放：URL 带 ?request=<id> 时进入只读回放，不装配任何编辑入口。 */
 const REPLAY_REQUEST = new URLSearchParams(window.location.search).get('request') || '';
+/* 决策管理列表用 routing.html?tree=<id> 打开指定组；?request= 只读回放优先级最高，
+   两种参数同时出现时只进入回放，不打开可编辑画布。 */
+const TREE_PARAM = new URLSearchParams(window.location.search).get('tree') || '';
 const isLogReplay = () => REPLAY_REQUEST !== '';
 const clone = value => JSON.parse(JSON.stringify(value));
 const icon = (name, cls) =>
   '<svg class="rtc-ic' + (cls ? ' ' + cls : '') + '" aria-hidden="true"><use href="#ri-' + name + '"/></svg>';
 
-/* ── 节点目录（节点库四组 + 快速创建共用） ─────────────────────── */
-const CATALOG = [
-  {
-    id: 'question', tone: 'question', labelKey: 'cv.group.question',
-    items: [
-      { kind: 'question-choice', icon: 'question', labelKey: 'cv.node.question-choice', descKey: 'cv.desc.question-choice' },
-      { kind: 'question-noul', icon: 'question', labelKey: 'cv.node.question-noul', descKey: 'cv.desc.question-noul' },
-      { kind: 'question-score', icon: 'question', labelKey: 'cv.node.question-score', descKey: 'cv.desc.question-score' }
-    ]
-  },
-  {
-    id: 'logic', tone: 'logic', labelKey: 'cv.group.logic',
-    items: [
-      { kind: 'logic-and', icon: 'logic', labelKey: 'cv.node.logic-and', descKey: 'cv.desc.logic-and' },
-      { kind: 'logic-or', icon: 'logic', labelKey: 'cv.node.logic-or', descKey: 'cv.desc.logic-or' }
-    ]
-  },
-  {
-    id: 'condition', tone: 'condition', labelKey: 'cv.group.condition',
-    items: [
-      { kind: 'condition-text', icon: 'condition', labelKey: 'cv.node.condition-text', descKey: 'cv.desc.condition-text' },
-      { kind: 'condition-periods', icon: 'condition', labelKey: 'cv.node.condition-periods', descKey: 'cv.desc.condition-periods' }
-    ]
-  },
-  {
-    id: 'target', tone: 'target', labelKey: 'cv.group.target',
-    items: [
-      { kind: 'target', icon: 'target', labelKey: 'cv.node.target', descKey: 'cv.desc.target' }
-    ]
-  }
-];
-/* 快速创建 = 任何能从输出端口连入 in_1 的节点类型（所有入槽都是布尔槽位）。 */
-const QUICK_KINDS = CATALOG.reduce((all, group) => all.concat(group.items), [])
-  .filter(item => item.kind.indexOf('condition-') !== 0 && item.kind !== 'start');
+/* ── 节点目录（节点库注册表 + 快速创建共用） ──────────────────────
+   分组顺序、图标、文案与节点工厂全部来自 node-library.js：新增节点种类或
+   请求事实只改注册表，装配层不再维护第二份目录和 per-kind 分支。
+   快速创建只认显式的 quick 元数据，不再按 kind 前缀/名字过滤。 */
+const QUICK_KINDS = NODE_LIBRARY_ITEMS.filter(item => item.quick);
 
 function catalogItem(kind) {
-  for (let groupIndex = 0; groupIndex < CATALOG.length; groupIndex += 1) {
-    const found = CATALOG[groupIndex].items.find(item => item.kind === kind);
-    if (found) return found;
-  }
-  return null;
+  return libraryItem(kind);
 }
 
 function kindLabel(kind) {
@@ -91,82 +93,29 @@ function kindLabel(kind) {
   return item ? t(item.labelKey) : kind;
 }
 
-/* ── 目录：数据库目录（/admin/*）与当前树内嵌运行快照 ─────────────────
+/* ── 目录：只读 JSON 目录（/admin/providers、/admin/jev、/admin/time-periods）
+   与当前树内嵌运行快照 ──────────────────────────────────────────────────
    严格自包含画布的编辑语义：
-     · 检查器「模型」下拉来自数据库模型目录（选择 target 模型时把目录项补进
-       画布快照；同 ID 已存在时不覆盖，数据库差异只作为 /admin/try 的检查提示）；
-     · 「JEV」下拉来自数据库 JEV 目录（应用时原子替换 runtime.jev/jev_window）；
+     · 检查器「模型」下拉来自画布绑定的主 KEY（token-factory 的 `/v1/models`）
+       与画布内嵌模型（选择 target 模型时把 token 模型投影补进画布快照；同 ID
+       已存在时不覆盖，目录差异只作为 /admin/try 的检查提示）；
+     · 「JEV」下拉来自只读 JEV 目录（应用时原子替换 runtime.jev/jev_window）；
      · 时段复选框以画布 runtime.time_periods 为准 —— 画布引用未声明的时段会被
        服务端拒绝，所以不能拿全局时段目录当选项源。
    目录在 boot 时并行加载（app.catalog），新画布创建前必须 await。 */
 function currentRuntime() {
-  if (!store.tree || typeof RTGraph.runtimeBehaviorView !== 'function') return null;
-  return RTGraph.runtimeBehaviorView(store.tree);
+  if (!store.tree) return null;
+  return runtimeBehaviorView(store.tree);
 }
 
-function providerFormatOf(runtime, providerName) {
-  const providers = (runtime && runtime.backends && runtime.backends.providers) || [];
-  const provider = providers.find(item => item && item.name === providerName);
-  const format = provider && provider.reasoning_format;
-  return typeof format === 'string' && format ? format : 'openai';
-}
+/* 纯函数模块的输入由组合根提供：runtime 取当前画布快照，catalog 取 app.catalog。 */
+const runtimeModels = () => buildRuntimeModels(currentRuntime());
+const inspectorModels = () => buildInspectorModels(currentRuntime(), app.catalog);
 
-/* runtime 的 provider.reasoning_format 决定未显式声明 format 的模型协议；
-   profile.reasoning.efforts 是「档位 → 协议拼写」map，检查器消费的是
-   /admin/models 归一化后的数组形状（efforts: [{id, wire}]）。 */
-function runtimeModelOption(model, providerFormat) {
-  const source = model && typeof model === 'object' ? model : {};
-  const profile = source.profile && typeof source.profile === 'object' ? source.profile : {};
-  const format = typeof providerFormat === 'string' && providerFormat ? providerFormat : 'openai';
-  const declared = profile.reasoning;
-  let reasoning;
-  if (declared === false) {
-    reasoning = { declared: true, supported: false, format: format, efforts: [], default: null };
-  } else if (declared && typeof declared === 'object' && !Array.isArray(declared)) {
-    const efforts = declared.efforts && typeof declared.efforts === 'object' &&
-      !Array.isArray(declared.efforts) ? declared.efforts : {};
-    reasoning = {
-      declared: true,
-      supported: true,
-      format: typeof declared.format === 'string' && declared.format ? declared.format : format,
-      efforts: Object.keys(efforts).map(level => ({ id: level, wire: efforts[level] })),
-      default: typeof declared.default === 'string' ? declared.default : null
-    };
-  } else {
-    reasoning = { declared: false, supported: null, format: format, efforts: [], default: null };
-  }
-  return {
-    id: source.id,
-    upstream: source.upstream,
-    provider: source.provider,
-    profile: profile,
-    capability: typeof profile.capability === 'string' ? profile.capability.trim() : '',
-    reasoning: reasoning
-  };
-}
-
-function runtimeModels() {
-  const runtime = currentRuntime();
-  if (!runtime) return null;
-  const models = (runtime.backends && Array.isArray(runtime.backends.models))
-    ? runtime.backends.models : [];
-  return models.map(model =>
-    runtimeModelOption(model, providerFormatOf(runtime, model && model.provider)));
-}
-
-/* 数据库模型目录 → 检查器形状；provider 协议取数据库 provider 声明。 */
-function catalogModels() {
-  const providers = (app.catalog && app.catalog.providers) || [];
-  return ((app.catalog && app.catalog.models) || []).map(model => {
-    const provider = providers.find(item => item && item.name === model.provider);
-    return runtimeModelOption(model, provider ? provider.reasoning_format : 'openai');
-  });
-}
-
-/* 检查器模型下拉 = 数据库模型目录（spec「模型下拉框来自数据库模型目录」）。
-   画布快照里数据库已不存在的模型由 modelRowHTML 的「当前值」兜底选项展示。 */
-function inspectorModels() {
-  return catalogModels();
+function boundRootTokenId() {
+  const tree = store.tree;
+  if (!tree) return 0;
+  return RTGraph.rootTokenIdOf(tree);
 }
 
 /* 时段选项只认画布运行快照：引用未声明时段会被服务端校验拒绝。 */
@@ -179,7 +128,8 @@ function effectivePeriods() {
 }
 
 /* 新建 target 的默认模型：优先画布快照里已有的模型（不改快照即可执行），
-   否则用数据库目录第一个（由调用方在同一次 change 里补进快照）。 */
+   否则用检查器下拉（主 KEY 模型或内嵌模型）的第一个（由调用方在同一次 change
+   里补进快照）。 */
 function defaultModelId() {
   const runtimeModelsList = runtimeModels() || [];
   if (runtimeModelsList.length) return runtimeModelsList[0].id;
@@ -198,7 +148,8 @@ function reasoningFor(modelId) {
 }
 
 /* 把 target 引用的模型及其 provider 的非密钥目录信息补进画布快照。
-   同 ID 已存在时 addRuntimeModel 不覆盖旧快照（数据库漂移只做检查提示）。 */
+   token 模型选项优先（materializeTokenModel 物化）；快照里已有的同 ID 模型
+   保持不变（addRuntimeModel 不覆盖），目录漂移只做检查提示。 */
 function targetModelIds(node) {
   if (!node || node.type !== 'target' || !Array.isArray(node.models)) return [];
   return node.models.map(item => item && item.model).filter(Boolean);
@@ -206,14 +157,12 @@ function targetModelIds(node) {
 
 function embedRuntimeModels(tree, modelIds) {
   if (!tree || !tree.runtime || !modelIds || !modelIds.length) return;
-  const models = (app.catalog && app.catalog.models) || [];
-  const providers = (app.catalog && app.catalog.providers) || [];
   modelIds.forEach(id => {
-    const model = models.find(item => item && item.id === id);
-    if (!model) return;
-    const provider = providers.find(item => item && item.name === model.provider);
-    if (!provider) return;
-    tree.runtime = addRuntimeModel(tree.runtime, model, provider);
+    try {
+      tree.runtime = embedRuntimeModel(tree.runtime, id, app.catalog);
+    } catch (error) {
+      /* 目录缺 provider 时保持快照不变：检查器提交路径会给出可操作错误。 */
+    }
   });
 }
 
@@ -234,77 +183,37 @@ function uniqueNodeId(prefix, graph, forced) {
   return prefix + '-' + index;
 }
 
+/* 装配层只负责 context：唯一 id、画布坐标、当前语言下的默认值，以及
+   target 专属的模型 / 推理档位 / priority。节点形状由注册表工厂决定，
+   未注册的 kind 返回 null（快速创建探测与拖入入口都靠它判否）。
+   target 专属默认值只在 kind === 'target' 时计算：空模型目录下这也是
+   defaultModelId() 唯一一次被调用，其它节点不会白算一遍模型目录。 */
 function makeNode(kind, position, graph, forcedId) {
+  const item = libraryItem(kind);
+  if (!item) return null;
   const point = {
     x: Math.max(0, Math.round(position && position.x ? position.x : 40)),
     y: Math.max(0, Math.round(position && position.y ? position.y : 40))
   };
-  let node;
-  if (kind === 'question-choice') {
-    node = {
-      id: uniqueNodeId('question-choice', graph, forcedId),
-      type: 'question', question_type: 'choice',
-      instructions: t('cv.default.questionChoice'),
-      options: [
-        { key: 'a', label: t('cv.default.optionA'), capability: t('cv.default.capabilityA') },
-        { key: 'b', label: t('cv.default.optionB'), capability: t('cv.default.capabilityB') }
-      ],
-      position: point
-    };
-  } else if (kind === 'question-noul') {
-    node = {
-      id: uniqueNodeId('question-noul', graph, forcedId),
-      type: 'question', question_type: 'noul',
-      instructions: t('cv.default.questionNoul'),
-      position: point
-    };
-  } else if (kind === 'question-score') {
-    node = {
-      id: uniqueNodeId('question-score', graph, forcedId),
-      type: 'question', question_type: 'score',
-      instructions: t('cv.default.questionScore'),
-      criteria: [1, 5, 7.5, 10],
-      position: point
-    };
-  } else if (kind === 'logic-and' || kind === 'logic-or') {
-    node = {
-      id: uniqueNodeId(kind, graph, forcedId),
-      type: 'logic', operator: kind.slice('logic-'.length),
-      position: point
-    };
-  } else if (kind === 'condition-text') {
-    node = {
-      id: uniqueNodeId('condition-text', graph, forcedId),
-      type: 'condition', source: 'text',
-      contains_any: [t('cv.default.keyword')],
-      position: point
-    };
-  } else if (kind === 'condition-periods') {
-    /* 新时段的默认值来自当前目录（runtime 的 time_periods 或全局目录），
-       避免新节点引用当前树根本不存在的时段。 */
-    const firstPeriod = effectivePeriods()[0] || 'peak';
-    node = {
-      id: uniqueNodeId('condition-periods', graph, forcedId),
-      type: 'condition', source: 'periods',
-      periods: [firstPeriod],
-      position: point
-    };
-  } else if (kind === 'target') {
+  const context = {
+    id: uniqueNodeId(item.idPrefix || kind, graph, forcedId),
+    position: point,
+    firstPeriod: effectivePeriods()[0] || 'peak',
+    defaults: {
+      questionChoice: t('cv.default.questionChoice'),
+      optionA: t('cv.default.optionA'), optionB: t('cv.default.optionB'),
+      capabilityA: t('cv.default.capabilityA'), capabilityB: t('cv.default.capabilityB'),
+      questionNoul: t('cv.default.questionNoul'),
+      questionScore: t('cv.default.questionScore'), keyword: t('cv.default.keyword')
+    }
+  };
+  if (kind === 'target') {
     const model = defaultModelId();
-    const reasoning = reasoningFor(model);
-    const targetModel = { model: model };
-    if (reasoning) targetModel.reasoning = reasoning;
-    node = {
-      id: uniqueNodeId('target', graph, forcedId),
-      type: 'target',
-      models: [targetModel],
-      priority: nextPriority(graph),
-      position: point
-    };
-  } else {
-    return null;
+    context.defaultModel = model;
+    context.reasoning = REASONING_UI_ENABLED ? reasoningFor(model) : null;
+    context.priority = nextPriority(graph);
   }
-  return node;
+  return createLibraryNode(kind, context);
 }
 
 /* ── 草稿 Store / 视图状态 ─────────────────────────────────────── */
@@ -327,9 +236,13 @@ let confirmState = null;
 /* 装配层暴露给模块与测试观察的只读视图；没有 window 全局。 */
 const app = {
   kit: null,
-  /* 数据库目录（/admin/providers、/admin/models、/admin/jev、/admin/time-periods）。
-     catalogReady 是 boot 里创建的 Promise：新画布创建前必须 await。 */
-  catalog: { providers: [], models: [], services: [], periods: [] },
+  /* 只读目录（/admin/providers、/admin/jev、/admin/time-periods）+ 主 KEY 模型
+     目录。catalogReady 是 boot 里创建的 Promise：新画布创建前必须 await。 */
+  catalog: {
+    providers: [], services: [], periods: [],
+    /* token 模型物化选项（refreshTokenModels 产出；空数组=尚未拉取）。 */
+    modelOptions: []
+  },
   catalogReady: null,
   models: [],
   periods: [],
@@ -394,6 +307,8 @@ function handleStoreEvent(event) {
   if (event.type === 'saved') {
     refreshDirty();
     updateToolbar();
+    renderSavedAt();
+    renderDescription();
     return;
   }
   if (event.type === 'load') {
@@ -403,6 +318,8 @@ function handleStoreEvent(event) {
     refreshIssues();
     renderAll();
     refreshDirty();
+    /* 换了一张画布：模型下拉跟着新的主 KEY 换来源（目录就绪后才会发请求）。 */
+    syncTokenModelsWithTree();
     /* 卡片渲染完成后才能测量尺寸：和旧 loadTree 一样在下一帧 fit。 */
     requestAnimationFrame(() => {
       if (!store.tree || !app.kit) return;
@@ -417,6 +334,8 @@ function handleStoreEvent(event) {
     dropReplay();
     renderAll();
     refreshDirty();
+    /* 撤销/重做可能撤回主 KEY 绑定：模型来源同步回草稿里的 root。 */
+    syncTokenModelsWithTree();
     toast(event.type === 'undo' ? t('cv.toastUndo') : t('cv.toastRedo'));
     return;
   }
@@ -424,6 +343,8 @@ function handleStoreEvent(event) {
   dropReplay();
   renderAll();
   refreshDirty();
+  /* 导入/普通编辑可能改写主 KEY 绑定。 */
+  syncTokenModelsWithTree();
 }
 
 store.subscribe(handleStoreEvent);
@@ -453,7 +374,7 @@ function renderPalette() {
   const keyword = app.palSearch.trim().toLowerCase();
   const search = $('#cvPalSearch');
   if (search) search.placeholder = t('cv.paletteSearch');
-  const html = CATALOG.map(group => {
+  const html = NODE_LIBRARY_GROUPS.map(group => {
     const items = group.items.filter(item => {
       if (!keyword) return true;
       return (t(group.labelKey) + ' ' + t(item.labelKey) + ' ' + t(item.descKey)).toLowerCase().indexOf(keyword) >= 0;
@@ -474,7 +395,7 @@ function renderPalette() {
   palette.classList.toggle('is-collapsed', app.palCollapsed);
   const mini = $('#cvPalMini');
   if (mini) {
-    mini.innerHTML = CATALOG.map(group =>
+    mini.innerHTML = NODE_LIBRARY_GROUPS.map(group =>
       '<button type="button" data-pal-group="' + esc(group.id) + '" title="' + esc(t(group.labelKey)) + '">' +
       icon(group.items[0].icon) + '</button>').join('');
   }
@@ -482,7 +403,7 @@ function renderPalette() {
 }
 
 /* ── 渲染：检查器（三分支由 inspector.js 生成） ──────────────── */
-function renderInspector() {
+function renderInspector(force) {
   /* 决策回放只读：检查器不生成表单，避免出现任何可提交的编辑控件。 */
   if (isLogReplay()) {
     const body = document.getElementById('cvInspectorBody');
@@ -491,9 +412,10 @@ function renderInspector() {
     return;
   }
   const selection = app.kit ? app.kit.getSelection() : app.selection;
-  renderInspectorBranch(selection);
-  /* 新 DOM 里没有未提交输入；只有下一次 input/change 才会重新置脏。 */
-  inspectorDirty = false;
+  const rendered = renderInspectorBranch(selection, { force: !!force });
+  /* 新 DOM 里没有未提交输入；只有下一次 input/change 才会重新置脏。
+     rendered === false 表示检查器为保住未提交输入跳过了重绘，脏标记必须留着。 */
+  if (rendered !== false) inspectorDirty = false;
 }
 
 /* ── 渲染：校验条 ─────────────────────────────────────────────── */
@@ -766,9 +688,148 @@ function renderAll() {
   renderInspector();
   renderMinimap();
   updateToolbar();
+  renderModelNotice();
+  renderSavedAt();
+  renderDescription();
   if (isCondPopOpen()) refreshCondPop();
   /* 语言切换/重绘后重新点亮回放；apply 只读 trace，不重新求值。 */
   if (currentReplay()) applyTryRun(currentReplay());
+}
+
+/* ── 主 KEY 模型状态 / 已保存时间 / 决策组描述 ──────────────────
+   · 主 KEY 模型拉取失败必须可见：顶部提示列出失败令牌，画布保持可用；
+   · 已保存时间来自服务端 updated_at（新草稿显示「未保存」）；
+   · 描述是可选非行为元数据：从 tree.description 读、随 PUT 提交。 */
+function renderModelNotice() {
+  const host = $('#cvModelNotice');
+  if (!host) return;
+  const catalog = app.catalog || {};
+  const hide = () => {
+    host.hidden = true;
+    host.innerHTML = '';
+    delete host.dataset.failures;
+  };
+  if (isLogReplay()) {
+    hide();
+    return;
+  }
+  const show = (tone, titleHtml, bodyHtml) => {
+    host.hidden = false;
+    host.dataset.failures = tone;
+    host.innerHTML = icon('alert', 'rtc-modelnotice-ic') +
+      '<span class="rtc-modelnotice-t">' + titleHtml + '</span>' +
+      (bodyHtml ? '<span class="rtc-modelnotice-list">' + bodyHtml + '</span>' : '');
+  };
+  /* 主 KEY 模型拉取失败优先展示：模型来源就是绑定的主 KEY。 */
+  const tokenFailures = catalog.tokenFailures || [];
+  if (tokenFailures.length) {
+    show('token', esc(t(catalog.tokenFailuresStale
+      ? 'cv.modelNotice.refreshFailed' : 'cv.modelNotice.tokenTitle')),
+      tokenFailures.map(item => '<span class="rtc-modelnotice-item">' +
+        esc('#' + (item.token_id == null ? '?' : item.token_id) + ' ' +
+          String(item.code || '') + ' ' + String(item.message || '')) + '</span>').join(''));
+    return;
+  }
+  /* 未配置 token-factory：启用允许但模型校验被跳过（spec §7.2/§8.1）。 */
+  if (catalog.tokenFactoryConfigured === false) {
+    show('skipped', esc(t('cv.root.skipBanner')), '');
+    return;
+  }
+  /* 权限漂移：画布内嵌但不在主 KEY 可用列表里的模型（只提示，不阻断编辑）。 */
+  const rootTokenId = boundRootTokenId();
+  if (rootTokenId) {
+    const drift = driftedModels(store.tree, catalog.tokenUnion || []);
+    if (drift.length) {
+      show('drift', esc(tf('cv.root.driftBanner', {
+        count: drift.length, id: rootTokenId, models: drift.join(', ')
+      })), '');
+      return;
+    }
+  }
+  /* 没有 token 失败、未配置或漂移：没有任何模型状态要展示。 */
+  hide();
+}
+
+function savedAtText() {
+  const saved = store.saved;
+  const updated = saved && saved.updated_at ? String(saved.updated_at) : '';
+  if (!updated) return t('cv.notSaved');
+  const date = new Date(updated);
+  if (Number.isNaN(date.getTime())) return tf('cv.savedAt', { time: updated });
+  const pad = number => (number < 10 ? '0' : '') + number;
+  const time = pad(date.getHours()) + ':' + pad(date.getMinutes());
+  const today = new Date();
+  const sameDay = date.getFullYear() === today.getFullYear() &&
+    date.getMonth() === today.getMonth() && date.getDate() === today.getDate();
+  const day = sameDay ? '' : (date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' +
+    pad(date.getDate()) + ' ');
+  return tf('cv.savedAt', { time: day + time });
+}
+
+function renderSavedAt() {
+  const host = $('#cvSavedAt');
+  if (!host) return;
+  if (isLogReplay()) {
+    host.hidden = true;
+    return;
+  }
+  host.hidden = false;
+  host.dataset.state = store.saved && store.saved.updated_at ? 'saved' : 'draft';
+  host.textContent = savedAtText();
+}
+
+function renderDescription() {
+  const input = $('#cvDescription');
+  if (!input) return;
+  if (isLogReplay()) {
+    input.hidden = true;
+    return;
+  }
+  input.hidden = false;
+  input.placeholder = t('cv.descriptionPlaceholder');
+  input.setAttribute('aria-label', t('cv.descriptionAria'));
+  /* 用户正在输入时不覆盖：切组/保存/语言切换后的重绘不能打断编辑。 */
+  if (document.activeElement === input) return;
+  input.value = store.tree && typeof store.tree.description === 'string'
+    ? store.tree.description : '';
+}
+
+/* ?tree=<id> 与当前决策组保持同步：只同步「已落盘的决策组」，新草稿的本地
+   UUID 不会出现在地址栏里；回放页（?request=）不改写 URL。 */
+function syncTreeParam() {
+  if (isLogReplay()) return;
+  const id = controller && controller.treeId ? String(controller.treeId) : '';
+  const known = !!(id && (controller.trees || []).some(tree => tree && tree.id === id));
+  const keep = known && store.saved ? id : '';
+  try {
+    const url = new URL(window.location.href);
+    if (keep) url.searchParams.set('tree', keep);
+    else url.searchParams.delete('tree');
+    const next = url.pathname + (url.search || '') + url.hash;
+    const current = window.location.pathname + window.location.search + window.location.hash;
+    if (next !== current) {
+      window.history.replaceState(window.history.state, '', next);
+    }
+  } catch (error) {
+    /* 某些内嵌/沙箱环境不允许 history：?tree 只是导航提示，失败不影响画布。 */
+  }
+}
+
+function bindDescription() {
+  const input = $('#cvDescription');
+  if (!input) return;
+  const commit = () => {
+    if (!app.booted || !store.tree || isLogReplay() || store.saving || store.tryRunning) return;
+    const value = String(input.value || '');
+    const current = typeof store.tree.description === 'string' ? store.tree.description : '';
+    if (value === current) return;
+    /* 一次提交 = 一个历史项（输入过程不逐键写草稿，撤销可整体回退）。 */
+    change('display', tree => { tree.description = value; });
+    refreshDirty();
+    renderSavedAt();
+  };
+  input.addEventListener('change', commit);
+  input.addEventListener('blur', commit);
 }
 
 function updateToolbar() {
@@ -812,33 +873,22 @@ function updateToolbar() {
     /* 只读日志回放不宣传实时生命周期（与隐藏 #cvLifecycle 同一原则）。 */
     defaultPill.hidden = isLogReplay() || !(store.tree && store.tree.default);
   }
-  paintLifecycle();
-  applyTryScope();
-}
-
-/* 试算范围（Task 9）：draft 保持既有全草稿请求；route_set 只按部门/默认图从
-   当前生效路由集选图，因此部门输入只在 route_set 模式下显示并可用。运行/保存在途
-   时范围与部门一起禁用（由 updateToolbar 统一调用，tryrun.setBusy 会再次触发）。 */
-function applyTryScope() {
-  const scope = $('#cvTryScope');
-  if (!scope) return;
-  const department = $('#cvTryDepartment');
-  const label = $('#cvTryDepartmentLabel');
-  const routeSet = scope.value === 'route_set';
-  const busy = !!(store.tryRunning || store.saving);
-  scope.disabled = busy;
-  if (label) label.hidden = !routeSet;
-  if (department) {
-    department.hidden = !routeSet;
-    department.disabled = !routeSet || busy;
+  /* 回放 pill 只在日志回放时出现（「决策回放 · 只读」）。可编辑画布不再显示
+     revision 徽标：保存时间已由 #cvSavedAt 表达，版本号留在生命周期 pill 的
+     title 里，画布顶部不重复暴露一个「快照」入口。 */
+  const snapshotBadge = $('#cvSnapshotBadge');
+  if (snapshotBadge) {
+    if (isLogReplay()) {
+      snapshotBadge.hidden = false;
+      snapshotBadge.textContent = t('cv.snapshotBadge');
+      snapshotBadge.dataset.mode = 'replay';
+    } else {
+      snapshotBadge.hidden = true;
+      snapshotBadge.textContent = '';
+      snapshotBadge.dataset.mode = '';
+    }
   }
-}
-
-function bindTryScope() {
-  const scope = $('#cvTryScope');
-  if (!scope) return;
-  scope.addEventListener('change', applyTryScope);
-  applyTryScope();
+  paintLifecycle();
 }
 
 /* 顶栏状态只由 store 的持久化视图投影：启用与否 + 草稿是否干净 + 是否落过盘。
@@ -1127,7 +1177,7 @@ function openQuickMenu(context) {
     '<small>' + esc(context.sourceNodeId + ' · ' + (sourcePort ? sourcePort.label : context.sourcePort)) + '</small></div>';
   const list = candidates.length
     ? candidates.map(item => {
-      const group = CATALOG.find(entry => entry.items.indexOf(item) >= 0);
+      const group = NODE_LIBRARY_GROUPS.find(entry => entry.items.indexOf(item) >= 0);
       return '<button type="button" class="rtc-qitem" data-qkind="' + esc(item.kind) + '">' +
         '<span class="rtc-qico rtc-tone--' + esc(group ? group.tone : 'question') + '">' + icon(item.icon) + '</span>' +
         '<span class="rtc-qitem-l"><span class="rtc-qnm">' + esc(t(item.labelKey)) + '</span>' +
@@ -1301,9 +1351,52 @@ function onViewport(viewport) {
   renderMinimap();
 }
 
+function currentSelection() {
+  return app.kit ? app.kit.getSelection() : app.selection;
+}
+
+/* 选中/展开 target 检查器时强制刷新模型：checker 里只保留目录模型 + 当前值。 */
+function refreshTargetModels(selection) {
+  if (app.inspCollapsed) return;
+  if (!selection || selection.kind !== 'node') return;
+  const node = RTGraph.findNode(store.graph, selection.id);
+  if (!node || node.type !== 'target') return;
+  refreshTokenModels({ force: true, keepOnFailure: true });
+}
+
+/* 切换选中时若检查器有未提交输入：先确认，不静默丢弃（2026-12-04 用户决定）。
+   kit 在回调前已经改了自己的选中，因此取消时要用 silent 把它退回原目标，
+   检查器 DOM 原样保留，未提交输入不丢。 */
 function onSelect(selection) {
-  app.selection = selection || { kind: null, id: null };
-  renderInspector();
+  const next = selection || { kind: null, id: null };
+  const prev = app.selection || { kind: null, id: null };
+  if (prev.kind === next.kind && prev.id === next.id) {
+    app.selection = next;
+    renderInspector();
+    return;
+  }
+  if (!inspectorHasUnsaved()) {
+    app.selection = next;
+    refreshTargetModels(next);
+    renderInspector();
+    return;
+  }
+  askDiscard('select', {
+    title: 'cv.confirmInspectorTitle',
+    body: 'cv.confirmInspectorBody',
+    action: 'cv.confirmInspectorDiscard',
+    danger: true
+  }).then(ok => {
+    if (ok) {
+      app.selection = next;
+      refreshTargetModels(next);
+      /* 用户已确认丢弃：必须强制重绘，否则守卫会把旧面板留在原处。 */
+      renderInspector(true);
+      return;
+    }
+    if (!app.kit) return;
+    app.kit.select(prev.kind, prev.id, true);
+  });
 }
 
 function onInvalid(reason) {
@@ -1367,7 +1460,7 @@ function askDiscard(reason, copy) {
       '<p class="rtc-dialog-lead">' + esc(t(text.body)) + '</p>' +
       '<div class="rtc-dialog-acts">' +
       '<button type="button" class="btn sm" data-act="confirm-cancel">' + esc(t('cv.confirmCancel')) + '</button>' +
-      '<button type="button" class="btn sm ' + (copy ? 'pri' : 'danger') +
+      '<button type="button" class="btn sm ' + (copy && !copy.danger ? 'pri' : 'danger') +
       '" data-act="confirm-discard">' + esc(t(text.action)) + '</button>' +
       '</div>';
     body.setAttribute('aria-label', title);
@@ -1433,9 +1526,9 @@ function bindToolbar() {
     return action.apply(null, arguments);
   };
   const actions = {
-    /* 新建画布必须等数据库目录：目录未到就点「新建」时排队等待而不是造空 runtime。 */
+    /* 新建画布等只读目录就绪以取 JSON 时段；目录加载失败也照常建空草稿（时段降级为空）。 */
     cvNewTree: requireBooted(async () => {
-      try { await app.catalogReady; } catch (error) { /* newDraftTree 给出明确错误 */ }
+      try { await app.catalogReady; } catch (error) { /* 目录失败也建空草稿，时段为空 */ }
       return controller.newTree();
     }),
     cvImport: requireBooted(() => controller.openImport()),
@@ -1492,15 +1585,6 @@ function bindPalette() {
     $('#cvPalSearch').disabled = false;
   });
   $('#cvPalBody').addEventListener('pointerdown', onLibraryDown);
-}
-
-function bindStageCards() {
-  nodesLayer.addEventListener('click', event => {
-    const chip = event.target.closest('[data-cond-edge]');
-    if (!chip) return;
-    if (store.tryRunning || isLogReplay()) return;
-    openCondPop(chip.dataset.condEdge);
-  });
 }
 
 function bindTreeSelect() {
@@ -1562,29 +1646,41 @@ function renderTreeSelect() {
       esc(store.tree.name || controller.treeId) + '</option>';
   }
   select.value = controller.treeId;
+  /* 切组/保存/启用后同步 ?tree 与「已保存时间」。 */
+  syncTreeParam();
+  renderSavedAt();
 }
 
 function bindInspectorToggle() {
   const toggle = $('#cvInspToggle');
-  if (!toggle) return;
-  toggle.addEventListener('click', () => {
-    app.inspCollapsed = !app.inspCollapsed;
-    applyInspectorCollapsed();
-  });
+  if (toggle) {
+    toggle.addEventListener('click', () => {
+      app.inspCollapsed = !app.inspCollapsed;
+      applyInspectorCollapsed();
+      if (!app.inspCollapsed) refreshTargetModels(currentSelection());
+    });
+  }
+  /* 节点编辑卡片的关闭按钮：收起检查器（选择保留，重新展开即可继续编辑）。 */
+  const close = $('#cvInspClose');
+  if (close) {
+    close.addEventListener('click', () => {
+      app.inspCollapsed = true;
+      applyInspectorCollapsed();
+    });
+  }
   applyInspectorCollapsed();
 }
 
 function bindEvents() {
   bindInspectorEditState();
+  bindDescription();
   bindToolbar();
   bindViewport();
   bindPalette();
   bindInspectorToggle();
-  bindStageCards();
   bindTreeSelect();
   bindOverlays();
   bindTryBar();
-  bindTryScope();
   /* 只有存在未保存改动（clean 之外）时才拦截关闭/刷新。 */
   window.addEventListener('beforeunload', event => {
     if (!store.tree || store.dirtyKind === 'clean') return;
@@ -1596,6 +1692,7 @@ function bindEvents() {
     renderPalette();
     /* 决策组下拉框的「默认」标记是 UI 文案（组名本身是数据），语言切换必须重绘。 */
     renderTreeSelect();
+    renderDescription();
     refreshTryRun();
     renderAll();
     refreshDirty();
@@ -1630,8 +1727,14 @@ function createKit() {
     store: store,
     getGraph: () => store.graph,
     getTree: () => store.tree,
-    /* 模型目录来自数据库（选择时补进画布快照）；时段来自画布运行快照。 */
+    /* 模型目录来自主 KEY 的 token-factory 目录（选择时补进画布快照）；时段来自
+       画布运行快照。 */
     getModels: () => inspectorModels(),
+    getSelectableModels: selectedId =>
+      buildSelectableModels(currentRuntime(), app.catalog, selectedId),
+    isModelRefreshPending: () => !!(app.catalog && app.catalog.modelRefreshPending),
+    getTokens: () => (app.catalog && app.catalog.tokens) || [],
+    pickRoot: requested => openRootTokenPickerFlow(requested),
     getPeriods: () => effectivePeriods(),
     getProviders: () => (app.catalog && app.catalog.providers) || [],
     getJevServices: () => (app.catalog && app.catalog.services) || [],
@@ -1640,6 +1743,11 @@ function createKit() {
     requestDelete: selection => requestDelete(selection),
     addEdge: draft => app.kit.addEdge(draft),
     toast: (message, tone) => toast(message, tone),
+    /* 检查器「还原」/「放弃修改并刷新」：走 app 的重绘路径并强制重绘
+       （否则会被「保住未提交输入」的守卫跳过），顺带把 inspectorDirty 置回 false。 */
+    rerenderInspector: () => renderInspector(true),
+    /* 下游输出行的点击定位。 */
+    select: (kind, id) => { if (app.kit) app.kit.select(kind, id); },
   });
   configureTryRun({
     store: store,
@@ -1665,9 +1773,10 @@ function showReplayHeader(result) {
   }
 }
 
-/* 回放问题放回画布原有的「试算问题」输入位：只读展示本次请求正文。 */
+/* 回放问题放回画布原有的「试算问题」输入位：只读展示本次分析输入。 */
 function showReplayRequest(result) {
-  const text = result && result.request ? String(result.request.text || '') : '';
+  const text = result && result.request
+    ? String(result.request.analysis_input || '') : '';
   if (!text) return '';
   const input = $('#cvTryInput');
   if (input) {
@@ -1695,11 +1804,15 @@ async function bootLogReplay() {
     controller.loadTree(tree, true);
     showReplayHeader(result);
     const replayText = showReplayRequest(result);
-    const replay = rebuildTryRun(result.trace || [], store.graph);
+    /* 回放只来自同一条决策事件：request 元数据（含严格 request_facts）随对象
+       搬运，但绝不参与节点/边状态推导。 */
+    const replay = rebuild(result.trace || [], store.graph, result.request);
     replay.trace = Array.isArray(result.trace) ? result.trace : [];
     /* 回放对象带上请求正文：复制/导出等观察入口与普通试算保持同一字段。 */
     replay.text = replayText;
-    if (replayText) replay.request = { text: replayText };
+    if (replayText) {
+      replay.request = Object.assign({}, replay.request || {}, { text: replayText });
+    }
     applyTryRun(replay);
     app.kit.setLocked(true);
     app.booted = true;
@@ -1710,34 +1823,241 @@ async function bootLogReplay() {
     });
   } catch (error) {
     app.booted = true;
-    toast(tf('cv.snapshotLoadFail', { err: apiErrText(error) }), 'error');
+    toast(error.status === 404 ? t('cv.snapshotNotCached')
+      : tf('cv.snapshotLoadFail', { err: apiErrText(error) }), 'error');
   }
 }
 
-/* 数据库目录：providers / models / JEV 服务 / 时段。四个端点相互独立，任一失败
-   只让对应目录为空（不阻断画布加载）；新画布创建前必须 await 这个 Promise。 */
+/* ── token-factory 主 KEY 目录与模型来源 ────────────────────────────
+   一张画布只绑一个主 KEY。模型下拉来自该主 KEY 的 `/v1/models`
+   （后端代持管理凭据，浏览器只拿非密钥投影）。未绑定主 KEY、未配置
+   token-factory 或拉取失败时退回画布内嵌模型，画布编辑不受阻；启用/换绑的
+   权限校验由外围 fail closed（spec §7.2），控制台只负责应用时先检查 auto。 */
+
+/* token-factory 的模型目录（tokenUnion）是画布唯一的新模型来源：
+   每次落地都同步物化选项，检查器提交 target 模型时据此补运行快照。 */
+function syncTokenUnion(models, failures) {
+  const catalog = app.catalog;
+  if (!catalog) return;
+  catalog.tokenUnion = Array.isArray(models) ? models : [];
+  catalog.tokenFailures = Array.isArray(failures) ? failures : [];
+  catalog.modelOptions = buildTokenCatalogOptions(catalog);
+}
+
+async function loadTokenCatalog() {
+  if (!app.catalog) return;
+  try {
+    const data = await fetchTokens();
+    app.catalog.tokens = data.tokens || [];
+    app.catalog.tokenFactoryBaseUrl = data.baseUrl || '';
+    app.catalog.tokenFactoryConfigured = data.configured !== false;
+    app.catalog.tokenFactoryError = '';
+  } catch (error) {
+    app.catalog.tokens = [];
+    app.catalog.tokenFactoryBaseUrl = '';
+    app.catalog.tokenFactoryError = apiErrText(error);
+  }
+}
+
+/* 模型刷新序号：并发刷新只允许最后一次结果落地（切图/换绑/撤销竞态）。 */
+let tokenModelsSeq = 0;
+
+/* 按画布绑定的主 KEY 刷新可用模型；force = 绕过服务端 30 秒模型缓存，
+   keepOnFailure = 失败时沿用上一次成功列表（不阻断编辑）。
+   app.catalog.tokenUnion 是模型下拉的令牌来源。 */
+async function refreshTokenModels(options) {
+  const opts = options || {};
+  const force = opts.force === true;
+  const keepOnFailure = opts.keepOnFailure === true;
+  const catalog = app.catalog;
+  if (!catalog) return;
+  const seq = ++tokenModelsSeq;
+  const rootTokenId = boundRootTokenId();
+  if (force) {
+    catalog.modelRefreshPending = true;
+    setModelRefreshPending(true);
+  }
+  const settle = () => {
+    if (seq !== tokenModelsSeq) return;
+    /* 无论成功/失败都结束 pending；被更新的刷新取代时由最新一次负责收起。 */
+    catalog.modelRefreshPending = false;
+    setModelRefreshPending(false);
+    catalog.tokenUnionRootTokenId = rootTokenId;
+    renderModelNotice();
+    if (app.booted && store.tree && !inspectorEditing()) renderInspector();
+  };
+  const keepPrevious = () => keepOnFailure &&
+    catalog.tokenUnionRootTokenId === rootTokenId &&
+    Array.isArray(catalog.tokenUnion) && catalog.tokenUnion.length > 0;
+  const recordFailure = failures => {
+    if (keepPrevious()) {
+      catalog.tokenFailures = failures;
+      catalog.tokenFailuresStale = true;
+      return;
+    }
+    syncTokenUnion([], failures);
+    catalog.tokenFailuresStale = false;
+  };
+  /* 未配置 token-factory / 未绑定主 KEY：没有模型来源，只保留当前值。 */
+  if (catalog.tokenFactoryConfigured === false || !rootTokenId) {
+    syncTokenUnion([], []);
+    catalog.tokenFailuresStale = false;
+    settle();
+    return;
+  }
+  try {
+    const payload = await fetchTokenModels([rootTokenId], 'openai', { refresh: force });
+    if (seq !== tokenModelsSeq) return;
+    const source = rootModelSource(payload);
+    if (!source.ok) {
+      recordFailure(source.failures || [{
+        token_id: rootTokenId, code: 'root_token_' + source.reason, message: ''
+      }]);
+    } else {
+      syncTokenUnion(source.models, []);
+      catalog.tokenFailuresStale = false;
+    }
+  } catch (error) {
+    if (seq !== tokenModelsSeq) return;
+    recordFailure([{
+      token_id: rootTokenId, code: 'token_models_unavailable',
+      message: apiErrText(error)
+    }]);
+  }
+  settle();
+}
+
+/* 草稿换了绑定的主 KEY（打开其它画布 / 导入 / 撤销）：模型来源跟着换。
+   tokenUnionRootTokenId 是「当前下拉属于哪个 root」；目录尚未加载时跳过。 */
+function syncTokenModelsWithTree() {
+  const catalog = app.catalog;
+  if (!catalog || store.tree == null || catalog.tokenUnionRootTokenId == null) return;
+  if (catalog.tokenUnionRootTokenId === boundRootTokenId()) return;
+  refreshTokenModels({ force: true });
+}
+
+/* 主 KEY 换绑：下拉直选一个令牌 id，或选末项 MANUAL_ROOT_OPTION 打开令牌弹层
+   手工输入（目录缺失 / 跨实例导入 / spec §8.1 降级）。
+   流程不变：拉目录 → 先拉该 root 的模型 → 校验 auto → 确认清空 → 一次 change 写回。
+   返回 true = 已写回草稿，false = 用户取消或就地失败（检查器据此把下拉退回现值）；
+   目录/装配层面的硬错误继续抛出，由检查器显示在表单里。 */
+async function openRootTokenPickerFlow(requested) {
+  await loadTokenCatalog();
+  const catalog = app.catalog || {};
+  const mode = rootPickerMode(catalog);
+  if (mode.error) {
+    throw new Error(tf('cv.root.unavailable', { err: mode.error }));
+  }
+  let selected = requested;
+  if (selected === MANUAL_ROOT_OPTION) {
+    const { openRootTokenPicker: open } = await import('../token-picker.js');
+    selected = await open({ tokens: catalog.tokens || [], selected: boundRootTokenId() });
+    if (!selected) return false;
+  }
+  /* 下拉的 option.value 永远是字符串：先归一成正整数再交给画布的硬校验。 */
+  const requestedId = Number(selected);
+  if (!Number.isInteger(requestedId) || requestedId <= 0) return false;
+  const rootTokenId = RTGraph.normalizeRootTokenId(requestedId);
+  if (rootTokenId === boundRootTokenId()) return false;
+  const counts = countClearedModels(store.tree);
+  const total = counts.targets + counts.runtime;
+  if (mode.degraded) {
+    /* 未配置 token-factory：无法校验模型/auto，只能绑定（spec §8.1 降级边界）。 */
+    const confirmed = window.confirm(tf('cv.root.clearConfirm', {
+      models: total, id: rootTokenId, loaded: 0
+    }));
+    if (!confirmed) return false;
+    if (app.change('root-token', tree => applyRootToken(tree, rootTokenId)) === false) return false;
+    syncTokenUnion([], []);
+    catalog.tokenUnionRootTokenId = rootTokenId;
+    renderModelNotice();
+    /* 主 KEY 已写回草稿：强制重绘，别被「保护未提交输入」的守卫拦下，
+       否则下拉会停在 __manual__ 而草稿已经换了 root。 */
+    renderInspector(true);
+    return true;
+  }
+  let payload;
+  try {
+    payload = await fetchTokenModels([rootTokenId], 'openai', { refresh: true });
+  } catch (error) {
+    toast(tf('cv.root.fetchFailed', { detail: apiErrText(error) }), 'error');
+    return false;
+  }
+  const source = rootModelSource(payload);
+  if (!source.ok) {
+    if (source.reason === 'failures') {
+      const detail = source.failures.map(item => '#' + item.token_id + ' ' + item.code).join(', ');
+      toast(tf('cv.root.fetchFailed', { detail: detail }), 'error');
+    } else {
+      toast(tf('cv.root.noAuto', { id: rootTokenId }), 'error');
+    }
+    return false;
+  }
+  let provider;
+  try {
+    provider = tokenFactoryProvider(
+      catalog.providers || [], catalog.tokenFactoryBaseUrl);
+  } catch (error) {
+    if (error && error.code === 'token_factory_provider_ambiguous') {
+      throw new Error(t('cv.root.providerAmbiguous'));
+    }
+    throw error;
+  }
+  if (!provider) throw new Error(t('cv.root.providerMissing'));
+  const confirmed = window.confirm(tf('cv.root.clearConfirm', {
+    models: total, id: rootTokenId, loaded: source.models.length
+  }));
+  if (!confirmed) return false;
+  if (app.change('root-token', tree => applyRootToken(tree, rootTokenId)) === false) return false;
+  syncTokenUnion(source.models, []);
+  catalog.tokenUnionRootTokenId = rootTokenId;
+  renderModelNotice();
+  /* 主 KEY 已写回草稿：强制重绘，别被「保护未提交输入」的守卫拦下，
+     否则下拉会停在 __manual__ 而草稿已经换了 root。 */
+  renderInspector(true);
+  return true;
+}
+
+/* 只读目录：providers / JEV 服务 / 时段。三个端点相互独立，任一失败只让对应
+   目录为空（不阻断画布加载）；新画布创建前必须 await 这个 Promise。
+   JSON 目录没有模型：画布模型的唯一来源是绑定主 KEY 的 token-factory 目录
+   （后台拉取到 app.catalog.tokenUnion/modelOptions），以及当前树的内嵌快照。 */
 async function loadCatalog() {
-  const [providers, models, services, periods] = await Promise.all([
+  const [providers, services, periods] = await Promise.all([
     api.get('/admin/providers').then(result => result.providers || []).catch(() => []),
-    api.get('/admin/models').then(result => result.models || []).catch(() => []),
     api.get('/admin/jev').then(result => result.services || []).catch(() => []),
     api.get('/admin/time-periods').then(result => result.periods || []).catch(() => [])
   ]);
   app.catalog = {
     providers: Array.isArray(providers) ? providers : [],
-    models: Array.isArray(models) ? models : [],
     services: Array.isArray(services) ? services : [],
-    periods: Array.isArray(periods) ? periods : []
+    periods: Array.isArray(periods) ? periods : [],
+    tokenFailuresStale: false,
+    modelRefreshPending: false,
+    /* token 模型物化选项（先空，refreshTokenModels 拉取后落地）；检查器与
+       embedRuntimeModel 消费它，空数组时回退画布内嵌模型。 */
+    modelOptions: [],
+    /* token-factory 主 KEY 目录（画布绑定的唯一模型来源）；失败只降级不阻断。 */
+    tokens: [],
+    tokenFactoryBaseUrl: '',
+    tokenFactoryConfigured: null,
+    tokenFactoryError: '',
+    /* 绑定的主 KEY 可用模型与拉取失败；tokenUnionRootTokenId = 当前下拉属于哪个 root
+       （null = 目录尚未加载，0 = 未绑定）。 */
+    tokenUnion: [],
+    tokenFailures: [],
+    tokenUnionRootTokenId: null
   };
-  app.models = app.catalog.models;
   app.periods = app.catalog.periods
     .map(period => (period && period.name) || '')
     .filter(Boolean);
+  /* 后台拉取：不阻塞只读目录与首屏渲染。令牌目录同样后台加载。 */
+  loadTokenCatalog().then(() => refreshTokenModels());
   return app.catalog;
 }
 
-/* boot 兜底 / 新建：创建新画布必须等数据库目录就绪；目录为空或缺少 provider 时
-   controller.newDraftTree() 抛明确错误，这里提示并把画布留在「无草稿」状态。 */
+/* boot 兜底 / 新建：创建新画布等只读目录就绪以取 JSON 时段（失败则空草稿时段为空）；
+   controller.newDraftTree() 造空草稿不再依赖模型目录。 */
 async function loadDraftTree() {
   try {
     await app.catalogReady;
@@ -1752,6 +2072,7 @@ async function loadDraftTree() {
 }
 
 async function boot() {
+  initHelp();
   createKit();
   if (isLogReplay()) return bootLogReplay();
   bindEvents();
@@ -1763,10 +2084,17 @@ async function boot() {
     controller.trees = treeResult.trees || [];
     controller.snapshotRevision = treeResult.snapshot_revision || '';
     renderTreeSelect();
-    /* 多图生命周期：启动优先打开默认图（公开 /v1 使用的图），没有默认图时退回
-       列表第一张。不能用「第一张 enabled 图」推导 —— 有多张启用图时顺序不代表
-       默认关系，而且第一张启用的图未必是默认图。 */
-    const preferred = controller.trees.find(tree => tree.default) || controller.trees[0];
+    /* 路由参数：?request=<id> 已在更早分支进入只读回放；?tree=<id> 优先于默认图。
+       未知 id 回落到默认图并明确提示（不能静默打开别的组）。 */
+    let preferred = null;
+    if (TREE_PARAM) {
+      preferred = controller.trees.find(tree => tree && tree.id === TREE_PARAM) || null;
+      if (!preferred) toast(tf('cv.treeMissing', { id: TREE_PARAM }), 'warn');
+    }
+    /* 多图生命周期：没有 ?tree 时启动优先打开默认图（公开 /v1 使用的图），没有
+       默认图时退回列表第一张。不能用「第一张 enabled 图」推导 —— 有多张启用图时
+       顺序不代表默认关系，而且第一张启用的图未必是默认图。 */
+    if (!preferred) preferred = controller.trees.find(tree => tree && tree.default) || controller.trees[0];
     if (preferred) {
       const result = await api.get('/admin/trees/' + encodeURIComponent(preferred.id));
       const tree = result && result.tree;

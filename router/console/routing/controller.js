@@ -9,7 +9,9 @@
 import { api, apiErrText } from '../api.js';
 import { LANG, t, tf } from '../i18n.js';
 import * as RTGraph from './graph.js';
-import { createRuntime } from './runtime.js';
+import * as RTDocument from './document.js';
+import * as RTSchema from './runtime-schema.js';
+import { clone } from './runtime-schema.js';
 
 function serverIssues(error) {
   const detail = error && error.detail;
@@ -53,17 +55,20 @@ function newTreeId() {
 function normaliseTree(raw) {
   const source = raw || {};
   /* API envelope 的坐标在顶层 canvas：先分发回内部 node.position 再做布局补位。 */
-  const tree = RTGraph.dispatchCanvas(RTGraph.clone(source));
+  const tree = RTGraph.dispatchCanvas(clone(source));
   delete tree.canvas;
   /* 运行配置在内部树里统一成嵌套 runtime：Python tree_to_dict 的四字段是扁平的，
      先投影成契约形状再剔除顶层键。 */
-  const runtime = RTGraph.runtimeDocumentView(source);
+  const runtime = RTSchema.runtimeDocumentView(source);
   if (!runtime) throw new Error('tree envelope is missing the four runtime fields');
-  RTGraph.RUNTIME_FIELDS.forEach(field => { delete tree[field]; });
+  RTSchema.RUNTIME_FIELDS.forEach(field => { delete tree[field]; });
   tree.runtime = runtime;
-  /* v4 envelope：部门规范化（重复/空部门/控制字符在这里就拒绝），并保留服务端
-     返回的 default（生命周期由启停端点维护，普通保存不写）。 */
-  tree.departments = RTGraph.normalizeDepartments(tree.departments);
+  /* v7 envelope：主 KEY 绑定规范化的唯一实现（与 tree.py 的校验逐字对齐），并
+     保留服务端返回的 default（生命周期由启停端点维护，普通保存不写）。 */
+  tree.root_token_id = RTGraph.normalizeRootTokenId(tree.root_token_id);
+  /* 决策组描述：可选非行为元数据（进 document_sha256，不进 tree_revision）。
+     旧服务端/旧文档没有该字段时按空串处理。 */
+  tree.description = typeof source.description === 'string' ? source.description : '';
   tree.default = source.default === true;
   tree.root = tree.root || { id: 'root', type: 'graph', nodes: [], edges: [] };
   if (!tree.name) tree.name = t('cv.default.name');
@@ -92,7 +97,7 @@ export class RoutingController {
        isInspectorEditing() -> boolean
        fitAfterReplace()
        renderTreeSelect()
-       getCatalog() -> {providers, models, services, periods}    */
+       getCatalog() -> {providers, services, periods, modelOptions}    */
   constructor(options) {
     const opts = options || {};
     this.store = opts.store;
@@ -112,8 +117,8 @@ export class RoutingController {
     if (!tree) return;
     const list = this.trees || [];
     const index = list.findIndex(item => item && item.id === tree.id);
-    if (index >= 0) list[index] = RTGraph.clone(tree);
-    else list.push(RTGraph.clone(tree));
+    if (index >= 0) list[index] = clone(tree);
+    else list.push(clone(tree));
     this.trees = list;
   }
 
@@ -135,24 +140,17 @@ export class RoutingController {
   }
 
   /* 新建与启动兜底共用：前端 UUID 切片 id，保存时 POST 成新组。
-     新画布的初始运行快照必须从当前数据库目录（createRuntime）生成；目录为空或
-     缺少 provider 时抛明确错误，由 app.js 提示并阻止新建（不再造空 runtime）。 */
+     新建即空草稿（spec §6.2）：start→target-1 无模型、空 backends、jev 为 null，
+     时段取全局 JSON 目录（目录未就绪时降级为空）——不再依赖模型目录，也不在
+     前端造 runtime；进画布后先绑主 KEY、再选模型，保存/启用仍由服务端校验。 */
   catalogNow() {
     return (this.hooks.getCatalog && this.hooks.getCatalog()) || null;
   }
 
   newDraftTree() {
     const catalog = this.catalogNow();
-    const models = catalog && Array.isArray(catalog.models) ? catalog.models : [];
-    if (!models.length) {
-      throw new Error(t('cv.toastCatalogEmpty'));
-    }
-    const services = catalog && Array.isArray(catalog.services) ? catalog.services : [];
-    const runtime = createRuntime(catalog, {
-      modelId: models[0].id,
-      jevId: services.length ? services[0].id : null
-    });
-    const tree = RTGraph.createMinimalTree(runtime.backends.models[0].id, runtime);
+    const periods = catalog && Array.isArray(catalog.periods) ? catalog.periods : [];
+    const tree = RTDocument.createBlankTree(periods);
     tree.id = newTreeId();
     tree.name = t('cv.default.name');
     return tree;
@@ -180,17 +178,20 @@ export class RoutingController {
     tree.id = savedTree.id || this.treeId;
     tree.enabled = !!savedTree.enabled;
     tree.default = !!savedTree.default;
-    tree.departments = RTGraph.normalizeDepartments(savedTree.departments);
+    tree.root_token_id = RTGraph.normalizeRootTokenId(savedTree.root_token_id);
+    /* 服务端回包始终带 description（契约），旧服务端缺省时保留本地值。 */
+    if (typeof savedTree.description === 'string') tree.description = savedTree.description;
+    else if (typeof tree.description !== 'string') tree.description = '';
     tree.tree_revision = savedTree.tree_revision || '';
     tree.updated_at = savedTree.updated_at || '';
     tree.document_sha256 = savedTree.document_sha256 || '';
     /* 服务端回包的完整运行快照就是新基线：不同步回当前草稿的话，
        保存后的草稿会立刻被判成 behavior dirty。 */
-    tree.runtime = RTGraph.runtimeDocumentView(savedTree);
+    tree.runtime = RTSchema.runtimeDocumentView(savedTree);
     this.treeId = tree.id;
     /* 回包是保存基线：坐标同样在顶层 canvas，先分发回内部 position 再入基线，
        否则 clean 草稿会被判成 layout dirty。 */
-    this.store.markSaved(RTGraph.dispatchCanvas(RTGraph.clone(savedTree)));
+    this.store.markSaved(RTGraph.dispatchCanvas(clone(savedTree)));
     this.snapshotRevision = result.snapshot_revision != null
       ? result.snapshot_revision
       : this.snapshotRevision;
@@ -199,32 +200,35 @@ export class RoutingController {
     return savedTree;
   }
 
-  /* 生命周期回包刷新当前草稿与保存基线（Task 8）：v4 的 enabled/default 不参与
+  /* 生命周期回包刷新当前草稿与保存基线：enabled/default 不参与
      behavior canonical，启停/设默认也不会改变 tree_revision；它们只改写目标文档
      字节，因此 document_sha256 与 updated_at 会变。不同步回保存基线，下一次
      普通保存会拿旧 base_document_sha256 被 409 graph_conflict 拒绝。
      多图语义必须逐字段取服务端值：第一张启用图自动默认，之后启用的图是
      enabled && !default —— 绝不能写 `default = enabled`。
 
-     departments 例外（Task 9）：启停端点从不修改部门，服务端回包里的 departments
-     只是「上一次保存的基线」。草稿有未保存的部门编辑时（dirtyKind !== 'clean'）
-     把它同步回草稿会静默丢弃用户的部门输入。因此这里只在草稿干净时同步
-     departments；脏草稿保留本地编辑，saved 基线也保持原值，下一次保存会带着
-     本地部门一起提交（enable/setDefault 已经先保存脏草稿，走到这里时通常是 clean）。 */
+     root_token_id 例外：启停端点从不修改主 KEY 绑定，服务端回包里的 root_token_id
+     只是「上一次保存的基线」。草稿有未保存的换绑编辑时（dirtyKind !== 'clean'）
+     把它同步回草稿会静默丢弃用户的选择。因此这里只在草稿干净时同步
+     root_token_id；脏草稿保留本地编辑，saved 基线也保持原值，下一次保存会带着
+     本地绑定一起提交（enable/setDefault 已经先保存脏草稿，走到这里时通常是 clean）。 */
   syncLifecycleBaseline(updated) {
     const tree = this.store.tree;
     if (!tree || !updated) return;
-    const keepDirtyDepartments = this.store.dirtyKind !== 'clean';
+    const keepLocalMetadata = this.store.dirtyKind !== 'clean';
     for (const field of ['enabled', 'default', 'tree_revision', 'updated_at',
-      'document_sha256', 'departments']) {
-      if (field === 'departments' && keepDirtyDepartments) continue;
+      'document_sha256', 'root_token_id', 'description']) {
+      /* 启停端点从不修改主 KEY 绑定/描述：脏草稿保留本地编辑，避免静默丢输入。 */
+      if ((field === 'root_token_id' || field === 'description') && keepLocalMetadata) continue;
       const value = field === 'enabled' || field === 'default'
         ? updated[field] === true
-        : field === 'departments'
-          ? RTGraph.normalizeDepartments(updated.departments)
-          : (updated[field] || '');
-      tree[field] = RTGraph.clone(value);
-      if (this.store.saved) this.store.saved[field] = RTGraph.clone(value);
+        : field === 'root_token_id'
+          ? RTGraph.normalizeRootTokenId(updated.root_token_id)
+          : field === 'description'
+            ? (typeof updated.description === 'string' ? updated.description : '')
+            : (updated[field] || '');
+      tree[field] = clone(value);
+      if (this.store.saved) this.store.saved[field] = clone(value);
     }
   }
 
@@ -234,7 +238,7 @@ export class RoutingController {
     if (!store.tree || store.saving || store.tryRunning) return false;
     /* 保存前本地硬校验运行配置：四字段缺失/非法一律拒绝（服务端同样 422），
        不再发送 runtime:null 让服务端从数据库补齐。 */
-    const runtimeIssues = RTGraph.validateRuntime(store.tree)
+    const runtimeIssues = RTSchema.validateRuntime(store.tree)
       .filter(issue => issue.level !== 'hint');
     if (runtimeIssues.length) {
       this.hooks.setIssues(this.mergeIssues(runtimeIssues));
@@ -251,15 +255,16 @@ export class RoutingController {
     const isNew = !store.saved;
     /* 线上 payload 与文件文档同一格式：坐标在顶层 canvas，节点对象不带 position；
        自包含运行配置按四字段无条件平铺（jev 可为 null，但字段恒在）。 */
-    const payload = RTGraph.collectCanvas(RTGraph.clone({
+    const payload = RTGraph.collectCanvas(clone({
       id: this.treeId,
       name: String(store.tree.name == null ? '' : store.tree.name).trim(),
-      departments: RTGraph.normalizeDepartments(store.tree.departments),
+      description: String(store.tree.description == null ? '' : store.tree.description),
+      root_token_id: RTGraph.normalizeRootTokenId(store.tree.root_token_id),
       timezone: store.tree.timezone || 'Asia/Shanghai',
-      sticky: RTGraph.clone(store.tree.sticky || { enabled: false, ttl_seconds: 1800 }),
+      sticky: clone(store.tree.sticky || { enabled: false, ttl_seconds: 1800 }),
       root: store.tree.root,
     }));
-    Object.assign(payload, RTGraph.runtimeDocumentView(store.tree));
+    Object.assign(payload, RTSchema.runtimeDocumentView(store.tree));
     if (!isNew) payload.base_document_sha256 = store.saved.document_sha256 || '';
     try {
       const result = isNew
@@ -344,7 +349,7 @@ export class RoutingController {
       const result = await api.post('/admin/trees/' + encodeURIComponent(this.treeId) + '/' + action);
       if (store.tree !== targetTree || this.treeId !== targetId) return false;
       if (result && Array.isArray(result.trees)) this.trees = result.trees;
-      /* v4：启停只维护目标图的 enabled/default（多图不互斥，第一张启用图自动
+      /* 启停只维护目标图的 enabled/default（多图不互斥，第一张启用图自动
          默认）。生命周期以服务端回包为准 —— 后续启用的图是 enabled && !default，
          写 `default = enabled` 会让控制台把自己误标成默认图。 */
       const updated = (Array.isArray(result && result.trees) ? result.trees : [])
@@ -387,7 +392,7 @@ export class RoutingController {
     }
   }
 
-  /* 设为默认图（Task 8）：保存脏草稿 → POST /default → 用回包刷新完整 envelope。
+  /* 设为默认图：保存脏草稿 → POST /default → 用回包刷新完整 envelope。
      生命周期写改了文档字节，必须刷新保存基线，否则紧接着的普通保存会 409
      graph_conflict（brief 的真实浏览器场景会立即再保存一次）。 */
   async setDefault() {
@@ -481,12 +486,12 @@ export class RoutingController {
     const tree = this.store.tree;
     if (!tree) return false;
     try {
-      const text = RTGraph.serialize(tree);
+      const text = RTDocument.serialize(tree);
       const blob = new Blob([text], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = String(this.treeId || tree.id || 'tree') + '.sr-routing-graph-v4.json';
+      link.download = String(this.treeId || tree.id || 'tree') + '.sr-routing-graph-v7.json';
       link.rel = 'noopener';
       document.body.appendChild(link);
       link.click();
@@ -504,10 +509,11 @@ export class RoutingController {
     }
   }
 
-  /* 导入只接受 v4：先校验 kind/version（固定拒绝文案），再做结构校验；
-     任何失败都保留当前草稿，合法导入作为一次历史操作替换完整 envelope。 */
+  /* 导入只接受 v7：先校验 kind/version（固定拒绝文案，v5/v6 文档在这里被拒），
+     再做结构校验；任何失败都保留当前草稿，合法导入作为一次历史操作替换完整
+     envelope。 */
   applyImport(text) {
-    const result = RTGraph.parseImport(text);
+    const result = RTDocument.parseImport(text);
     if (!result) {
       this.restoreDraftIssues();
       this.hooks.toast(tf('cv.toastImportRejected', { err: 'invalid import' }), 'error');
@@ -534,11 +540,14 @@ export class RoutingController {
     this.loadSeq += 1;
     if (this.hooks.change('behavior', tree => {
       tree.name = result.tree.name;
-      tree.departments = RTGraph.clone(result.tree.departments);
+      /* 描述随导入文档整体替换（旧文档缺省 description 时解析结果为空串）。 */
+      tree.description = typeof result.tree.description === 'string'
+        ? result.tree.description : tree.description;
+      tree.root_token_id = clone(result.tree.root_token_id);
       tree.timezone = result.tree.timezone;
-      tree.sticky = RTGraph.clone(result.tree.sticky);
-      tree.root = RTGraph.clone(result.tree.root);
-      tree.runtime = RTGraph.clone(result.tree.runtime);
+      tree.sticky = clone(result.tree.sticky);
+      tree.root = clone(result.tree.root);
+      tree.runtime = clone(result.tree.runtime);
     }) === false) return false;
     this.hooks.fitAfterReplace();
     this.hooks.toast(t('cv.toastImported'));

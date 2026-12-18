@@ -1,25 +1,31 @@
-/* RoutePilot 控制台 QA · 模型测试对话页（计划 Task 4–8）
+/* RoutePilot 控制台 QA · 模型测试对话页（test.html，计划 Task 4–8 回移）
    ------------------------------------------------------------------
    本文件只注册用例，不启动服务，也不持有页面状态：真实 router、浏览器、
    mock 上游与 teardown 全部由 ../console_qa.mjs 提供（同一进程内顺序执行）。
+
+   9b 合并说明：开源基线的测试对话长在 index.html（当时的首页）；9a 把首页交
+   还给企业 Overview，测试对话独立成 test.html。本文件回移开源的全部测试对话
+   用例（安全渲染 / Auto 状态行壳 / viewer 锁定 / 附件预检与直读 / 流式与
+   中止 / 多模态 wire / 重试与重新生成 / 复制 / New Chat 清场 / 截图），并把
+   导航与壳断言适配到新结构：test.html + 企业侧栏（.side-item.on 高亮「测试」），
+   状态行为「Auto · 智能路由 · <默认图名>」。
+
    覆盖：
    * Task 4 安全渲染：Markdown → DOM、恶意 HTML/活动 URL 不执行、
      图片/音频/视频/文件分派、未知 part 折叠、safeMediaUrl 白名单、
      复制链整链失败写进 Copy 按钮标签；
-   * Task 5 首页壳：Test 导航、Auto 状态行（不提供模型选择）、390/800/1440
+   * Task 5 壳：Test 侧栏导航、Auto 状态行（不提供模型选择）、390/800/1440
      首屏适配、viewer 锁定输入区；
    * Task 6 附件：五类文件 chip 与移除、拖拽/粘贴、空文本 + 附件启用 Send、
      文本文件免 Data URL 转换、预估超限先于读取就地拒绝、单文件失败内联；
    * Task 7 流式（具名）：auto stream / multi-turn text / stop / incomplete eof /
-     new generation race（代次守卫回归）/ provider stream error；附件 wire、
-     多模态 part、Retry、New Chat 清场仍由 v1 用例覆盖，Task 8 具名收编；
+     new generation race（代次守卫回归）/ provider stream error；
    * Task 8（具名）：message-level media / content media / attachment wire /
      exact oversize request / retry / regenerate / copy / new chat clears
-     media；另有首页截图（仅在 QA_SCREENSHOTS=1 时执行）。
+     media；另有测试页截图（仅在 QA_SCREENSHOTS=1 时执行）。
    入口：`QA_ONLY="test chat" node scripts/console_qa/testchat.mjs`；
          全量：`node scripts/console_qa.mjs`（已在该文件 main() 中注册）。
    ------------------------------------------------------------------ */
-
 import assert from 'node:assert/strict';
 import {
   expectHttpStatusError,
@@ -34,7 +40,7 @@ import {
 } from '../console_qa.mjs';
 
 test('test chat renderer supports markdown and blocks active content', async () => {
-  await page.goto(routerBase + '/console/index.html');
+  await page.goto(routerBase + '/console/test.html');
   /* 计划 Task 4 Step 1 的唯一综合用例（合并 v1 的两条 renderer 用例）：一次
      renderParts 渲染 Markdown 全部块级/行内元素、http + javascript: 两种链接、
      图片/音频/视频/文件/未知五类 part，并注入字面 <script> 与 javascript:
@@ -208,7 +214,7 @@ test('test chat renderer supports markdown and blocks active content', async () 
    data: 仅类型匹配（file 额外放行任意 data: 下载），javascript: 一律拒绝；
    http(s)/blob 的分派路径由上面的综合用例以 data: 源 + 断言覆盖。 */
 test('test chat renderer safeMediaUrl whitelist matrix', async () => {
-  await page.goto(routerBase + '/console/index.html');
+  await page.goto(routerBase + '/console/test.html');
   const urls = await page.evaluate(async () => {
     const { safeMediaUrl } = await import('/console/chat/render.js');
     return [
@@ -230,26 +236,28 @@ test('test chat renderer safeMediaUrl whitelist matrix', async () => {
   ]);
 });
 
-/* 计划 Task 5（修订）：首页壳。页面只保留 Auto，不提供模型选择（2026-11-23
-   决策）；390/800/1440 三档「首屏装下底栏且整页不滚动」的布局回归也在这里。 */
+/* 计划 Task 5（修订）+ 9b 适配：test.html 壳。页面只保留 Auto，不提供模型
+   选择（2026-11-23 决策）；390/800/1440 三档「首屏装下底栏」的布局回归也在这里
+   （企业壳下侧栏在左、页头在上，断言以真实布局为准）。 */
 async function openShellPage(waitMarker, waitState) {
   /* 壳用例都以 zh 断言文案：导航前先把 router_lang 种进 localStorage；
-     about:blank 没有同源 storage，先拿一次页面建立 origin。 */
+     about:blank 没有同源 storage，先拿一次页面建立 origin。
+     9b：测试对话在 test.html（首页已交还给企业 Overview）。 */
   if (!page.url().startsWith(routerBase)) {
-    await page.goto(routerBase + '/console/index.html');
+    await page.goto(routerBase + '/console/test.html');
   }
   await page.evaluate(() => localStorage.setItem('router_lang', 'zh'));
-  await page.goto(routerBase + '/console/index.html');
+  await page.goto(routerBase + '/console/test.html');
   /* boot 填充 Auto 状态行之前 #testStatus 是空节点：等它非空即证明模块跑过。 */
   await page.waitForSelector(waitMarker || '#testStatus:not(:empty)', {
     state: waitState || 'visible', timeout: 15000,
   });
 }
 
-test('test home replaces overview with an auto-only status line', async () => {
+test('test chat home shows an auto-only status line and fits three viewports', async () => {
   await openShellPage();
   assert.equal(await page.locator('body').getAttribute('data-page'), 'test');
-  assert.equal(await page.locator('.top nav a.on').textContent(), '测试');
+  assert.equal(await page.locator('.side-item.on .si-label').textContent(), '测试');
   /* 模型选择器与空目录入口都已移除：页面只走 Auto。 */
   assert.equal(await page.locator('#testModel').count(), 0,
     'the model selector must be gone');
@@ -540,12 +548,13 @@ test('test chat attachments read failure shows a per-file inline error', async (
    mock 触发词见 console_qa.mjs 的 mock /v1/chat/completions 分支。 */
 async function openTestPage() {
   /* 对话用例都以 zh 断言文案：导航前先把 router_lang 种进 localStorage
-     （与壳用例 openShellPage 同一策略；about:blank 先拿一次页面建立 origin）。 */
+     （与壳用例 openShellPage 同一策略；about:blank 先拿一次页面建立 origin）。
+     9b：测试对话在 test.html（开源基线长在 index.html，已不适配新首页）。 */
   if (!page.url().startsWith(routerBase)) {
-    await page.goto(routerBase + '/console/index.html');
+    await page.goto(routerBase + '/console/test.html');
   }
   await page.evaluate(() => localStorage.setItem('router_lang', 'zh'));
-  await page.goto(routerBase + '/console/index.html');
+  await page.goto(routerBase + '/console/test.html');
   await page.waitForFunction(() =>
     document.getElementById('testStatus').textContent.includes('智能路由'));
 }

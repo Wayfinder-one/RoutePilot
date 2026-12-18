@@ -1,36 +1,44 @@
 """Peripheral client for the decision kernel's internal APIs.
 
-Only the peripheral owns user credentials and SQLite; the core owns the graph
-JSON and every routing decision (global constraints 1-3).  This module is the
-single HTTP boundary between them:
+Only the peripheral owns the Provider credentials (the service keeps no
+database); the core owns the graph JSON and every routing decision.  This module
+is the single HTTP boundary between them:
 
 * ``decide`` posts one decision request to ``POST /internal/v1/route-decision``
-  with the trusted department percent-encoded (the kernel decodes that header
-  strictly).  The kernel never reads an ``Authorization`` header, so this client
-  never sends one: the peripheral authenticates the user and resolves the
-  provider credential for the execution it performs itself.
+  with the trusted token id/name percent-encoded (the kernel decodes those
+  headers strictly).  The token id selects the graph; the name is display
+  metadata for the decision event.  The kernel never reads an ``Authorization``
+  header, so this client never sends one: the management plane has no built-in
+  authentication (trusted internal network, auth at the ingress/cluster layer if
+  needed), and the peripheral only resolves the provider credential for the
+  execution it performs itself.
 * ``admin_json`` forwards one graph-management call under ``/internal/v1`` and
   returns the kernel status code and JSON body untouched; the peripheral proxy
   returns them verbatim (409 conflicts, 422 issue arrays, 503 ``graph_*`` codes).
-* ``list_graphs`` reads the current documents for catalog impact scans;
-  ``replace_graph_batch`` writes one conditional multi-graph batch.  Both parse
-  the kernel contract at this boundary so no other module handles raw kernel
-  JSON, and both serialize/deserialize ``RoutingTree`` here: the repository, the
+  It also serves the token-identity bound-root read (``GET /trees``) and the
+  whole managed-JEV catalog surface (``/jev-services*``), which the peripheral
+  proxies verbatim.
+* The open-source catalog batch surface is preserved for Model/Provider impact
+  confirmation (spec §4.3.3): ``list_graphs`` reads the current documents for
+  impact scans; ``replace_graph_batch`` writes one conditional multi-graph batch
+  through the kernel's ``POST /internal/v1/graph-batches``.  Both parse the
+  kernel contract at this boundary so no other module handles raw kernel JSON,
+  and both serialize/deserialize ``RoutingTree`` here: the repository, the
   catalog sync service and the API routes keep working with domain objects.
+  ``CoreBatchError.uncertain`` classifies every failure into "definitely not
+  committed" vs "kernel state unknown" so ``RemoteCatalogSyncService`` can
+  compensate instead of guessing.
 
 There are no retries and no local fallbacks: a failed kernel call is a failed
 peripheral call, and the caller decides how to expose it.
 """
 from __future__ import annotations
 
-import logging
 from urllib.parse import quote
 
 import httpx
 
 from router.routing.tree import RoutingTree, tree_from_dict, tree_to_dict
-
-logger = logging.getLogger(__name__)
 
 
 class CoreDecisionError(RuntimeError):
@@ -96,12 +104,6 @@ def _json_body(response: httpx.Response):
         return response.json()
     except ValueError:
         return {"detail": response.text}
-
-
-def _unavailable(exc: BaseException) -> CoreGraphError:
-    """Kernel unreachable/transport broken → the same 503 class as a 503 answer."""
-    return CoreGraphError(
-        503, {"detail": {"code": "core_unavailable", "message": str(exc)}})
 
 
 #: Transport failures raised before any byte of the request can reach the kernel:
@@ -171,25 +173,54 @@ class CoreClient:
         self.http = http
         self.timeout_seconds = timeout_seconds
 
-    async def decide(self, body, *, department: str = "",
-                     session_id: str = "", request_id: str = ""):
+    async def decide(self, text: str, requested_model: str, *,
+                     request_facts: dict[str, bool],
+                     token_id: int | None = None,
+                     token_name: str = "",
+                     session_id: str = "", request_id: str = "",
+                     exclude_models=None):
         """POST one decision request; return the non-secret decision contract.
+
+        ``text`` is the single latest user text the peripheral already extracted
+        and ``requested_model`` the request ``model`` fact; the message history
+        never crosses the boundary (design §4.1).  ``request_facts`` is the
+        complete, strict boolean fact vector the kernel requires (no defaults and
+        no partial objects): it crosses the boundary as a separate DTO member so
+        tool names, arguments, results and file paths never do.  The kernel
+        computes the one analysis input (windowed text) used by JEV, conditions
+        and both decision logs.
+
+        ``exclude_models`` is the one-shot set of logical model ids this process
+        already has an open breaker for (design §10.3.3): the kernel filters them
+        out of the candidate list without changing the graph.  It is sent as a
+        comma-separated header and never persisted.
 
         Raises ``CoreDecisionError`` for any non-200 answer (the kernel's 503
         ``no_active_tree``/``routing_error`` payloads are carried unchanged).
         """
         headers = {
-            "X-SR-Department": quote(department, safe=""),
+            "X-SR-Token-ID": str(token_id) if token_id else "",
+            "X-SR-Token-Name": quote(token_name, safe=""),
             "X-SR-Session-Id": session_id,
             "X-Request-ID": request_id,
+        }
+        if exclude_models:
+            headers["X-SR-Exclude-Models"] = ",".join(sorted(exclude_models))
+        json_body = {
+            "text": text,
+            "requested_model": requested_model,
+            "request_facts": request_facts,
         }
         try:
             response = await self.http.post(
                 self.base_url + "/internal/v1/route-decision",
-                json=body, headers=headers, timeout=self.timeout_seconds)
+                json=json_body,
+                headers=headers,
+                timeout=self.timeout_seconds,
+            )
         except httpx.HTTPError as exc:
             # Kernel unreachable is a 503 data-plane failure, never a 500: the
-            # standalone peripheral keeps the APISIX/route-decision error class.
+            # peripheral keeps the route-decision error class.
             raise CoreDecisionError(
                 503, {"error": {"message": "core_unavailable"}}) from exc
         payload = _json_body(response)
@@ -222,7 +253,11 @@ class CoreClient:
         try:
             status, body = await self.admin_json("GET", "/trees")
         except httpx.HTTPError as exc:
-            raise _unavailable(exc) from exc
+            # Kernel unreachable/transport broken → the same 503 class as a
+            # 503 ``core_unavailable`` answer.
+            raise CoreGraphError(
+                503, {"detail": {"code": "core_unavailable",
+                                 "message": str(exc)}}) from exc
         if status != 200:
             raise CoreGraphError(status, body)
         raw = body.get("trees") if isinstance(body, dict) else None
@@ -279,26 +314,6 @@ class CoreClient:
                     "message": (
                         "kernel graph-batch reply has no committed tree list"),
                 }}, uncertain=True)
-        return body
-
-    async def jev_test(self, payload: dict) -> dict:
-        """Ask the kernel to run one credentialed JEV connection test (I6).
-
-        ``payload`` carries only the **non-secret** catalog service description
-        and the probe text: the key never crosses this boundary because only the
-        kernel holds it (its own ``jev.api_key_env`` environment variable).  The
-        kernel status/body are preserved: 422 (invalid service values), 502 (JEV
-        failure) and 503 (kernel unavailable) reach the peripheral route, which
-        maps them onto its public contract.
-        """
-        try:
-            status, body = await self.admin_json("POST", "/jev-test", payload)
-        except httpx.HTTPError as exc:
-            raise _unavailable(exc) from exc
-        if status != 200:
-            raise CoreGraphError(status, body)
-        if not isinstance(body, dict):
-            raise CoreGraphError(502, {"detail": "kernel JEV test reply is not an object"})
         return body
 
     async def aclose(self) -> None:

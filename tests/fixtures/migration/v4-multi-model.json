@@ -1,0 +1,105 @@
+{
+  "kind": "sr-routing-graph",
+  "version": 7,
+  "name": "v4-multi-model",
+  "description": "Offline-migration input: a v7 routing graph that still carries multi-model targets (the legacy v4-era shape). scripts/migrate_graphs_v7_single_model.py collapses every multi-model target to one explicit model; the filename records the multi-model shape's origin, the document itself is v7.",
+  "enabled": true,
+  "default": false,
+  "timezone": "Asia/Shanghai",
+  "sticky": {
+    "enabled": false,
+    "ttl_seconds": 1800
+  },
+  "root": {
+    "id": "root",
+    "type": "graph",
+    "nodes": [
+      {
+        "id": "start",
+        "type": "start"
+      },
+      {
+        "id": "primary",
+        "type": "target",
+        "priority": 1,
+        "models": [
+          {
+            "model": "qwen3.8-27b"
+          },
+          {
+            "model": "deepseek-v4.1-flash"
+          }
+        ]
+      },
+      {
+        "id": "secondary",
+        "type": "target",
+        "priority": 2,
+        "models": [
+          {
+            "model": "qwen3.8-flash"
+          },
+          {
+            "model": "qwen3.8-27b"
+          }
+        ]
+      }
+    ],
+    "edges": [
+      {
+        "id": "e-start-primary",
+        "source": "start",
+        "source_port": "out",
+        "target": "primary",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-start-secondary",
+        "source": "start",
+        "source_port": "out",
+        "target": "secondary",
+        "target_port": "in_1",
+        "condition": null
+      }
+    ],
+    "error_fallback": "primary"
+  },
+  "backends": {
+    "providers": [
+      {
+        "name": "gateway",
+        "base_url": "http://gateway.example.invalid",
+        "key_env": "",
+        "reasoning_format": "openai",
+        "api_key": ""
+      }
+    ],
+    "models": [
+      {
+        "id": "qwen3.8-27b",
+        "upstream": "qwen3.8-27b",
+        "provider": "gateway",
+        "profile": {}
+      },
+      {
+        "id": "deepseek-v4.1-flash",
+        "upstream": "deepseek-v4.1-flash",
+        "provider": "gateway",
+        "profile": {}
+      },
+      {
+        "id": "qwen3.8-flash",
+        "upstream": "qwen3.8-flash",
+        "provider": "gateway",
+        "profile": {}
+      }
+    ]
+  },
+  "jev": null,
+  "jev_window": {
+    "input_tokens": 2048,
+    "context_tokens": 4096
+  },
+  "time_periods": []
+}

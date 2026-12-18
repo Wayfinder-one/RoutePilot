@@ -4,8 +4,7 @@ from dataclasses import dataclass
 from string import Formatter
 from urllib.parse import urlsplit
 
-DEFAULT_INSTRUCTIONS = "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。"
-DEFAULT_STATE_TEMPLATE = "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
+DEFAULT_STATE_TEMPLATE = "【待判断的用户请求】\n{request}"
 
 
 @dataclass(frozen=True)
@@ -14,7 +13,6 @@ class JevSettings:
     model: str
     api_key: str = ""
     timeout_seconds: float = 10.0
-    instructions: str = DEFAULT_INSTRUCTIONS
     state_template: str = DEFAULT_STATE_TEMPLATE
 
     def __post_init__(self):
@@ -38,8 +36,6 @@ class JevSettings:
         if not 0.1 <= timeout <= 120:
             raise ValueError("timeout_seconds must be in [0.1,120]")
         object.__setattr__(self, "timeout_seconds", timeout)
-        if not isinstance(self.instructions, str) or not self.instructions.strip():
-            raise ValueError("instructions must be nonempty")
         if not isinstance(self.state_template, str):
             raise ValueError("state_template must contain {request}")
         try:
@@ -54,6 +50,5 @@ class JevSettings:
             "base_url": self.base_url,
             "model": self.model,
             "timeout_seconds": self.timeout_seconds,
-            "instructions": self.instructions,
             "state_template": self.state_template,
         }

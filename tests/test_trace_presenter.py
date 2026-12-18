@@ -85,6 +85,7 @@ def test_present_record_labels_hydrated_and_live_rows():
         "id": "r1", "tree_id": "main", "selection_reason": "otherwise",
         "outcome_state": "completed", "upstream_status": 200,
         "routing_ms": 4.0, "total_ms": 12.0, "waves": 1,
+        "request_facts": {"has_tool_history": False},
     })
     assert hydrated["route_label"] == {"zh": "默认目标兜底", "en": "Default target fallback"}
     # 计算日志只展示路由决策成本：决策耗时 / 决策模型耗时 / 轮次。
@@ -94,16 +95,23 @@ def test_present_record_labels_hydrated_and_live_rows():
     assert [pair[0]["en"] for pair in hydrated["fields"]][:2] == [
         "Request ID", "Decision group"]
 
-    sticky = present_record({"outcome_state": "completed", "selection_reason": "sticky"})
+    sticky = present_record({
+        "outcome_state": "completed", "selection_reason": "sticky",
+        "request_facts": {"has_tool_history": False},
+    })
     assert sticky["route_label"] == {"zh": "会话粘性直达", "en": "Session affinity"}
 
     live = present_record({
         "outcome_state": "completed", "selection_reason": "error_fallback",
         "trace": [{"event": "final", "kind": "otherwise", "target_id": "safe"}],
+        "request_facts": {"has_tool_history": False},
     })
     assert live["route_label"] == {"zh": "默认目标兜底", "en": "Default target fallback"}
 
-    broken = present_record({"outcome_state": "routing_error"})
+    broken = present_record({
+        "outcome_state": "routing_error",
+        "request_facts": {"has_tool_history": False},
+    })
     assert broken["route_label"] == {"zh": "路由中止", "en": "Routing stopped"}
 
 
@@ -161,6 +169,19 @@ def test_present_trace_formats_noul_and_score_questions():
     }], has_time_period=False)[0]
     assert score["summary"]["zh"] == "complexity：value 0.7"
     assert score["facts"][0] == [{"zh": "值", "en": "Value"}, "0.7"]
+
+
+def test_selected_event_without_question_type_keeps_generic_shape():
+    # Agent 展示分支只认显式 question_type=agent：不带该字段的旧事件
+    # （selected + selected.* 端口）仍走通用分支，缺失的 p_top/margin 渲染为「—」。
+    presented = present_trace([{
+        "event": "question", "wave": 1, "node_id": "q",
+        "selected": "strong",
+        "ports": {"selected.strong": True, "selected.easy": False},
+    }], has_time_period=False)[0]
+    assert presented["summary"]["zh"] == "q：strong（p_top —，margin —）"
+    assert presented["summary"]["en"] == "q: strong (p_top —, margin —)"
+    assert presented["facts"][0] == [{"zh": "概率", "en": "Probabilities"}, "—"]
 
 
 def test_present_trace_formats_slot_comparison_and_boolean_passthrough():
@@ -309,7 +330,7 @@ def test_present_trace_formats_schedule_and_scheduled_values():
         "configured_models": ["qwen3-8b", "qwen3-32b"],
         "registered_models": ["qwen3-8b", "qwen3-32b"],
         "available_models": ["qwen3-8b"],
-        "unavailable": {"qwen3-32b": "breaker_open"},
+        "unavailable": {"qwen3-32b": "breaker_excluded"},
         "inflight": {"qwen3-8b": 1},
         "sticky": {"status": "miss", "preferred_model": "qwen3-8b"},
     }], has_time_period=False)[0]
@@ -328,4 +349,24 @@ def test_present_trace_formats_schedule_and_scheduled_values():
     assert scheduled["facts"] == [
         [{"zh": "模型", "en": "Model"}, "qwen3-8b"],
         [{"zh": "原因", "en": "Reason"}, "target"],
+    ]
+
+
+def test_present_trace_marks_sticky_final_as_direct_not_fallback():
+    presented = present_trace([{
+        "event": "final", "target_id": "power-target", "kind": "sticky",
+        "priority": 5, "candidates": [],
+    }], has_time_period=False)[0]
+    assert presented["phase"] == "sticky"
+    assert presented["label"] == {"zh": "会话粘性直达", "en": "Session affinity direct"}
+    assert presented["cell"] == {"zh": "直达", "en": "Direct"}
+    assert presented["summary"] == {
+        "zh": "复用首次目标 power-target；本次未执行图评估。",
+        "en": "Reusing the first target power-target; graph evaluation was skipped.",
+    }
+    assert presented["tone"] == "hit"
+    assert presented["facts"] == [
+        [{"zh": "目标", "en": "Target"}, "power-target"],
+        [{"zh": "图评估", "en": "Graph evaluation"},
+         {"zh": "未执行", "en": "Skipped"}],
     ]

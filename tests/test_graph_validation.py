@@ -1,5 +1,6 @@
 """Graph v4 校验器测试：结构码表（spec §5.2）+ 启用码表（spec §5.3）+ Task-1 冻结修正。"""
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -55,12 +56,26 @@ def edge_issue(raw, code):
 
 
 def with_targets(raw, *extra):
-    """追加若干 target 节点（priority 依次递增）。"""
+    """追加若干 target 节点（priority 依次递增）并从 start 连入，保证 v7 可达。"""
     base = len([node for node in raw["nodes"] if node["type"] == "target"])
     for index, node_id in enumerate(extra, start=1):
         raw["nodes"].append({
             "id": node_id, "type": "target", "priority": base + index, "models": [{"model": "fast", "reasoning": None}],
         })
+        raw["edges"].append({
+            "id": f"e-start-{node_id}", "source": "start", "source_port": "out",
+            "target": node_id, "target_port": "in_1", "condition": None,
+        })
+    return raw
+
+
+def with_condition(raw, node):
+    """追加一个 condition 节点并从 start 连入（v7 要求每个节点可达）。"""
+    raw["nodes"].append(node)
+    raw["edges"].append({
+        "id": f"e-start-{node['id']}", "source": "start", "source_port": "out",
+        "target": node["id"], "target_port": "in_1", "condition": None,
+    })
     return raw
 
 
@@ -114,14 +129,82 @@ def score_raw(criteria):
     return raw
 
 
+def condition_chain_raw(length):
+    """start → q1 → cond2 → q2 → cond3 → q3 …：condition 插在问题之间，不消耗链深。"""
+    raw = {
+        "id": "root", "type": "graph",
+        "nodes": [
+            {"id": "start", "type": "start"},
+            {"id": "sink", "type": "target", "priority": 1,
+             "models": [{"model": "fast", "reasoning": None}]},
+        ],
+        "edges": [],
+        "error_fallback": "sink",
+    }
+    for index in range(1, length + 1):
+        raw["nodes"].append({
+            "id": f"q{index}", "type": "question", "question_type": "noul",
+            "instructions": "是否复杂",
+        })
+        if index == 1:
+            raw["edges"].append({
+                "id": "e-start-q1", "source": "start", "source_port": "out",
+                "target": "q1", "target_port": "in_1", "condition": None,
+            })
+            continue
+        cond = f"cond{index}"
+        raw["nodes"].append({
+            "id": cond, "type": "condition", "source": "text",
+            "contains_any": ["抢修"],
+        })
+        raw["edges"].append({
+            "id": f"e-q{index - 1}-{cond}", "source": f"q{index - 1}",
+            "source_port": "yes", "target": cond, "target_port": "in_1",
+            "condition": {"op": "gt", "value": 0.5},
+        })
+        raw["edges"].append({
+            "id": f"e-{cond}-q{index}", "source": cond, "source_port": "out",
+            "target": f"q{index}", "target_port": "in_1", "condition": None,
+        })
+    return raw
+
+
+def document_with_condition_no_edges():
+    """其余节点都连通、只有一个 condition 浮空（v7 必须报 node_unreachable）。"""
+    raw = graph_dict()
+    raw["nodes"].append({
+        "id": "cond", "type": "condition", "source": "text", "contains_any": ["抢修"],
+    })
+    return raw
+
+
+def document_with_fallback_only_target():
+    """零入边 + error_fallback 指向唯一 target：v7 唯一豁免，必须无 unreachable。"""
+    return {
+        "id": "root", "type": "graph",
+        "nodes": [
+            {"id": "start", "type": "start"},
+            {"id": "safe", "type": "target", "priority": 1,
+             "models": [{"model": "fast", "reasoning": None}]},
+        ],
+        "edges": [],
+        "error_fallback": "safe",
+    }
+
+
 # ─────────────────────── brief-verbatim tests ───────────────────────
 
 
-def test_condition_can_activate_question_without_start_edge():
+def test_reachable_condition_can_activate_question():
+    """v7：condition 自身必须从 start 可达；可达后其下游 question 也合法可达。"""
     raw = tree_dict()
     root = raw["root"]
     root["nodes"].insert(1, {"id": "c", "type": "condition", "source": "text", "contains_any": ["抢修"]})
     root["edges"][0].update({"source": "c", "source_port": "out", "id": "e-c-q"})
+    root["edges"].insert(0, {
+        "id": "e-start-c", "source": "start", "source_port": "out",
+        "target": "c", "target_port": "in_1", "condition": None,
+    })
     assert validate_graph_structure(tree_from_dict(raw)) == []
 
 
@@ -210,14 +293,31 @@ def test_unknown_input_slot():
     assert codes(raw) == {"edge_port_missing"}
 
 
-def test_edge_into_start_or_condition_has_no_input_slot():
+def test_edge_into_start_has_no_input_slot():
     raw = graph_dict()
     raw["nodes"].append({"id": "c", "type": "condition", "source": "text", "contains_any": ["抢修"]})
     raw["edges"].append({
         "id": "e-c-start", "source": "c", "source_port": "out",
         "target": "start", "target_port": "in_1", "condition": None,
     })
-    assert codes(raw) == {"edge_port_missing"}  # start 没有输入槽位（无边成环）
+    # start 没有输入槽位（无边成环）；同时 v7 要求每个节点从 start 可达，
+    # 这里用浮空 condition 作边源，所以它自身另报 node_unreachable。
+    assert codes(raw) == {"edge_port_missing", "node_unreachable"}
+
+
+def test_edge_into_condition_is_legal_in_v7():
+    raw = graph_dict()
+    raw["nodes"].append({
+        "id": "cond-x", "type": "condition", "source": "text", "contains_any": ["命中"],
+    })
+    raw["edges"].append({
+        "id": "e-start-cond", "source": "start", "source_port": "out",
+        "target": "cond-x", "target_port": "in_1", "condition": None,
+    })
+    issues = validate_graph_structure(tree_from_dict(tree_dict(root=raw)))
+    assert not [i for i in issues if i.code in ("edge_port_missing",)]
+    # v7 的入边新形状必须完全干净：condition 有槽位、且已从 start 可达。
+    assert {issue.code for issue in issues} == set()
 
 
 def test_slot_conflict():
@@ -239,6 +339,7 @@ def test_cycle_between_question_and_gate():
     raw["nodes"].append({"id": "gate", "type": "logic", "operator": "and"})
     raw["edges"] = [
         {"id": "e-start-q", "source": "start", "source_port": "out", "target": "q", "target_port": "in_1", "condition": None},
+        {"id": "e-start-t2", "source": "start", "source_port": "out", "target": "t2", "target_port": "in_1", "condition": None},
         {"id": "e-q-safe", "source": "q", "source_port": "selected.easy", "target": "safe", "target_port": "in_1", "condition": None},
         {"id": "e-q-gate", "source": "q", "source_port": "prob.strong", "target": "gate", "target_port": "in_1", "condition": {"op": "gt", "value": 0.5}},
         {"id": "e-start-gate", "source": "start", "source_port": "out", "target": "gate", "target_port": "in_2", "condition": None},
@@ -304,6 +405,51 @@ def test_boolean_condition_must_be_null_or_is():
     assert codes(graph_dict()) == set()  # null 条件（= true）合法
 
 
+def agent_edge_raw(port="yes", condition=None):
+    """start → q-agent；agent 的 yes/no 布尔端口 → safe.in_2，用于 Agent 取反用例。"""
+    raw = graph_dict()
+    raw["nodes"].append({
+        "id": "q-agent", "type": "question", "question_type": "agent",
+    })
+    raw["edges"].append({
+        "id": "e-start-agent", "source": "start", "source_port": "out",
+        "target": "q-agent", "target_port": "in_1", "condition": None,
+    })
+    raw["edges"].append({
+        "id": f"e-agent-{port}", "source": "q-agent", "source_port": port,
+        "target": "safe", "target_port": "in_2", "condition": condition,
+    })
+    return raw
+
+
+def test_negated_agent_edge_is_rejected():
+    """Agent yes/no 输出边的 is false 取反 → agent_edge_condition_negated（R1 server guard）。"""
+    for port in ("yes", "no"):
+        raw = agent_edge_raw(port, {"op": "is", "value": False})
+        assert codes(raw) == {"agent_edge_condition_negated"}
+        issue = edge_issue(raw, "agent_edge_condition_negated")
+        assert issue.edge_id == f"e-agent-{port}"
+        assert issue.params["source"] == "q-agent"
+        assert issue.params["source_port"] == port
+        assert message(issue)["zh"] and message(issue)["en"]
+
+
+def test_agent_edge_without_negation_stays_valid():
+    assert codes(agent_edge_raw("yes", None)) == set()
+    assert codes(agent_edge_raw("no", {"op": "is", "value": True})) == set()
+
+
+def test_non_agent_boolean_negation_stays_valid():
+    """非 Agent 布尔源（condition 节点）的 is false 取反语义保持不变。"""
+    raw = graph_dict()
+    with_condition(raw, {"id": "cond", "type": "condition", "source": "text", "contains_any": ["抢修"]})
+    raw["edges"].append({
+        "id": "e-cond-safe", "source": "cond", "source_port": "out",
+        "target": "safe", "target_port": "in_2", "condition": {"op": "is", "value": False},
+    })
+    assert codes(raw) == set()
+
+
 def test_condition_issue_codes_are_machine_driven():
     """Issue 码由 conditions 的机器码决定：改文案不改码，三个码都可达。"""
     from router.routing.graph.conditions import ConditionProblem
@@ -318,6 +464,7 @@ def test_condition_issue_codes_are_machine_driven():
         "numeric_threshold_out_of_range": "numeric_edge_condition_invalid",
         "boolean_operator_invalid": "boolean_edge_condition_invalid",
         "boolean_value_invalid": "boolean_edge_condition_invalid",
+        "agent_boolean_negated": "agent_edge_condition_negated",
     }
     for code, issue_code in mapping.items():
         # 同一个机器码配任意改写过的文案 → 同一个 Issue 码。
@@ -327,6 +474,7 @@ def test_condition_issue_codes_are_machine_driven():
         "numeric_edge_condition_missing",
         "numeric_edge_condition_invalid",
         "boolean_edge_condition_invalid",
+        "agent_edge_condition_negated",
     }
     # 三个 Issue 码都能由真实非法图产生。
     assert codes(numeric_edge_raw(None)) == {"numeric_edge_condition_missing"}
@@ -348,7 +496,11 @@ def test_gate_slot_counts():
                 "id": f"e-start-gate-{index}", "source": "start", "source_port": "out",
                 "target": "gate", "target_port": f"in_{index + 1}", "condition": None,
             })
-        assert codes(raw) == {"logic_slot_count"}, (operator, edges)
+        expected = {"logic_slot_count"}
+        if edges == 0:
+            # 零入边的 gate 同时不可达：v7 由 node_unreachable 兜住，不另立门规则。
+            expected.add("node_unreachable")
+        assert codes(raw) == expected, (operator, edges)
         issue = next(issue for issue in structure(raw) if issue.code == "logic_slot_count")
         assert issue.node_id == "gate"
     raw = graph_dict()
@@ -369,8 +521,9 @@ def test_logic_operator_invalid_defensive(operator):
     gate = LogicNode("gate", operator)  # 绕过解析层直接构造：校验器需兜住非法算子
     object.__setattr__(root, "nodes", root.nodes + (gate,))
     issues = validate_graph_structure(root)
-    assert {issue.code for issue in issues} == {"logic_operator_invalid"}
-    assert issues[0].node_id == "gate"
+    # 直接挂上的 gate 没有边：非法算子之外，v7 还报它不可达。
+    assert {issue.code for issue in issues} == {"logic_operator_invalid", "node_unreachable"}
+    assert next(issue for issue in issues if issue.code == "logic_operator_invalid").node_id == "gate"
 
 
 # ───────────────────────── question nodes ───────────────────────────
@@ -437,12 +590,101 @@ def test_score_criteria_required_and_invalid():
 # ─────────────────────── reachability / chain ────────────────────────
 
 
-def test_question_unreachable_from_start_and_conditions():
+def test_all_node_types_must_be_reachable_from_start():
+    # 摘掉全部边：q、gate、safe 全部不可达（start / error_fallback 除外）
+    raw = graph_dict()
+    raw["nodes"].append({"id": "gate", "type": "logic", "operator": "and"})
+    raw["nodes"].append({
+        "id": "fallback", "type": "target", "priority": 2,
+        "models": [{"model": "fast", "reasoning": None}],
+    })
+    raw["edges"] = []
+    raw["error_fallback"] = "fallback"
+    issues = validate_graph_structure(raw)
+    kinds = {i.node_id: i.params["kind"] for i in issues if i.code == "node_unreachable"}
+    assert kinds == {"q": "question", "gate": "logic", "safe": "target"}
+    assert not [i for i in issues if i.code == "question_unreachable"]
+
+
+def test_floating_condition_is_unreachable():
+    issues = validate_graph_structure(document_with_condition_no_edges())
+    assert [(i.code, i.params["kind"]) for i in issues
+            if i.code == "node_unreachable"] == [("node_unreachable", "condition")]
+
+
+def test_node_unreachable_copy_is_frozen_in_both_languages():
+    """v7 文案冻结：不可达提示（含 kind 插值）必须逐字稳定，避免静默漂移。"""
+    raw = graph_dict()
+    raw["nodes"].append({
+        "id": "cond", "type": "condition", "source": "text", "contains_any": ["抢修"],
+    })
+    raw["nodes"].append({"id": "gate", "type": "logic", "operator": "and"})
+    issues = {i.node_id: i for i in structure(raw) if i.code == "node_unreachable"}
+    assert set(issues) == {"cond", "gate"}
+    assert message(issues["cond"]) == {
+        "zh": "condition 节点不可达：cond（v7 要求所有节点从 start 可达，兜底目标除外）",
+        "en": "condition node is unreachable from start: cond "
+              "(v7 requires every node reachable from start, except the fallback target)",
+    }
+    assert message(issues["gate"]) == {
+        "zh": "logic 节点不可达：gate（v7 要求所有节点从 start 可达，兜底目标除外）",
+        "en": "logic node is unreachable from start: gate "
+              "(v7 requires every node reachable from start, except the fallback target)",
+    }
+
+
+def test_error_fallback_target_is_exempt():
+    # 零入边 + root.error_fallback 指向它 → 无任何 unreachable
+    issues = validate_graph_structure(document_with_fallback_only_target())
+    assert not [i for i in issues if i.code == "node_unreachable"]
+
+
+def test_condition_chain_depth_counts_questions_only():
+    """v7：start=0、condition/logic=max(前驱)、question=max(前驱)+1；condition 不耗波次。"""
+    from router.routing.graph.validate import _question_chain_depth
+
+    def depth_of(raw):
+        root = graph_from_dict(raw)
+        by_id = {node.id: node for node in root.nodes}
+        adjacency = {node_id: [] for node_id in by_id}
+        preds = {node_id: [] for node_id in by_id}
+        for edge in root.edges:
+            adjacency[edge.source].append(edge.target)
+            preds[edge.target].append(edge.source)
+        return _question_chain_depth(by_id, adjacency, preds)
+
+    single = graph_dict()
+    single["nodes"].insert(1, {
+        "id": "cond", "type": "condition", "source": "text", "contains_any": ["抢修"],
+    })
+    single["edges"] = [
+        {"id": "e-start-cond", "source": "start", "source_port": "out",
+         "target": "cond", "target_port": "in_1", "condition": None},
+        {"id": "e-cond-q", "source": "cond", "source_port": "out",
+         "target": "q", "target_port": "in_1", "condition": None},
+        {"id": "e-q-safe", "source": "q", "source_port": "selected.easy",
+         "target": "safe", "target_port": "in_1", "condition": None},
+    ]
+    assert depth_of(single) == 1  # start→condition→question：链深 1
+    # question→condition→question 必须计入两波：3 个问题 → 3，而不是旧规则的 1。
+    assert depth_of(condition_chain_raw(3)) == 3
+
+
+def test_node_unreachable_from_start():
     raw = graph_dict()
     raw["edges"] = [raw["edges"][1]]  # 摘掉 start→q，也没有任何 condition 指向 q
-    assert codes(raw) == {"question_unreachable"}
-    issue = next(issue for issue in structure(raw) if issue.code == "question_unreachable")
-    assert issue.node_id == "q"
+    raw["nodes"].append({"id": "cond", "type": "condition", "source": "text", "contains_any": ["抢修"]})
+    raw["nodes"].append({"id": "gate", "type": "logic", "operator": "or"})
+    raw["nodes"].append({
+        "id": "t2", "type": "target", "priority": 2,
+        "models": [{"model": "fast", "reasoning": None}],
+    })
+    kinds = {i.node_id: i.params["kind"] for i in structure(raw) if i.code == "node_unreachable"}
+    # 全四种节点类型都报 kind；safe 是 error_fallback 引用的 target，豁免。
+    assert kinds == {
+        "q": "question", "cond": "condition", "gate": "logic", "t2": "target",
+    }
+    assert not [i for i in structure(raw) if i.code == "question_unreachable"]
 
 
 def test_question_chain_depth_limit():
@@ -498,14 +740,14 @@ def test_fallback_missing_or_not_target():
 
 def test_condition_node_config():
     raw = graph_dict()
-    raw["nodes"].append({"id": "c", "type": "condition", "source": "text"})  # contains_any 空
+    with_condition(raw, {"id": "c", "type": "condition", "source": "text"})  # contains_any 空
     assert codes(raw) == {"condition_config_invalid"}
     assert next(issue for issue in structure(raw) if issue.code == "condition_config_invalid").node_id == "c"
     raw = graph_dict()
-    raw["nodes"].append({"id": "c", "type": "condition", "source": "periods", "periods": []})
+    with_condition(raw, {"id": "c", "type": "condition", "source": "periods", "periods": []})
     assert codes(raw) == {"condition_config_invalid"}
     raw = graph_dict()
-    raw["nodes"].append({"id": "c", "type": "condition", "source": "text", "contains_any": ["抢修"]})
+    with_condition(raw, {"id": "c", "type": "condition", "source": "text", "contains_any": ["抢修"]})
     assert codes(raw) == set()  # 非空 contains_any 合法
 
 
@@ -513,7 +755,7 @@ def test_blank_condition_keywords_and_periods_are_rejected():
     """§2.3：contains_any 必须是非空字符串数组；空白项是永不匹配的死条件（终审 Important）。"""
     for contains_any in ([""], [" "], ["抢修", ""], ["\t"]):
         raw = graph_dict()
-        raw["nodes"].append({
+        with_condition(raw, {
             "id": "c", "type": "condition", "source": "text",
             "contains_any": contains_any,
         })
@@ -523,7 +765,7 @@ def test_blank_condition_keywords_and_periods_are_rejected():
         assert message(issue)["zh"] and message(issue)["en"]
     for periods in ([""], [" "], ["peak", " "]):
         raw = graph_dict()
-        raw["nodes"].append({
+        with_condition(raw, {
             "id": "c", "type": "condition", "source": "periods",
             "periods": periods,
         })
@@ -539,11 +781,18 @@ def test_node_limit_exceeded():
         {"id": "start", "type": "start"},
     ], "edges": [], "error_fallback": "t0"}
     for index in range(200):  # 共 201 个节点 > 200
+        node_id = f"t{index}"
         raw["nodes"].append({
-            "id": f"t{index}", "type": "target", "priority": index + 1, "models": [{"model": "fast", "reasoning": None}],
+            "id": node_id, "type": "target", "priority": index + 1, "models": [{"model": "fast", "reasoning": None}],
+        })
+        # 每个 target 从 start 连入：v7 下浮空 target 会报 node_unreachable，干扰限额断言。
+        raw["edges"].append({
+            "id": f"e-start-{node_id}", "source": "start", "source_port": "out",
+            "target": node_id, "target_port": "in_1", "condition": None,
         })
     assert codes(raw) == {"limit_exceeded"}
     raw["nodes"].pop()  # 恰 200 个节点合法
+    raw["edges"].pop()
     assert codes(raw) == set()
 
 
@@ -648,6 +897,33 @@ def test_enable_equals_structure_when_clean():
     assert validate_graph_for_enable(tree, enable_context()) == validate_graph_structure(tree)
 
 
+@pytest.mark.parametrize("upstream", ["auto", " AUTO ", "Auto", "  ", "\t"])
+def test_upstream_model_invalid_is_enable_level(upstream):
+    """A blank or ``auto`` upstream can never be enabled.
+
+    The parse layer keeps accepting old documents (so they stay readable and
+    repairable), therefore this test builds the tree by replacing the parsed
+    runtime entry: the enable gate is the single publication boundary.
+    """
+    tree = tree_from_dict(tree_dict())
+    models = tuple({**entry, "upstream": upstream}
+                   for entry in tree.runtime.backends.models)
+    tree = replace(tree, runtime=replace(
+        tree.runtime, backends=replace(tree.runtime.backends, models=models)))
+
+    issues = validate_graph_for_enable(tree, enable_context())
+    invalid = [item for item in issues if item.code == "upstream_model_invalid"]
+    assert invalid, issues
+    assert invalid[0].level == "hard"
+    assert invalid[0].params == {"model": "fast", "upstream": upstream}
+
+
+def test_concrete_upstream_model_is_accepted():
+    tree = tree_from_dict(tree_dict())
+    assert "upstream_model_invalid" not in {
+        item.code for item in validate_graph_for_enable(tree, enable_context())}
+
+
 def test_unknown_model_and_reasoning_unsupported():
     raw = graph_dict()
     raw["nodes"][2]["models"] = [{"model": "slow", "reasoning": None}]
@@ -661,7 +937,7 @@ def test_unknown_model_and_reasoning_unsupported():
 
 def test_unknown_period_is_enable_level():
     raw = graph_dict()
-    raw["nodes"].append({"id": "c", "type": "condition", "source": "periods", "periods": ["holiday"]})
+    with_condition(raw, {"id": "c", "type": "condition", "source": "periods", "periods": ["holiday"]})
     assert codes(raw) == set()  # 结构级只要求 periods 非空
     issues = validate_graph_for_enable(tree_from_dict(tree_dict(root=raw)), enable_context())
     assert {i.code for i in issues} == {"unknown_period"}

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""把 5 个演示决策组幂等部署到 RoutePilot（sr-routing-graph v4）并逐条 dry-run 验证。
+"""把 5 个演示决策组幂等部署到 RoutePilot（sr-routing-graph v7）并逐条 dry-run 验证。
 
 案例 JSON 是唯一事实源：本脚本不再维护任何硬编码的 provider / 模型 / JEV /
-时段目录，而是读取 ``configs/cases/case-*.json``（每份都是可直接导入的完整 v4
+时段目录，而是读取 ``configs/cases/case-*.json``（每份都是可直接导入的完整 v7
 文档）合并出数据库下拉框目录，再按 ``manifest.json`` 的案例清单部署画布。
 
 做的事（全部走管理 API，不落本地状态）：
@@ -10,11 +10,17 @@
 1. 登录 /admin/login 拿 Bearer token；
 2. 从五份案例文档合并运行目录（同名条目必须逐字一致，否则拒绝部署）：
    providers → models → JEV 服务与各自窗口 → 时段；
-3. 用合并结果幂等写入目录（已存在则 PUT，缺则 POST），并回读校验；
+3. 用合并结果幂等写入目录（已存在则 PUT，缺则 POST），并回读校验。
+   JEV 服务写 Core 托管目录（jev-services.json）：服务体只带目录可写字段
+   （id/model/timeout/state_template/窗口），``token_id`` 来自 manifest 的
+   ``jev_token_id``——token_id 只属于目录，永不进入图 JSON；目录条目的
+   ``base_url`` 由 Core 配置（token-factory）决定，不接受请求体提供；
 4. 按 manifest 逐个案例 POST/PUT 决策组画布：剔除 ``kind``/``version``/
    ``id``/``enabled``/``default``（生命周期与文件信封不进管理写请求），携带
-   ``departments`` 与 ``backends``/``jev``/``jev_window``/``time_periods``
-   四个运行字段；**不 enable**（试算用 /admin/try tree_id）；
+   ``root_token_id``（root 绑定，v7 每图一个主 KEY）与
+   ``backends``/``jev``/``jev_window``/``time_periods`` 四个运行字段；
+   v7 契约：每个 target 只绑定一个模型（多模型 target 在文档里就是非法的）；
+   **不 enable**（试算用 /admin/try tree_id）；
 5. 对每个演示 prompt 调 POST /admin/try，比较 outcome.target_id / model /
    reasoning / candidates 与期望是否一致，并检查 enable 级 warnings 为空；
 6. 部署前记录当前 enabled 的决策组，部署后确认这份集合原样保持（全新实例部署前
@@ -33,9 +39,8 @@
 可用环境变量覆盖：SR_BASE_URL / SR_ADMIN_EMAIL / SR_ADMIN_PASSWORD。
 退出码：0 = 全部成功；1 = 任一目录/画布写入、影响确认或 dry-run 期望不匹配。
 
-注意（案例五）：熔断状态是进程级 + DB 持久（同一模型连续 3 次 5xx 打开 300s 半开窗口）。
-如果刚跑过案例五的实时故障注入，先等待熔断半开窗口（或重启服务）再执行本脚本，
-否则 ha-fail 熔断期间 dry-run 会选到 ha-general / 返回 503。
+注意（案例五）：v7 没有执行熔断；上游 5xx 只把已打开模型集合传给内核做有界
+排除（本次请求内换健康候选），不影响后续请求，本脚本无需等待任何半开窗口。
 """
 from __future__ import annotations
 
@@ -52,21 +57,23 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CASES_DIR = REPO_ROOT / "configs" / "cases"
 MANIFEST_FILE = CASES_DIR / "manifest.json"
 
-DEFAULT_BASE_URL = os.environ.get("SR_BASE_URL", "http://192.168.95.76:8400")
+DEFAULT_BASE_URL = os.environ.get("SR_BASE_URL", "http://127.0.0.1:8400")
 DEFAULT_EMAIL = os.environ.get("SR_ADMIN_EMAIL", "admin@test.com")
 DEFAULT_PASSWORD = os.environ.get("SR_ADMIN_PASSWORD", "1qaz@WSX")
 
 #: 画布文档的四个运行字段：必须成组出现在部署请求里。
 RUNTIME_FIELDS = ("backends", "jev", "jev_window", "time_periods")
 #: 管理 DTO 允许、但由 manifest + 文件名决定的信封字段：部署前必须剔除。
-#: 生命周期（enabled/default）只能由管理端启停端点写入；departments 保留为普通字段。
+#: 生命周期（enabled/default）只能由管理端启停端点写入；root_token_id 保留为普通字段。
 ENVELOPE_FIELDS = ("kind", "version", "id", "enabled", "default")
 
-#: JEV 服务的完整非密钥字段（``id`` 决定 POST / PUT 路径）。v7 起目录 DTO 不再
-#: 接受 ``key_env``（固定为内核环境变量名），这里同步剔除。
-JEV_FIELDS = (
-    "id", "base_url", "model", "timeout_seconds",
-    "instructions", "state_template", "input_tokens", "context_tokens",
+#: Core 托管目录写 DTO 允许的服务字段（``id`` 决定 POST / PUT 路径）。目录条目的
+#: ``base_url`` 只来自 Core 配置（token-factory），``key_env``/``instructions``/
+#: ``api_key`` 一律拒绝；``token_id`` 是目录专有字段（来自 manifest 的演示绑定），
+#: 只属于目录、永不进入图 JSON。
+JEV_CATALOG_FIELDS = (
+    "id", "model", "timeout_seconds",
+    "state_template", "input_tokens", "context_tokens",
 )
 
 OK = "✓"
@@ -145,6 +152,31 @@ def graph_conflict_detail(payload):
     return None
 
 
+def jev_impact_detail(payload):
+    """取出 409 ``jev_impact_confirmation_required`` 详情；其它响应返回 ``None``。
+
+    JEV 托管目录的影响确认形状与图/目录不同：``graphs`` 是引用图清单，确认体
+    用 ``impact_confirmed`` + 逐图基线哈希（不是 ``impact_confirmation``）。
+    """
+    detail = _detail_of(payload)
+    if isinstance(detail, dict) and \
+            detail.get("code") == "jev_impact_confirmation_required":
+        return detail
+    return None
+
+
+def jev_confirmation_for(detail: dict) -> dict:
+    """用 409 响应里的引用图基线哈希构造 JEV 目录确认体。"""
+    return {
+        "impact_confirmed": True,
+        "graph_base_documents": {
+            item["id"]: item.get("document_sha256", "")
+            for item in detail.get("graphs") or ()
+            if isinstance(item, dict) and item.get("id")
+        },
+    }
+
+
 def confirmation_for(detail: dict) -> dict:
     """用 409 响应里的当前基线哈希构造 ``impact_confirmation``。"""
     return {
@@ -158,6 +190,24 @@ def confirmation_for(detail: dict) -> dict:
 
 def impact_report_lines(detail: dict) -> list[str]:
     """把影响确认详情整理成人读的行（默认停止时打印）。"""
+    if isinstance(detail, dict) and \
+            detail.get("code") == "jev_impact_confirmation_required":
+        service = detail.get("service") or {}
+        lines = [
+            f"{BAD} 需要影响确认（409 jev_impact_confirmation_required）："
+            f"JEV 服务 {service.get('id', '-')}（model={service.get('model', '-')}）",
+        ]
+        graphs = [item for item in detail.get("graphs") or () if isinstance(item, dict)]
+        lines.append(f"受影响画布 {len(graphs)} 个（基线哈希 = document_sha256）：")
+        for item in graphs:
+            lines.append(
+                f"  - {item.get('id')}（{item.get('name') or '-'}）"
+                f"enabled={item.get('enabled')} sha256={item.get('document_sha256')}")
+        changed = detail.get("changed_fields") or []
+        if changed:
+            lines.append(f"变更字段：{', '.join(changed)}")
+        lines.append("默认行为：不写入任何内容并停止。确认同步后请加 --confirm-sync 重新运行本脚本。")
+        return lines
     resource = detail.get("resource") or {}
     lines = [
         f"{BAD} 需要影响确认（409 impact_confirmation_required）："
@@ -270,6 +320,16 @@ class Api:
             status, payload = self._raw(method, path, retry_body)
             if status in ok:
                 return payload
+        # JEV 托管目录的影响确认是另一套形状（impact_confirmed + 逐图基线）。
+        jev_impact = jev_impact_detail(payload)
+        if jev_impact is not None:
+            if not self.confirm_sync:
+                raise ImpactConfirmationRequired(method, path, jev_impact)
+            retry_body = dict(body or {})
+            retry_body.update(jev_confirmation_for(jev_impact))
+            status, payload = self._raw(method, path, retry_body)
+            if status in ok:
+                return payload
         # 首次（或重试后）就拿到 409 graph_conflict 时同样必须走停止路径：
         # 画布在 upsert_tree 的 GET 与 PUT 之间被改了，基线哈希已经过期。
         conflict = graph_conflict_detail(payload)
@@ -298,6 +358,11 @@ class Api:
     def jev_services(self) -> dict:
         return {row["id"]: row for row in self.request("GET", "/admin/jev")["services"]}
 
+    def jev_revision(self) -> str:
+        """Core 托管目录当前 revision（目录写请求的 base_revision）。"""
+        revision = self.request("GET", "/admin/jev").get("revision")
+        return revision if isinstance(revision, str) else ""
+
     def time_periods(self) -> list:
         return self.request("GET", "/admin/time-periods")["periods"]
 
@@ -322,23 +387,33 @@ class Api:
         self.request("POST", "/admin/models", {"id": model["id"], **body})
         return "created"
 
-    def upsert_jev_service(self, service: dict) -> str:
-        body = {field: service[field] for field in JEV_FIELDS if field in service}
+    def upsert_jev_service(self, service: dict, token_id: int) -> str:
+        """写 Core 托管目录：``{"service": {...}, "base_revision": ...}``。
+
+        服务体只带目录可写字段 + manifest 提供的 ``token_id``；``base_url``
+        由 Core 配置决定，不在请求体里。已存在则 PUT——只要还有画布引用该
+        服务，Core 就要求 JEV 影响确认（默认停止，``--confirm-sync`` 用 409
+        里的逐图基线哈希重试）；缺则 POST。
+        """
+        body = {field: service[field] for field in JEV_CATALOG_FIELDS if field in service}
+        body["token_id"] = token_id
+        payload = {"service": body, "base_revision": self.jev_revision()}
         if service["id"] in self.jev_services():
-            self.request("PUT", f"/admin/jev/{service['id']}", body)
+            self.request("PUT", f"/admin/jev/{service['id']}", payload)
             return "updated"
-        self.request("POST", "/admin/jev", body)
+        self.request("POST", "/admin/jev", payload)
         return "created"
 
     def save_time_periods(self, periods: list) -> None:
         self.request("PUT", "/admin/time-periods", {"periods": periods})
 
     def upsert_tree(self, tree_id: str, document: dict) -> str:
-        """部署一份案例文档：剔除信封字段，携带四个运行字段。"""
+        """部署一份案例文档：剔除信封字段，携带 root 绑定与四个运行字段。"""
         body = {
             "name": document.get("name", ""),
             "root": document["root"],
-            "departments": list(document.get("departments") or []),
+            # v7 root 绑定：每图一个主 KEY 令牌（演示值来自案例文档本身）。
+            "root_token_id": int(document.get("root_token_id") or 0),
             "sticky": document.get("sticky") or {"enabled": False, "ttl_seconds": 1800},
             "timezone": document.get("timezone") or "Asia/Shanghai",
         }
@@ -443,7 +518,10 @@ def _compare(prompt: dict, status: int, data: dict) -> tuple[bool, list[str], di
     if "candidates" in expect:
         if sorted(candidates) != sorted(expect["candidates"]):
             failures.append(f"candidates 期望 {sorted(expect['candidates'])}，实际 {sorted(candidates)}")
-    warnings = data.get("warnings") or []
+    # ``level == "hint"`` 是目录差异提示（例如画布 JEV 演示地址与 Core 配置的
+    # token-factory 地址不同），不阻断 dry-run；只有真正的启用级 warning 才算失败。
+    warnings = [item for item in (data.get("warnings") or [])
+                if isinstance(item, dict) and item.get("level") != "hint"]
     if warnings:
         codes = [(item.get("code"), item.get("zh") or item.get("en")) for item in warnings]
         failures.append(f"enable 级校验不通过（warnings）：{codes}")
@@ -530,27 +608,39 @@ def step_models(api: Api, runtime: dict, verbose: bool) -> None:
           f"推理声明与能力说明校验通过")
 
 
-def step_jev_services(api: Api, runtime: dict, verbose: bool) -> None:
+def step_jev_services(api: Api, runtime: dict, verbose: bool,
+                      token_id: int) -> None:
+    """把演示 JEV 服务写入 Core 托管目录并回读校验。
+
+    ``token_id`` 是 manifest 声明的演示 token-factory 绑定（目录专有字段）。
+    回读不比较 ``base_url``：目录条目的地址由 Core 配置（token-factory）决定，
+    与画布快照里的演示地址允许不同（一致性提示只到 /admin/try 的 hint 级）。
+    """
     for service in runtime["jev_services"]:
-        action = api.upsert_jev_service(service)
+        action = api.upsert_jev_service(service, token_id)
         if verbose:
-            print(f"  jev {service['id']}: {action}（base_url={service['base_url']}，"
+            print(f"  jev {service['id']}: {action}（token_id={token_id}，"
+                  f"model={service['model']}，"
                   f"window={service['input_tokens']}/{service['context_tokens']}）")
     rows = api.jev_services()
     for service in runtime["jev_services"]:
         row = rows.get(service["id"])
         if row is None:
             raise ApiError("GET", "/admin/jev", 200, f"JEV 服务 {service['id']} 写入后不可见")
-        for field in ("base_url", "model", "input_tokens", "context_tokens"):
+        if row.get("token_id") != token_id:
+            raise ApiError(
+                "GET", "/admin/jev", 200,
+                f"{service['id']}.token_id 期望 {token_id}，实际 {row.get('token_id')}")
+        for field in ("model", "timeout_seconds", "state_template",
+                      "input_tokens", "context_tokens"):
             expected, actual = service.get(field), row.get(field)
-            if field == "base_url":
-                expected, actual = (expected or "").rstrip("/"), (actual or "").rstrip("/")
             if expected != actual:
                 raise ApiError(
                     "GET", "/admin/jev", 200,
                     f"{service['id']}.{field} 期望 {expected!r}，实际 {actual!r}")
     print("jev: " + "；".join(
-        f"{service['id']} @ {service['base_url']} "
+        f"{service['id']} @ {rows[service['id']].get('base_url') or '(core 配置)'} "
+        f"token_id={token_id} model={service['model']} "
         f"window={service['input_tokens']}/{service['context_tokens']}"
         for service in runtime["jev_services"]) + " 就绪")
 
@@ -697,6 +787,13 @@ def main(argv: list[str] | None = None) -> int:
 
     manifest = json.loads(MANIFEST_FILE.read_text(encoding="utf-8"))
     all_cases = manifest["cases"]
+    # Core 托管目录写请求必须带 token_id（目录专有字段）：manifest 显式声明演示绑定。
+    jev_token_id = manifest.get("jev_token_id")
+    if isinstance(jev_token_id, bool) or not isinstance(jev_token_id, int) \
+            or not 1 <= jev_token_id <= 2 ** 31 - 1:
+        print(f"{BAD} manifest.json 缺少合法的 jev_token_id"
+              f"（Core 托管目录要求 1..2^31-1 的演示令牌绑定）")
+        return 1
     try:
         documents = load_case_documents(all_cases)
         runtime = case_runtime(list(documents.values()))
@@ -721,7 +818,7 @@ def main(argv: list[str] | None = None) -> int:
         enabled_before = enabled_tree_ids(api)
         step_providers(api, runtime, args.verbose)
         step_models(api, runtime, args.verbose)
-        step_jev_services(api, runtime, args.verbose)
+        step_jev_services(api, runtime, args.verbose, jev_token_id)
         step_time_periods(api, runtime, args.verbose)
         step_trees(api, cases, documents, args.verbose)
         failures = step_dry_run(api, cases, args.verbose)

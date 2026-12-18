@@ -3,54 +3,96 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RoutePilot · 测试</title>
+<title>RoutePilot · 路由概览</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="shared.css">
-<link rel="stylesheet" href="test.css">
+<link rel="stylesheet" href="overview.css">
 </head>
-<body data-page="test">
-<div class="pagehead tc-pagehead">
-  <div>
-    <div class="crumb" data-i18n="nav.test"></div>
-    <h1><span data-i18n="nav.test"></span><span class="sub" data-i18n="test.sub"></span></h1>
+<body data-page="overview">
+<div class="pagehead">
+  <div class="ph-title">
+    <div class="crumb" data-i18n="shell.brand"></div>
+    <h1><span data-i18n="nav.overview"></span><span class="sub" data-i18n="overview.sub"></span></h1>
   </div>
-  <div class="headmeta"><button class="btn sm" id="testNew" data-i18n="test.new"></button></div>
+  <div class="headmeta">
+    <span class="mut ov-updated" id="ovUpdated" aria-live="polite"></span>
+    <button class="btn sm" id="ovRefresh" type="button">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 1.8v2.7h-2.7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span data-i18n="overview.refresh"></span>
+    </button>
+  </div>
 </div>
-<main class="tc-shell">
-  <section class="tc-panel" aria-label="Model test chat">
-    <header class="tc-topline">
-      <span class="tc-auto" id="testStatus" role="status"></span>
-    </header>
-    <div class="tc-messages" id="testMessages" aria-live="polite">
-      <div class="tc-empty" id="testEmpty">
-        <h2 data-i18n="test.emptyTitle"></h2>
-        <p data-i18n="test.emptyBody"></p>
-        <div class="tc-samples">
-          <button class="tc-sample" data-i18n="test.sample1"></button>
-          <button class="tc-sample" data-i18n="test.sample2"></button>
-          <button class="tc-sample" data-i18n="test.sample3"></button>
-        </div>
+<main class="page">
+  <!-- 5 KPI cards: title / big number / window-scoped footnote. Every value comes
+       from GET /admin/overview (summary.*) or GET /admin/trees; a missing field
+       keeps the em dash, nothing is invented. -->
+  <div class="ov-kpis" id="ovKpis">
+    <article class="ov-kpi acc-purple" data-kpi="requests">
+      <div class="ov-kpi-h" data-i18n="overview.kpi.requests"></div>
+      <div class="ov-kpi-v" id="ovKpiRequests">—</div>
+      <div class="ov-kpi-s" id="ovKpiRequestsSub"></div>
+    </article>
+    <article class="ov-kpi acc-green" data-kpi="trees">
+      <div class="ov-kpi-h" data-i18n="overview.kpi.trees"></div>
+      <div class="ov-kpi-v" id="ovKpiTrees">—</div>
+      <div class="ov-kpi-s" id="ovKpiTreesSub"></div>
+    </article>
+    <article class="ov-kpi acc-amber" data-kpi="latency">
+      <div class="ov-kpi-h" data-i18n="overview.kpi.latency"></div>
+      <div class="ov-kpi-v" id="ovKpiLatency">—</div>
+      <div class="ov-kpi-s" id="ovKpiLatencySub"></div>
+    </article>
+    <article class="ov-kpi acc-green" data-kpi="success">
+      <div class="ov-kpi-h" data-i18n="overview.kpi.success"></div>
+      <div class="ov-kpi-v" id="ovKpiSuccess">—</div>
+      <div class="ov-kpi-s" id="ovKpiSuccessSub"></div>
+    </article>
+    <article class="ov-kpi acc-purple is-muted" data-kpi="jev">
+      <div class="ov-kpi-h" data-i18n="overview.kpi.jev"></div>
+      <div class="ov-kpi-v" id="ovKpiJev">—</div>
+      <div class="ov-kpi-s" id="ovKpiJevSub"></div>
+    </article>
+  </div>
+
+  <div class="ov-grid">
+    <section class="card ov-card ov-span2" aria-labelledby="ovTrendTitle">
+      <div class="col-h"><span id="ovTrendTitle" data-i18n="overview.trend"></span>
+        <span class="mut" data-i18n="overview.trendSub"></span></div>
+      <div class="ov-trend" id="ovTrend"></div>
+    </section>
+
+    <section class="card ov-card" aria-labelledby="ovTopTitle">
+      <div class="col-h"><span id="ovTopTitle" data-i18n="overview.topModels"></span>
+        <span class="mut" data-i18n="overview.topModelsSub"></span></div>
+      <div class="ov-rank" id="ovTopModels"></div>
+    </section>
+
+    <section class="card ov-card ov-span2" aria-labelledby="ovTreesTitle">
+      <div class="col-h"><span id="ovTreesTitle" data-i18n="overview.activeTrees"></span>
+        <span class="mut" id="ovTreesSub"></span></div>
+      <div class="ov-table-wrap">
+        <table class="ov-table">
+          <thead>
+            <tr>
+              <th data-i18n="overview.col.tree"></th>
+              <th data-i18n="overview.col.requests"></th>
+              <th data-i18n="overview.col.success"></th>
+              <th data-i18n="overview.col.status"></th>
+              <th class="ov-act" data-i18n="overview.col.action"></th>
+            </tr>
+          </thead>
+          <tbody id="ovActiveTrees"></tbody>
+        </table>
       </div>
-      <div class="tc-conversation-error" id="testError" hidden></div>
-    </div>
-    <footer class="tc-composer">
-      <div class="tc-attachments" id="testFiles"></div>
-      <!-- 可信部门（Task 9）：只作为 x-sr-department Header 发送，不进 OpenAI 请求体。 -->
-      <label class="tc-department">
-        <span data-i18n="test.department"></span>
-        <input id="testDepartment" type="text" autocomplete="off"
-               data-i18n-placeholder="test.departmentPlaceholder">
-      </label>
-      <textarea id="testInput" rows="1" data-i18n-placeholder="test.placeholder"></textarea>
-      <div class="tc-composer-row">
-        <input id="testFileInput" type="file" multiple hidden>
-        <button class="btn sm" id="testAttach" data-i18n="test.attach"></button>
-        <span class="mut" data-i18n="test.shortcuts"></span>
-        <button class="btn pri sm" id="testSend" data-i18n="test.send"></button>
-      </div>
-    </footer>
-  </section>
+    </section>
+
+    <section class="card ov-card" aria-labelledby="ovGroupsTitle">
+      <div class="col-h"><span id="ovGroupsTitle" data-i18n="overview.groups"></span>
+        <span class="mut" data-i18n="overview.groupsSub"></span></div>
+      <div class="ov-groups" id="ovGroups"></div>
+    </section>
+  </div>
 </main>
-<script type="module" src="test.js"></script>
+<script type="module" src="overview.js"></script>
 </body>
 </html>

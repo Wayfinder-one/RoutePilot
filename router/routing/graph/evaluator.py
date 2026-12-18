@@ -1,10 +1,10 @@
 """Graph evaluation: three-valued fixed point, deterministic slots, waves.
 
 ``GraphEvaluator`` is a pure decision pipeline over an immutable
-``RoutingSnapshot``.  It owns graph semantics only: condition initialisation,
-gate fixed points, slot traces, question activation, wave staging, candidate
-priority and target selection.  It never reads session affinity, never acquires
-a lease and never emits scheduling/presentation events.
+``RoutingSnapshot``.  It owns graph semantics only: condition reach
+evaluation, gate fixed points, slot traces, question activation, wave staging,
+candidate priority and target selection.  It never reads session affinity,
+never acquires a lease and never emits scheduling/presentation events.
 
 A failed wave voids the whole round (no port fills, all candidates discarded)
 and routes to ``error_fallback``.  JEV calls catch only ``JevError``; a
@@ -32,7 +32,7 @@ from router.jev.client import (
     NoulAnswer,
     ScoreAnswer,
 )
-from router.jev.window import apply_window
+from router.routing.agent import agent_answer_ports, agent_decision_question
 from router.routing.conditions import matching_periods
 from router.routing.graph.conditions import UNKNOWN, ConditionResult, evaluate_condition
 from router.routing.graph.model import (
@@ -43,6 +43,7 @@ from router.routing.graph.model import (
     StartNode,
     TargetNode,
 )
+from router.routing.request_facts import RequestFacts
 from router.routing.snapshot import RoutingSnapshot
 from router.routing.types import (
     Candidate,
@@ -53,6 +54,7 @@ from router.routing.types import (
 )
 
 _MAX_WAVES = 32
+#: wire 级答案类型：实验 agent 问题在调用 JEV 前已适配为 noul，答案按 NoulAnswer 校验。
 _ANSWER_TYPES = {"choice": ChoiceAnswer, "noul": NoulAnswer, "score": ScoreAnswer}
 
 
@@ -112,6 +114,11 @@ def _condition_document(edge: Edge):
 
 def _answer_ports(node: QuestionNode, answer: JevAnswer) -> dict:
     """Fill a question node's output ports from one typed answer (brief verbatim)."""
+    if node.question_type == "agent":
+        # 实验 Agent 节点：合法回答必须是 NoulAnswer，端口是互补布尔（argmax，0.5 平局为否）。
+        if not isinstance(answer, NoulAnswer):
+            raise JevError(f"JEV answer for {node.id!r} must be NoulAnswer")
+        return agent_answer_ports(answer)
     if isinstance(answer, ChoiceAnswer):
         keys = [option.key for option in node.options]
         if set(answer.probabilities) != set(keys):
@@ -155,7 +162,8 @@ class GraphEvaluator:
         sorted_edges = compiled.edges
         incoming = compiled.incoming
 
-        # 1. time / window: apply_window runs exactly once per request.
+        # 1. time / window: the window is computed once by RoutingRequest.from_text;
+        #    the evaluator only writes the request's WindowResult into the trace.
         timezone = ZoneInfo(tree.timezone)
         if now is None:
             local_now = datetime.now(timezone)
@@ -165,7 +173,7 @@ class GraphEvaluator:
             local_now = now.astimezone(timezone)
         active_periods = matching_periods(local_now, list(snapshot.time_periods))
         events.append({"event": "time", "active_periods": active_periods, "timezone": tree.timezone})
-        window = apply_window(request.text, snapshot.jev_input_tokens)
+        window = request.window
         events.append({
             "event": "window",
             "tokens_before": window.tokens_before,
@@ -182,26 +190,8 @@ class GraphEvaluator:
             if isinstance(nodes[node_id], StartNode):
                 ports[node_id]["out"] = True
 
-        # 3. phase 0: condition nodes read the (possibly truncated) request text / active periods.
-        for node_id in node_order:
-            node = nodes[node_id]
-            if not isinstance(node, ConditionNode):
-                continue
-            if node.source == "text":
-                matched = [needle for needle in node.contains_any if needle and needle in window.text]
-            else:
-                matched = [name for name in node.periods if name in active_periods]
-            value = bool(matched)
-            ports[node_id]["out"] = value
-            events.append({
-                "event": "condition",
-                "node_id": node_id,
-                "source": node.source,
-                "matched": matched,
-                "value": value,
-            })
-
         gates: dict[str, bool] = {}
+        evaluated_conditions: set[str] = set()
         candidates: dict[str, Candidate] = {}
         activated_questions: set[str] = set()
         executed_questions: set[str] = set()
@@ -210,11 +200,13 @@ class GraphEvaluator:
         failed = False
         failure_reason: str | None = None
 
-        # 4-5. round 0: fixed point → one slot evaluation per edge → activation scan.
+        # 3-4. round 0: fixed point → one slot evaluation per edge → activation scan.
         wave = 0
-        self._resolve_gates(
+        self._resolve_conditions_and_gates(
             wave=wave, nodes=nodes, node_order=node_order, incoming=incoming,
-            ports=ports, gates=gates, events=events,
+            ports=ports, gates=gates, evaluated_conditions=evaluated_conditions,
+            analysis_input=request.analysis_input,
+            active_periods=active_periods, events=events,
         )
         round_results = self._trace_slots(
             wave=wave, nodes=nodes, edges=sorted_edges, ports=ports, events=events,
@@ -226,7 +218,7 @@ class GraphEvaluator:
             events=events,
         )
 
-        # 6. wave loop: one merged decision call per wave, then another fixed-point round.
+        # 5. wave loop: one merged decision call per wave, then another fixed-point round.
         while queue:
             if wave >= _MAX_WAVES:
                 raise RoutingMiss(f"graph execution exceeded {_MAX_WAVES} waves")
@@ -236,9 +228,12 @@ class GraphEvaluator:
                 if snapshot.jev is None:
                     raise JevError("JEV is not configured")
                 questions = {
-                    node_id: self._decision_question(nodes[node_id]) for node_id in queue
+                    node_id: self._decision_question(nodes[node_id], request.request_facts)
+                    for node_id in queue
                 }
-                raw_answers = await self.jev_client.choose_many(snapshot.jev, window.text, questions)
+                raw_answers = await self.jev_client.choose_many(
+                    snapshot.jev, request.analysis_input, questions,
+                )
                 staged_ports, staged_answers = self._stage_answers(
                     queue, nodes, questions, raw_answers,
                 )
@@ -277,9 +272,11 @@ class GraphEvaluator:
                 events.append(self._question_event(
                     wave, nodes[node_id], staged_answers[node_id], staged_ports[node_id],
                 ))
-            self._resolve_gates(
+            self._resolve_conditions_and_gates(
                 wave=wave, nodes=nodes, node_order=node_order, incoming=incoming,
-                ports=ports, gates=gates, events=events,
+                ports=ports, gates=gates, evaluated_conditions=evaluated_conditions,
+                analysis_input=request.analysis_input,
+                active_periods=active_periods, events=events,
             )
             round_results = self._trace_slots(
                 wave=wave, nodes=nodes, edges=sorted_edges, ports=ports, events=events,
@@ -291,7 +288,7 @@ class GraphEvaluator:
                 events=events,
             )
 
-        # 7. One fallback target handles both a failed wave and a normal run
+        # 6. One fallback target handles both a failed wave and a normal run
         # with no activated target. The trace kind keeps the cause for replay,
         # while the public selection reason is always error_fallback.
         if failed:
@@ -346,41 +343,84 @@ class GraphEvaluator:
 
     # ------------------------------------------------------------------ internals
 
-    def _resolve_gates(self, *, wave, nodes, node_order, incoming, ports, gates, events):
-        """Fixed-point three-valued gate evaluation until no gate changes."""
+    def _resolve_conditions_and_gates(
+        self, *, wave, nodes, node_order, incoming, ports, gates,
+        evaluated_conditions, analysis_input, active_periods, events,
+    ):
+        """Fixed-point：condition 被真入边到达时求值（每请求一次），gate 三值解析不变。
+
+        v7 单根流程语义（spec §5.2）：到达判定复用 evaluate_condition（含边算子
+        过滤），与 gate 消费入边同一函数；按字母序 node_order 循环直到无变化，
+        收敛由「每 condition 至多求值一次 + gate 记忆化」保证。未到达的
+        condition 的 out 保持 UNKNOWN，下游三值逻辑照常传播。
+
+        condition 的取值来源只有 ``text``（窗口后正文包含）与 ``periods``
+        （生效时段），共用同一端口/事件路径；条件求值绝不产生 JEV 波次。
+        """
         changed = True
         while changed:
             changed = False
             for node_id in node_order:
                 node = nodes[node_id]
-                if not isinstance(node, LogicNode) or node_id in gates:
-                    continue
-                values = []
-                inputs = []
-                for edge in incoming[node_id]:
-                    raw = ports[edge.source][edge.source_port]
-                    result = evaluate_condition(edge, nodes[edge.source], raw)
-                    values.append(result.value)
-                    inputs.append({
-                        "port": edge.target_port,
-                        "raw": raw,
-                        "condition": _condition_document(edge),
-                        "status": result.status,
+                if isinstance(node, ConditionNode):
+                    if node_id in evaluated_conditions:
+                        continue
+                    if not any(
+                        evaluate_condition(
+                            edge, nodes[edge.source],
+                            ports[edge.source][edge.source_port]).value is True
+                        for edge in incoming[node_id]
+                    ):
+                        continue
+                    # 统一的条件结果路径：text/periods 只在取值处不同，
+                    # 端口、事件与固定点推进完全共用。
+                    if node.source == "text":
+                        matched = [needle for needle in node.contains_any
+                                   if needle and needle in analysis_input]
+                        value = bool(matched)
+                    elif node.source == "periods":
+                        matched = [name for name in node.periods
+                                   if name in active_periods]
+                        value = bool(matched)
+                    else:
+                        # 解析层已把 source 限定为 text/periods；这里显式失败，
+                        # 兜住直接构造的节点。
+                        raise ValueError(f"unknown condition source {node.source!r}")
+                    evaluated_conditions.add(node_id)
+                    ports[node_id]["out"] = value
+                    events.append({
+                        "event": "condition", "wave": wave, "node_id": node_id,
+                        "source": node.source, "matched": matched,
+                        "value": value,
                     })
-                value = combine_gate(node.operator, values)
-                if value == UNKNOWN:
-                    continue
-                gates[node_id] = bool(value)
-                ports[node_id]["out"] = bool(value)
-                events.append({
-                    "event": "gate",
-                    "wave": wave,
-                    "node_id": node_id,
-                    "operator": node.operator,
-                    "inputs": inputs,
-                    "value": bool(value),
-                })
-                changed = True
+                    changed = True
+                elif isinstance(node, LogicNode) and node_id not in gates:
+                    values = []
+                    inputs = []
+                    for edge in incoming[node_id]:
+                        raw = ports[edge.source][edge.source_port]
+                        result = evaluate_condition(edge, nodes[edge.source], raw)
+                        values.append(result.value)
+                        inputs.append({
+                            "port": edge.target_port,
+                            "raw": raw,
+                            "condition": _condition_document(edge),
+                            "status": result.status,
+                        })
+                    value = combine_gate(node.operator, values)
+                    if value == UNKNOWN:
+                        continue
+                    gates[node_id] = bool(value)
+                    ports[node_id]["out"] = bool(value)
+                    events.append({
+                        "event": "gate",
+                        "wave": wave,
+                        "node_id": node_id,
+                        "operator": node.operator,
+                        "inputs": inputs,
+                        "value": bool(value),
+                    })
+                    changed = True
 
     def _trace_slots(self, *, wave, nodes, edges, ports, events) -> dict[tuple[str, str], ConditionResult]:
         """Evaluate every edge slot once for this round and write one trace event each."""
@@ -455,7 +495,10 @@ class GraphEvaluator:
         return None
 
     @staticmethod
-    def _decision_question(node: QuestionNode) -> DecisionQuestion:
+    def _decision_question(node: QuestionNode, request_facts: RequestFacts) -> DecisionQuestion:
+        if node.question_type == "agent":
+            # 实验 Agent 节点适配为现有 noul 协议：内置指令 + 机器事实句，wire 类型不变。
+            return agent_decision_question(request_facts)
         if node.question_type == "choice":
             return DecisionQuestion(
                 "choice",
@@ -506,6 +549,12 @@ class GraphEvaluator:
             "duration_ms": answer.duration_ms,
             "usage": answer.usage,
         }
+        if node.question_type == "agent":
+            # Agent 专属机器字段（spec §9.1）；现有 noul/choice 事件形状保持不变。
+            event["question_type"] = "agent"
+            event["selected"] = "yes" if ports["yes"] else "no"
+            event["noul"] = answer.yes
+            event["margin"] = answer.yes - answer.no
         if isinstance(answer, ChoiceAnswer):
             event["selected"] = next(
                 option.key for option in node.options if ports["selected." + option.key]

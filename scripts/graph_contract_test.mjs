@@ -1,8 +1,8 @@
 /* 跨运行时图契约（Node 侧）：与 tests/test_graph_contract.py 共用同一份 fixture。
    ------------------------------------------------------------------
-   每个 fixture 是手写的 sr-routing-graph v4 文档；Node 侧走控制台的真实入口：
-   `RTGraph.parseImport`（严格解析 + 校验）→ `RTGraph.validate`（硬错误码）→
-   `RTGraph.behaviorCanonical`（canonical JSON）→ node:crypto sha256。
+   每个 fixture 是手写的 sr-routing-graph v7 文档；Node 侧走控制台的真实入口：
+   `RTDocument.parseImport`（严格解析 + 校验）→ `RTGraph.validate`（硬错误码）→
+   `RTDocument.behaviorCanonical`（canonical JSON）→ node:crypto sha256。
    Python 侧由 tests/test_graph_contract.py 对同一 fixture 断言同一组 issue code
    与同一 hash；两端一致才是契约本身。
    ------------------------------------------------------------------ */
@@ -12,6 +12,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 
 import * as RTGraph from '../router/console/routing/graph.js';
+import * as RTDocument from '../router/console/routing/document.js';
+import { clone } from '../router/console/routing/runtime-schema.js';
 
 const FIXTURES = JSON.parse(
   fs.readFileSync(new URL('../tests/fixtures/graph_contracts.json', import.meta.url), 'utf8')
@@ -31,7 +33,7 @@ const REQUIRED_FIXTURES = [
   'valid-condition-periods',
   'valid-small-float-threshold',
   'valid-envelope-variation',
-  'valid-unicode-departments',
+  'valid-multi-token-binding',
   'valid-old-field-control',
   'valid-self-contained-runtime',
   'invalid-runtime-api-key',
@@ -42,7 +44,7 @@ const BY_NAME = new Map(FIXTURES.map(fixture => [fixture.name, fixture]));
 /* 与 Python 的树级 canonical 对齐：sha256(behaviorCanonical(tree))。 */
 function behaviorSha256(tree) {
   return crypto.createHash('sha256')
-    .update(RTGraph.behaviorCanonical(tree), 'utf8')
+    .update(RTDocument.behaviorCanonical(tree), 'utf8')
     .digest('hex');
 }
 
@@ -51,7 +53,7 @@ function hardCodes(issues) {
 }
 
 function nodeContract(document) {
-  const result = RTGraph.parseImport(JSON.stringify(document));
+  const result = RTDocument.parseImport(JSON.stringify(document));
   if (!result.ok) {
     const codes = hardCodes(result.issues || []);
     assert.ok(codes.length, 'parseImport rejected the document without an issue code: ' + result.error);
@@ -142,10 +144,22 @@ test('graph contract fixtures cover choice/noul/score, boolean/numeric edges and
 
   const envelope = BY_NAME.get('valid-envelope-variation').document;
   assert.notEqual(envelope.timezone, 'Asia/Shanghai');
-  const unicodeDepartments = BY_NAME.get('valid-unicode-departments').document.departments;
-  assert.ok(unicodeDepartments.length > 0 &&
-    unicodeDepartments.some(value => Array.from(value).some(char => char.codePointAt(0) > 0xFFFF)),
-  'no non-BMP department in the valid fixture set');
+
+  /* v7 信封：无 token_ids；每张有效图都带整数 root_token_id，且至少一张非零绑定。
+     fixture 名保留 `valid-multi-token-binding`（Task 1 只改内容不改名），但语义已变：
+     它现在钉的是「非零主 KEY 绑定进入 behavior hash」（root 7）。 */
+  for (const fixture of FIXTURES) {
+    assert.equal(fixture.document.version, 7, fixture.name + ' is not a v7 document');
+    assert.equal(Object.prototype.hasOwnProperty.call(fixture.document, 'token_ids'), false,
+      fixture.name + ' still carries the removed token_ids field');
+  }
+  for (const fixture of valid) {
+    const rootTokenId = fixture.document.root_token_id;
+    assert.ok(Number.isInteger(rootTokenId) && rootTokenId >= 0 && rootTokenId <= 2147483647,
+      'valid fixture must carry an in-range integer root_token_id: ' + fixture.name);
+  }
+  const bound = BY_NAME.get('valid-multi-token-binding').document.root_token_id;
+  assert.ok(bound > 0, 'no non-zero root token binding in the valid fixture set');
 
   assert.deepEqual(envelope.sticky, { enabled: false, ttl_seconds: 600 });
   assert.equal(envelope.root.error_fallback, 'target-a');
@@ -176,7 +190,7 @@ test('graph contract fixtures cover choice/noul/score, boolean/numeric edges and
 
 test('self-contained runtime fixture imports with normalized defaults', () => {
   const fixture = BY_NAME.get('valid-self-contained-runtime');
-  const result = RTGraph.parseImport(JSON.stringify(fixture.document));
+  const result = RTDocument.parseImport(JSON.stringify(fixture.document));
   assert.equal(result.ok, true, JSON.stringify(result.issues));
   const runtime = result.tree.runtime;
   assert.deepEqual(Object.keys(runtime).sort(), ['backends', 'jev', 'jev_window', 'time_periods']);
@@ -184,14 +198,14 @@ test('self-contained runtime fixture imports with normalized defaults', () => {
   assert.equal(runtime.backends.providers[1].key_env, '');
   assert.equal(runtime.backends.providers[1].reasoning_format, 'openai');
   assert.equal(runtime.jev.timeout_seconds, 10);
-  assert.ok(runtime.jev.instructions.length > 0);
+  assert.equal('instructions' in runtime.jev, false);
   assert.ok(runtime.jev.state_template.includes('{request}'));
   assert.equal(runtime.backends.providers[0].base_url, 'http://json-only.test/v1');
   assert.deepEqual(runtime.backends.models[0].profile,
     { capability: '来自 JSON 的能力', context_window: 131072, rate: 1e-05, reasoning: { efforts: { off: null, high: 'high' }, default: 'off' } });
 
   /* 密钥 fixture：解析阶段即拒绝，不允许部分接受。 */
-  const rejected = RTGraph.parseImport(JSON.stringify(BY_NAME.get('invalid-runtime-api-key').document));
+  const rejected = RTDocument.parseImport(JSON.stringify(BY_NAME.get('invalid-runtime-api-key').document));
   assert.equal(rejected.ok, false);
   assert.equal(rejected.tree, undefined);
   assert.ok(rejected.issues.some(issue => issue.code === 'graph_parse_error'));
@@ -204,7 +218,7 @@ test('strict runtime document requires all four fields together', () => {
   for (const field of RUNTIME_FIELDS) {
     const document = JSON.parse(JSON.stringify(fixture.document));
     delete document[field];
-    const result = RTGraph.parseImport(JSON.stringify(document));
+    const result = RTDocument.parseImport(JSON.stringify(document));
     assert.equal(result.ok, false, 'import accepted a document without ' + field);
     assert.equal(result.tree, undefined);
     const issue = (result.issues || []).find(item => item.code === 'graph_parse_error');
@@ -216,7 +230,7 @@ test('strict runtime document requires all four fields together', () => {
   /* 四个运行字段全缺失 = 旧文档，同样拒绝（不再有旧文档兼容分支）。 */
   const legacy = JSON.parse(JSON.stringify(fixture.document));
   for (const field of RUNTIME_FIELDS) delete legacy[field];
-  const legacyResult = RTGraph.parseImport(JSON.stringify(legacy));
+  const legacyResult = RTDocument.parseImport(JSON.stringify(legacy));
   assert.equal(legacyResult.ok, false, 'a runtime-less legacy document was accepted');
   assert.ok(legacyResult.issues.some(item => item.code === 'graph_parse_error'));
 });
@@ -225,7 +239,7 @@ test('jev.id is required and a nested runtime control field is rejected', () => 
   const fixture = BY_NAME.get('valid-self-contained-runtime');
   const withoutId = JSON.parse(JSON.stringify(fixture.document));
   delete withoutId.jev.id;
-  const rejected = RTGraph.parseImport(JSON.stringify(withoutId));
+  const rejected = RTDocument.parseImport(JSON.stringify(withoutId));
   assert.equal(rejected.ok, false, 'a jev snapshot without id was accepted');
   const issue = rejected.issues.find(item => item.code === 'graph_parse_error');
   assert.ok(issue);
@@ -235,19 +249,19 @@ test('jev.id is required and a nested runtime control field is rejected', () => 
   /* runtime 控制字段（旧文档的 runtime:null / 嵌套 runtime）一律拒绝。 */
   const nestedNull = JSON.parse(JSON.stringify(fixture.document));
   nestedNull.runtime = null;
-  const nullResult = RTGraph.parseImport(JSON.stringify(nestedNull));
+  const nullResult = RTDocument.parseImport(JSON.stringify(nestedNull));
   assert.equal(nullResult.ok, false, 'a runtime:null control field was accepted');
   assert.ok(nullResult.issues.some(item => item.code === 'graph_parse_error'));
   const nestedObject = JSON.parse(JSON.stringify(fixture.document));
   nestedObject.runtime = { backends: fixture.document.backends };
-  assert.equal(RTGraph.parseImport(JSON.stringify(nestedObject)).ok, false);
+  assert.equal(RTDocument.parseImport(JSON.stringify(nestedObject)).ok, false);
 });
 
 test('serialize always emits the four runtime fields and preserves canvas coordinates', () => {
   const fixture = BY_NAME.get('valid-self-contained-runtime');
-  const parsed = RTGraph.parseImport(JSON.stringify(fixture.document));
+  const parsed = RTDocument.parseImport(JSON.stringify(fixture.document));
   assert.equal(parsed.ok, true, JSON.stringify(parsed.issues));
-  const document = JSON.parse(RTGraph.serialize(parsed.tree));
+  const document = JSON.parse(RTDocument.serialize(parsed.tree));
   for (const field of RUNTIME_FIELDS) {
     assert.ok(Object.prototype.hasOwnProperty.call(document, field),
       'serialize dropped runtime field ' + field);
@@ -261,27 +275,27 @@ test('serialize always emits the four runtime fields and preserves canvas coordi
   assert.deepEqual(document.time_periods, fixture.document.time_periods);
   /* 序列化文本里只有四字段，没有 runtime:null 或嵌套 runtime 键。 */
   assert.equal(document.runtime, undefined);
-  assert.equal(RTGraph.serialize(parsed.tree).includes('"runtime"'), false);
+  assert.equal(RTDocument.serialize(parsed.tree).includes('"runtime"'), false);
 
   /* serialize 拒绝缺 runtime 的树：导出不维护旧文档分支。 */
-  const broken = RTGraph.clone(parsed.tree);
+  const broken = clone(parsed.tree);
   delete broken.runtime;
-  assert.throws(() => RTGraph.serialize(broken), /backends/);
-  const partial = RTGraph.clone(parsed.tree);
+  assert.throws(() => RTDocument.serialize(broken), /backends/);
+  const partial = clone(parsed.tree);
   delete partial.runtime.jev_window;
-  assert.throws(() => RTGraph.serialize(partial), /jev_window/);
+  assert.throws(() => RTDocument.serialize(partial), /jev_window/);
 });
 
 test('createMinimalTree requires a complete runtime with the target model', () => {
   const fixture = BY_NAME.get('valid-self-contained-runtime');
-  const parsed = RTGraph.parseImport(JSON.stringify(fixture.document));
-  const tree = RTGraph.createMinimalTree('fast', parsed.tree.runtime);
+  const parsed = RTDocument.parseImport(JSON.stringify(fixture.document));
+  const tree = RTDocument.createMinimalTree('fast', parsed.tree.runtime);
   assert.deepEqual(tree.runtime.backends.models.map(model => model.id), ['fast', 'backup-model'],
     'createMinimalTree must keep the complete runtime snapshot');
   assert.equal(tree.root.nodes.find(node => node.type === 'target').models[0].model, 'fast');
   assert.equal(hardCodes(RTGraph.validate(tree)).length, 0);
-  assert.throws(() => RTGraph.createMinimalTree('fast'), /运行配置/);
-  assert.throws(() => RTGraph.createMinimalTree('unknown-model', parsed.tree.runtime), /unknown-model/);
+  assert.throws(() => RTDocument.createMinimalTree('fast'), /运行配置/);
+  assert.throws(() => RTDocument.createMinimalTree('unknown-model', parsed.tree.runtime), /unknown-model/);
 });
 
 for (const fixture of FIXTURES) {

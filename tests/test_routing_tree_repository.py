@@ -7,6 +7,7 @@ import pytest
 
 from router.routing.tree import tree_behavior_dict, tree_from_dict, tree_revision_of
 from router.routing.snapshot import build_snapshot
+from router.store import file_batch
 from router.store.routing_trees import (
     GraphAlreadyExistsError,
     GraphConflictError,
@@ -32,9 +33,9 @@ def test_create_stores_export_document_and_external_identity(repo):
     created = repo.create(tree_from_dict(tree_dict()))
     path = repo.root / "graphs" / "main.json"
     document = json.loads(path.read_text(encoding="utf-8"))
-    assert document["kind"] == "sr-routing-graph" and document["version"] == 4
+    assert document["kind"] == "sr-routing-graph" and document["version"] == 7
     assert "id" not in document
-    assert document["departments"] == [] and document["enabled"] is False
+    assert document["root_token_id"] == 0 and document["enabled"] is False
     assert document["default"] is False
     assert created.document_sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
     assert created.enabled is False and created.default is False
@@ -232,30 +233,6 @@ def test_question_option_order_changes_revision(repo):
     assert [option.key for option in second.root.nodes[1].options] == ["strong", "easy"]
 
 
-def test_copy_preserves_layout_and_display(repo):
-    raw = tree_dict("source")
-    raw["root"]["nodes"][0]["title"] = "请求入口"
-    raw["canvas"]["start"] = {"x": 40, "y": 60}
-    raw["root"]["nodes"][-1]["title"] = "展示说明"
-    source = repo.create(tree_from_dict(raw))
-
-    copied = repo.copy("source", "copy", "副本")
-
-    assert copied.enabled is False
-    assert copied.name == "副本"
-    assert copied.tree_revision == source.tree_revision
-    assert copied.root.nodes[0].title == "请求入口"
-    assert (copied.root.nodes[0].position.x, copied.root.nodes[0].position.y) == (40.0, 60.0)
-    assert copied.root.nodes[-1].title == "展示说明"
-
-
-def test_copy_of_enabled_default_forces_lifecycle_off(repo):
-    source = repo.create(tree_from_dict(tree_dict("main", enabled=True, default=True)))
-    copied = repo.copy("main", "copy", "副本")
-    assert copied.enabled is False and copied.default is False
-    assert copied.tree_revision == source.tree_revision
-    assert [tree.id for tree in repo.enabled()] == ["main"]
-
 
 def test_stage_updates_orders_default_last_and_commits(repo):
     main = repo.create(tree_from_dict(tree_dict("main", enabled=True, default=True)))
@@ -310,3 +287,68 @@ def test_invalid_document_raises_storage_error(repo):
         repo.get("main")
     with pytest.raises(GraphStorageError):
         repo.enabled()
+
+
+class SimulatedCrash(Exception):
+    pass
+
+
+def test_initialize_recovers_a_partially_replaced_default_switch(repo, monkeypatch):
+    main = repo.create(tree_from_dict(tree_dict("main", enabled=True, default=True)))
+    other = repo.create(tree_from_dict(tree_dict("other", enabled=True)))
+    before = {
+        "main": (repo.root / "graphs" / "main.json").read_bytes(),
+        "other": (repo.root / "graphs" / "other.json").read_bytes(),
+    }
+    unrelated = repo.root / "keep.txt"
+    unrelated.write_text("keep", encoding="utf-8")
+    batch = repo.stage_updates([
+        (replace(main, default=False), main.document_sha256),
+        (replace(other, default=True), other.document_sha256),
+    ])
+    real_replace = file_batch.replace_staged
+    calls = 0
+
+    def replace_then_crash(staged_path, path):
+        nonlocal calls
+        calls += 1
+        if calls <= 2:  # 恢复日志一次原子替换 + 第一份图文件替换
+            return real_replace(staged_path, path)
+        raise SimulatedCrash()
+
+    monkeypatch.setattr(file_batch, "replace_staged", replace_then_crash)
+    with pytest.raises(SimulatedCrash):
+        batch.commit()
+    assert repo.get("main").default is False
+    assert repo.get("other").default is False
+
+    monkeypatch.setattr(file_batch, "replace_staged", real_replace)
+    RoutingTreeRepo(repo.root).initialize()
+
+    assert (repo.root / "graphs" / "main.json").read_bytes() == before["main"]
+    assert (repo.root / "graphs" / "other.json").read_bytes() == before["other"]
+    assert unrelated.read_text(encoding="utf-8") == "keep"
+    assert not (repo.root / ".routepilot-file-batch.json").exists()
+
+
+def test_failed_rollback_keeps_recovery_evidence_until_restart(repo, monkeypatch):
+    created = repo.create(tree_from_dict(tree_dict("main")))
+    before = (repo.root / "graphs" / "main.json").read_bytes()
+    batch = repo.stage_updates([
+        (replace(created, name="新名字"), created.document_sha256),
+    ])
+    batch.commit()
+    real_atomic_write = file_batch.atomic_write
+
+    def fail_rollback(*_args):
+        raise OSError("disk still failing")
+
+    monkeypatch.setattr(file_batch, "atomic_write", fail_rollback)
+    with pytest.raises(GraphStorageError):
+        batch.rollback()
+    assert (repo.root / ".routepilot-file-batch.json").exists()
+
+    monkeypatch.setattr(file_batch, "atomic_write", real_atomic_write)
+    RoutingTreeRepo(repo.root).initialize()
+    assert (repo.root / "graphs" / "main.json").read_bytes() == before
+    assert not (repo.root / ".routepilot-file-batch.json").exists()

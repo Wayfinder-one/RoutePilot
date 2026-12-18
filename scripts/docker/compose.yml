@@ -1,22 +1,37 @@
-# Standalone RoutePilot: the decision kernel plus the optional peripheral
-# console (design §3/§4.1/§8).  Both containers are built from the same image
-# path (scripts/docker/docker-build.sh); only the entry-point argument differs.
+# Standalone RoutePilot v7: the decision kernel (Core) plus the console
+# (Peripheral).  Both containers are built from the same image path
+# (scripts/docker/docker-build.sh); only the entry-point argument differs.
 #
-#   core    — owns the graph JSON directory; reads the JEV key from its env and
-#             sends decision events to the console; never calls a model upstream.
-#   console — console/SQLite/standalone model data plane; graph admin is proxied
-#             to the kernel.  It runs two listeners (C1/I5):
+#   core    — decision kernel: owns the graph + JEV catalog PVC root, resolves
+#             managed-JEV keys from token-factory per catalog ``token_id``
+#             (there is no JEV key in any config file or env variable), sends
+#             decision events to the console; never calls a model upstream.
+#   console — console/SQLite/standalone model data plane; graph and JEV-catalog
+#             admin is proxied to the kernel.  It runs two listeners (C1/I5):
 #               * public: 8401 in-container, published ONLY on host loopback
 #                 (127.0.0.1:8401 by default) — console, /admin and /v1;
 #               * internal: 8400 in-container, never published — the kernel's
 #                 decision-event receiver (POST /internal/v1/decision-logs).
 #             The kernel reaches it as http://console:8400 (see core-config.json).
 #
-# Secrets: the kernel JEV key comes from the shell/CI secret store.  The console
-# seeds the built-in first-deployment admin (admin@test.com / 1qaz@WSX) when
+# Secrets: token-factory admin credentials come from the shell/CI secret store
+# (compose reads them from the environment).  An empty base URL means
+# token-factory is not configured: the token catalog and managed-JEV key
+# lookup report 503 while graphs without JEV keep serving.  The console seeds
+# the built-in first-deployment admin (admin@test.com / 1qaz@WSX) when
 # ROUTER_ADMIN_EMAIL / ROUTER_ADMIN_PASSWORD are not set; a private deployment
-# overrides them explicitly.  Only non-secret values are interpolated here; see
-# env.compose.example.
+# overrides them explicitly.  Only non-secret values are interpolated here;
+# see env.compose.example.
+#
+# Optional VictoriaLogs (long-term decision-log store, Console-side): OFF by
+# default — the console keeps its bounded in-memory ring only.  To enable it:
+#   1. docker compose --profile victorialogs up -d
+#   2. inside the "logging" block of core-config.json add
+#      "store": "victorialogs" and point "logging.victorialogs.url" at
+#      http://victorialogs:9428 — these are Console-only fields; Core ignores
+#      them (its sink keeps delivering to the console receiver);
+#   3. set ROUTER_VICTORIALOGS_USERNAME / ROUTER_VICTORIALOGS_PASSWORD only
+#      when the store requires Basic auth (credentials never go in core.json).
 name: routepilot
 
 services:
@@ -26,9 +41,15 @@ services:
     restart: unless-stopped
     environment:
       ROUTER_CONFIG: /etc/routepilot/config.json
-      ROUTER_JEV_API_KEY: ${ROUTER_JEV_API_KEY:-}
+      # token-factory management plane: the kernel fetches managed-JEV keys by
+      # catalog token_id at snapshot build time.  Empty = not configured.
+      ROUTER_TOKEN_FACTORY_BASE_URL: ${ROUTER_TOKEN_FACTORY_BASE_URL:-}
+      ROUTER_TOKEN_FACTORY_ADMIN_TOKEN: ${ROUTER_TOKEN_FACTORY_ADMIN_TOKEN:-}
+      ROUTER_TOKEN_FACTORY_ADMIN_USER_ID: ${ROUTER_TOKEN_FACTORY_ADMIN_USER_ID:-0}
     volumes:
       - ./core-config.json:/etc/routepilot/config.json:ro
+      # Core PVC root: graph JSON (graphs/ subdirectory) and the managed-JEV
+      # catalog jev-services.json both live under this one volume.
       - core-graphs:/data/graphs
     healthcheck:
       test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8400/healthz', timeout=2).status == 200 else 1)"]
@@ -44,13 +65,28 @@ services:
     environment:
       ROUTER_CORE_URL: http://core:8400
       ROUTER_DB: /data/routepilot.db
+      # The same core.json as the kernel (providers/time periods/logging
+      # store).  Missing file would start an empty catalog; the file carries
+      # no secrets and the optional VictoriaLogs toggle lives here.
+      ROUTER_CONFIG: /etc/routepilot/config.json
+      # token-factory token catalog for the console UI (same names and
+      # semantics as the kernel; empty = not configured, endpoints 503).
+      ROUTER_TOKEN_FACTORY_BASE_URL: ${ROUTER_TOKEN_FACTORY_BASE_URL:-}
+      ROUTER_TOKEN_FACTORY_ADMIN_TOKEN: ${ROUTER_TOKEN_FACTORY_ADMIN_TOKEN:-}
+      ROUTER_TOKEN_FACTORY_ADMIN_USER_ID: ${ROUTER_TOKEN_FACTORY_ADMIN_USER_ID:-0}
+      # VictoriaLogs Basic auth, only read when logging.store=victorialogs;
+      # the store URL itself lives in core-config.json, never in env.
+      ROUTER_VICTORIALOGS_USERNAME: ${ROUTER_VICTORIALOGS_USERNAME:-}
+      ROUTER_VICTORIALOGS_PASSWORD: ${ROUTER_VICTORIALOGS_PASSWORD:-}
       # Public console listener: the only listener published to the host.
       ROUTER_HOST: 0.0.0.0
       ROUTER_PORT: "8401"
       # Kernel event receiver: separate internal listener, container-only (I5).
       ROUTER_INTERNAL_HOST: 0.0.0.0
       ROUTER_INTERNAL_PORT: "8400"
-      # Mandatory explicit administrator credentials (C1): no defaults.
+      # C1 administrator credentials: the built-in documented default
+      # (admin@test.com / 1qaz@WSX) works on every bind; a private deployment
+      # must override both explicitly.
       ROUTER_ADMIN_EMAIL: "${ROUTER_ADMIN_EMAIL:-admin@test.com}"
       ROUTER_ADMIN_PASSWORD: "${ROUTER_ADMIN_PASSWORD:-1qaz@WSX}"
     ports:
@@ -58,6 +94,7 @@ services:
       # to another host must change the bind address and accept the risk.
       - "127.0.0.1:8401:8401"
     volumes:
+      - ./core-config.json:/etc/routepilot/config.json:ro
       - console-data:/data
     depends_on:
       core:
@@ -70,7 +107,19 @@ services:
       start_period: 10s
       retries: 3
 
+  # Optional long-term decision-log store (Console-side background delivery
+  # only; log pages always read the console ring).  Gated behind a profile so
+  # the default `docker compose up` has no dependency on it.
+  victorialogs:
+    image: ${VICTORIALOGS_IMAGE:-victoriametrics/victoria-logs:v1.52.3}
+    profiles: ["victorialogs"]
+    restart: unless-stopped
+    volumes:
+      - victorialogs-data:/victoria-logs-data
+
 volumes:
-  # Kernel graph JSON only; never shared with the console SQLite volume.
+  # Core PVC root: graph JSON directory + jev-services.json catalog; never
+  # shared with the console SQLite volume.
   core-graphs:
   console-data:
+  victorialogs-data:

@@ -19,8 +19,10 @@ import {
   EXAMPLE_TARGETS,
   HISTORY_LIMIT,
   MIN_K,
+  JEV_MODEL,
   MOD,
   S1_NOW,
+  mockState,
   TREE_ID,
   api,
   appSnapshot,
@@ -31,6 +33,7 @@ import {
   clickCanvasAction,
   clickEdge,
   clickNode,
+  configureCopiedTreeAsBaseline,
   danglingEdgeIds,
   draftStatus,
   dragLibraryItem,
@@ -45,6 +48,7 @@ import {
   issueCodes,
   mockBase,
   openCanvas,
+  openEdgeConditionPop,
   openIssuesPanel,
   page,
   portPoint,
@@ -60,16 +64,54 @@ import {
   test,
   toastText,
   treeRuntimeFields,
+  bindTreeRoot,
   trySnapshot,
   waitCondPop,
   waitConfirmDialog,
   waitEdgeCondition,
   waitFor,
+  waitForDecisionLogs,
+  showInspectorTab,
   waitInspectorBranch,
   waitToastIncludes
 } from '../console_qa.mjs';
 
-/* 严格自包含 v4 文档：导入/保存只接受带完整四字段运行快照的文档。
+/* v6：启用图必须绑定主 KEY。QA 环境没有 token-factory，这里按主 KEY 选择器
+   写回草稿的同一路径（app.change('root-token', …)）绑定后立即保存，再让用例去启用。 */
+async function bindDraftRoot(rootTokenId) {
+  await page.evaluate(async root => {
+    const { app } = await import('/console/routing/app.js');
+    app.change('root-token', tree => { tree.root_token_id = root; });
+  }, rootTokenId);
+  await saveNow();
+}
+
+/* 空草稿契约（spec §6.2）：新建组不带任何模型，而普通保存仍要求 target 有模型
+   （422 target_models_required）。QA 没有 token-factory，无法从主 KEY 拉模型，
+   因此这里把基线快照的 provider/模型写进当前草稿并给 target 挂一个模型——与画布
+   选择模型时「把模型补进运行快照」的路径同效，用于继续走保存/启用生命周期。 */
+async function injectBaselineModel(modelId) {
+  /* 普通保存走「完整画布校验」：除 target 模型外还要求 JEV 与服务目录同源，
+     因此这里整份四字段快照一起写进草稿（等价于绑主 KEY 后在画布内选模型+服务）。 */
+  await page.evaluate(async payload => {
+    const { app } = await import('/console/routing/app.js');
+    app.change('models', tree => {
+      tree.runtime.backends = JSON.parse(JSON.stringify(payload.backends));
+      tree.runtime.jev = JSON.parse(JSON.stringify(payload.jev));
+      tree.runtime.jev_window = JSON.parse(JSON.stringify(payload.jev_window));
+      tree.runtime.time_periods = JSON.parse(JSON.stringify(payload.time_periods));
+      const target = tree.root.nodes.find(node => node.type === 'target');
+      if (target) {
+        target.models = [{ model: payload.modelId, reasoning: null }];
+      }
+    });
+  }, {
+    ...runtimeDocumentFields(BASELINE_RUNTIME),
+    modelId: modelId || BASELINE_RUNTIME.backends.models[0].id,
+  });
+}
+
+/* 严格自包含 v7 文档：导入/保存只接受带完整四字段运行快照的文档。
    以仓库示例文档（EXAMPLE）为基线构造，可按用例覆盖 name/sticky/root 等字段。 */
 /* 内部运行快照 → 导入文档的扁平四字段（Node 侧 helper）。 */
 function runtimeDocumentFields(runtime) {
@@ -84,9 +126,9 @@ function runtimeDocumentFields(runtime) {
 function strictDocument(overrides) {
   const document = {
     kind: 'sr-routing-graph',
-    version: 4,
+    version: 7,
     name: EXAMPLE.name,
-    departments: JSON.parse(JSON.stringify(EXAMPLE.departments || [])),
+    root_token_id: EXAMPLE.root_token_id || 0,
     enabled: EXAMPLE.enabled === true,
     default: EXAMPLE.default === true,
     timezone: EXAMPLE.timezone,
@@ -127,12 +169,12 @@ async function expectImportReason(reason) {
     'import rejection still showed only the generic prefix: ' + actual);
 }
 
-/* 与页面同一份 graph.js 计算「导入会给出的具体原因」：UI 必须把它显示出来，
+/* 与页面同一份 document.js 计算「导入会给出的具体原因」：UI 必须把它显示出来，
    而不是丢掉原因只报问题数量（断言的判别点在 UI 装配，不在文案字面）。 */
 async function parseImportReason(document) {
   const reason = await page.evaluate(async payload => {
-    const RTGraph = await import('/console/routing/graph.js');
-    const result = RTGraph.parseImport(JSON.stringify(payload));
+    const RTDocument = await import('/console/routing/document.js');
+    const result = RTDocument.parseImport(JSON.stringify(payload));
     const issues = Array.isArray(result.issues) ? result.issues : [];
     const issue = issues.find(item => item.code === 'graph_parse_error') || issues[0] || null;
     return (issue && issue.zh) || result.error || '';
@@ -663,12 +705,10 @@ test('Task 10 · a noul question output connects to an AND gate slot', async () 
     'choice option output port is not in the right-edge zone');
 });
 
-test('Task 10 · a condition chip opens the condition overlay and Esc closes it', async () => {
+test('condition popup closes with Esc in edge context', async () => {
   await openCanvas();
-  /* Start-edge chips stay clickable until Task 2 makes them static; use an editable edge here. */
   const edgeId = 'e-cap-strong-and-power';
-  const chip = page.locator(`#cvNodes [data-cond-edge="${edgeId}"]`);
-  await chip.click();
+  await openEdgeConditionPop(edgeId);
   const pop = await page.evaluate(() => ({
     hidden: document.getElementById('cvCondPop').hidden,
     edgeId: document.getElementById('cvCondPop').dataset.edgeId
@@ -677,6 +717,39 @@ test('Task 10 · a condition chip opens the condition overlay and Esc closes it'
   assert.equal(pop.edgeId, edgeId);
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('#cvCondPop').isHidden(), true);
+});
+
+test('edge-owned conditions · card and node summaries stay read-only and sync from edge editor', async () => {
+  await openCanvas();
+  const edgeId = 'e-cap-strong-and-power';
+  const original = (await edgeOf(edgeId)).condition;
+  const label = page.locator(`#cvNodes [data-cond-edge="${edgeId}"]`);
+
+  assert.equal(await label.evaluate(element => element.tagName), 'SPAN');
+  assert.equal(await label.evaluate(element => getComputedStyle(element).cursor), 'default');
+  await label.click();
+  await expectNever(() => !document.getElementById('cvCondPop').hidden,
+    'card condition summary opened the condition editor');
+  assert.deepEqual((await edgeOf(edgeId)).condition, original);
+
+  await clickEdge(edgeId);
+  await waitInspectorBranch('edge', edgeId);
+  await showInspectorTab('body');
+  await page.locator('#cvInspectorBody [data-cond-field="op"]').selectOption('neq');
+  await page.locator('#cvInspectorBody [data-cond-field="value"]').fill('0.7');
+  await page.locator('#cvInspectorBody [data-act="ins-save-edge"]').click();
+  await waitEdgeCondition(edgeId, { op: 'neq', value: 0.7 });
+  assert.equal((await label.textContent()).trim(), '≠ 0.7');
+
+  await clickNode('and-power');
+  await waitInspectorBranch('node', 'and-power');
+  await showInspectorTab('link');
+  const inspectorSummary = page.locator(`#cvInspectorBody [data-cond-edge="${edgeId}"]`);
+  assert.equal(await inspectorSummary.evaluate(element => element.tagName), 'SPAN');
+  assert.equal((await inspectorSummary.textContent()).trim(), '≠ 0.7');
+
+  await clickCanvasAction('cvUndo');
+  await waitEdgeCondition(edgeId, original);
 });
 
 test('7.4-04-port-type-and-reject-reasons', async () => {
@@ -705,23 +778,171 @@ test('7.4-04-port-type-and-reject-reasons', async () => {
     assert.equal(now.edges.length, before.edges.length, 'invalid drop changed the edge count');
 }
 
-  /* 类型/结构不兼容：条件节点没有输入槽位，拖到它上面不得高亮任何兼容端口。 */
-  const condBox = await page.locator('[data-node-id="cond-text"]').boundingBox();
-  assert.ok(condBox, 'condition node not visible');
-  await dragPort('capability', 'prob.easy',
-    { x: condBox.x + condBox.width / 2, y: condBox.y + 14 },
-    {
-      beforeUp: async () => {
-        assert.equal(await page.evaluate(() =>
-          document.querySelector('[data-node-id="cond-text"]')
-            .querySelectorAll('.is-compatible, .is-incompatible').length), 0,
-        'a node without input slots was highlighted as a drop target');
+  /* v7（Task 4）：condition 也有输入槽位。示例图的 cond-text.in_1 已被 start 占用，
+     拖到已占用的条件槽位仍要按「占用」拒绝，且不建边。 */
+  await clearToasts();
+  const condInbound = (await appSnapshot()).edges.find(edge => edge.target === 'cond-text');
+  assert.ok(condInbound && condInbound.target_port === 'in_1',
+    'fixture precondition: cond-text.in_1 must already be occupied by its start edge');
+  await dragPort('capability', 'prob.easy', { node: 'cond-text', port: 'in_1' }, {
+    beforeUp: async () => {
+      const compatible = await page.evaluate(() =>
+        document.querySelector('[data-node-id="cond-text"] [data-port-id="in_1"]').classList.contains('is-compatible'));
+      assert.equal(compatible, false, 'an occupied condition slot was highlighted as compatible');
 }
 });
-  assert.equal(await page.locator('#cvQuick').isHidden(), true,
-    'dropping on an incompatible node opened quick-create');
+  await page.waitForFunction(() => document.getElementById('cvToast').textContent.trim().length > 0, null, { timeout: 3000 });
+  assert.match(await toastText(), /占用/,
+    'dragging onto an occupied condition slot did not report the slot-conflict reason');
   assert.equal((await appSnapshot()).edges.length, before.edges.length,
-    'dropping on an incompatible node created an edge');
+    'an occupied condition slot accepted a second edge');
+});
+
+test('v7 · dragging start onto an empty condition input slot creates the edge', async () => {
+  await ensureBaselineTree();
+  await openCanvas();
+  /* 示例图两个条件节点已各有 start 入边；这里从库里新建一个条件，in_1 才是空槽位。 */
+  const point = await blankPoint();
+  assert.ok(point, 'no blank canvas point for the condition drop');
+  const idsBefore = await page.evaluate(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return (app.graph.nodes.map(node => node.id));
+});
+  await dragLibraryItem('condition-text', point);
+  const condId = await page.evaluate(async ids => {
+    const { app } = await import('/console/routing/app.js');
+    const created = app.graph.nodes.filter(node =>
+      node.type === 'condition' && node.source === 'text' && !ids.includes(node.id));
+    return (created.length ? created[created.length - 1].id : null);
+}, idsBefore);
+  assert.ok(condId, 'the condition node was not created from the library');
+  /* v7 前置：条件卡片必须渲染输入槽的 DOM 锚点，否则这条拖线会被画布静默丢弃。 */
+  assert.equal(await page.locator(
+    `[data-node-id="${condId}"] [data-port-id="in_1"][data-port-dir="in"]`).count(), 1,
+  'the condition card does not render an in_1 input-slot port anchor');
+  const emptyRow = page.locator(`[data-node-id="${condId}"] .rtc-slot[data-slot="in_1"]`);
+  assert.equal(await emptyRow.getAttribute('data-edge'), null,
+    'the new condition slot must start empty');
+  const before = await appSnapshot();
+  await dragPort('start', 'out', { node: condId, port: 'in_1' }, {
+    beforeUp: async () => {
+      const state = await page.evaluate(id => {
+        const slot = document.querySelector(`[data-node-id="${id}"] [data-port-id="in_1"][data-port-dir="in"]`);
+        return {
+          compatible: !!slot && slot.classList.contains('is-compatible'),
+          incompatible: !!slot && slot.classList.contains('is-incompatible')
+};
+}, condId);
+      assert.equal(state.compatible, true, 'the empty condition slot was not highlighted as compatible');
+      assert.equal(state.incompatible, false, 'the empty condition slot was highlighted as incompatible');
+}
+});
+  const after = await appSnapshot();
+  assert.equal(after.edges.length, before.edges.length + 1,
+    'drag start → condition did not add exactly one edge');
+  const edge = after.edges.find(item =>
+    item.source === 'start' && item.target === condId && item.target_port === 'in_1');
+  assert.ok(edge, 'drag start → condition in_1 did not create the edge');
+  assert.equal(edge.source_port, 'out');
+  assert.equal(edge.condition, null, 'a boolean start edge must not carry a comparison condition');
+  /* 槽位行必须从「空槽」换成真实边（DOM 断言，不只查 store）。 */
+  const occupiedRow = page.locator(`[data-node-id="${condId}"] .rtc-slot[data-slot="in_1"]`);
+  assert.equal(await occupiedRow.getAttribute('data-edge'), edge.id,
+    'the condition card did not render the occupied slot row for the new edge');
+  assert.equal(await occupiedRow.locator('.rtc-slot-src').getAttribute('title'),
+    `start.out → ${condId}.in_1`, 'the slot row does not describe the start source');
+  const wired = await page.evaluate(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return (app.issues.filter(issue => issue.code === 'node_unreachable').map(issue => issue.node_id));
+});
+  assert.deepEqual(wired, [], 'the wired condition is still reported as unreachable');
+});
+
+test('v7 · a floating condition save is rejected as node_unreachable and succeeds once start feeds it', async () => {
+  await ensureBaselineTree();
+  await openCanvas();
+  const point = await blankPoint();
+  assert.ok(point, 'no blank canvas point for the condition drop');
+  const idsBefore = await page.evaluate(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return (app.graph.nodes.map(node => node.id));
+});
+  await dragLibraryItem('condition-text', point);
+  const condId = await page.evaluate(async ids => {
+    const { app } = await import('/console/routing/app.js');
+    const created = app.graph.nodes.filter(node =>
+      node.type === 'condition' && node.source === 'text' && !ids.includes(node.id));
+    return (created.length ? created[created.length - 1].id : null);
+}, idsBefore);
+  assert.ok(condId, 'the condition node was not created from the library');
+
+  /* 第一步：浮空 condition 保存必须被服务端 node_unreachable 拒绝（PUT 422）。 */
+  expectHttpStatusError({ url: /\/admin\/trees\/power-priority$/, status: /422/ });
+  try {
+    await clearToasts();
+    await clickCanvasAction('cvSave');
+    await waitFor(async id => {
+      const { app } = await import('/console/routing/app.js');
+      /* 只有拿到服务端 422 issue 才会同时出现「校验条展开 + 该节点不可达」。 */
+      return (!document.getElementById('cvIssues').hidden &&
+        app.issues.some(issue => issue.code === 'node_unreachable' && issue.node_id === id));
+}, condId, { timeout: 8000 });
+    await page.waitForTimeout(300);
+    assert.equal(expectedHttpStatusErrors.length, 0,
+      'the scoped 422 for the floating condition save was not observed at PUT /admin/trees/power-priority');
+} finally {
+    resetExpectedHttpStatusErrors();
+}
+  const rejection = await page.evaluate(async id => {
+    const { app } = await import('/console/routing/app.js');
+    const issue = app.issues.find(item => item.code === 'node_unreachable' && item.node_id === id);
+    return (issue ? {
+      level: issue.level,
+      kind: issue.params && issue.params.kind,
+      zh: issue.zh,
+      kindOfDraft: app.kind()
+} : null);
+}, condId);
+  assert.ok(rejection, 'the floating condition produced no node_unreachable issue');
+  assert.equal(rejection.level, 'hard');
+  assert.equal(rejection.kind, 'condition', 'node_unreachable must carry params.kind=condition');
+  assert.match(rejection.zh, new RegExp('condition 节点不可达：' + condId),
+    'the rejection text does not name the floating condition: ' + rejection.zh);
+  assert.match(rejection.zh, /v7 要求所有节点从 start 可达/,
+    'the rejection text does not state the v7 single-root rule: ' + rejection.zh);
+  /* 用户可见：保存失败 toast（N 个校验问题）+ 校验条里的同一条文案。 */
+  await waitToastIncludes(await page.evaluate(async () => {
+    const { tf } = await import('/console/i18n.js');
+    return (tf('cv.toastSaveIssues', { n: 1 }));
+}));
+  assert.equal(await page.locator('#cvIssues').isVisible(), true,
+    'a rejected floating save did not reveal the validation bar');
+  const panelText = await page.locator('#cvIssues').innerText();
+  assert.ok(panelText.includes('condition 节点不可达：' + condId),
+    'the validation bar hid the unreachable condition: ' + panelText);
+  assert.equal(rejection.kindOfDraft, 'behavior', 'a rejected save cleaned the draft');
+
+  /* 第二步：把 start 拖到条件输入槽后，同一份草稿必须保存成功。 */
+  await dragPort('start', 'out', { node: condId, port: 'in_1' });
+  await waitFor(async id => {
+    const { app } = await import('/console/routing/app.js');
+    return (app.graph.edges.some(edge => edge.source === 'start' && edge.target === id) &&
+      !app.issues.some(issue => issue.code === 'node_unreachable'));
+}, condId, { timeout: 4000 });
+  await saveNow();
+  const treeId = await page.evaluate(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return (app.treeId);
+});
+  const saved = await serverTree(treeId);
+  const savedEdge = saved.root.edges.find(edge => edge.source === 'start' && edge.target === condId);
+  assert.ok(savedEdge, 'the saved document lost the start → condition edge');
+  assert.equal(savedEdge.source_port, 'out');
+  assert.equal(savedEdge.target_port, 'in_1');
+  assert.equal(savedEdge.condition, null);
+  assert.equal(saved.root.nodes.some(node => node.id === condId), true,
+    'the saved document lost the condition node');
+  await ensureBaselineTree();
 });
 
 test('Task 10 · output dropped on blank opens quick-create; dropping on an illegal node only cancels', async () => {
@@ -932,11 +1153,10 @@ test('Task 10 · Delete/Backspace do nothing while an input is focused', async (
   assert.equal(after.nodes.length, before.nodes.length);
 });
 
-test('7.4-06-condition-edit-dual-entry-dirty-undo', async () => {
+test('7.4-06-condition-edit-edge-context-dirty-undo', async () => {
   await openCanvas();
   const edgeId = 'e-cap-strong-and-power';
-  await page.locator(`#cvNodes [data-cond-edge="${edgeId}"]`).click();
-  await waitCondPop(edgeId);
+  await openEdgeConditionPop(edgeId);
 
   const operators = await page.evaluate(() => Array.from(
     document.querySelectorAll('#cvCondPop [data-cond-field="op"] option'))
@@ -962,7 +1182,7 @@ test('7.4-06-condition-edit-dual-entry-dirty-undo', async () => {
     assert.deepEqual((await appSnapshot()).history, historyBefore, 'a rejected condition entered the history stack');
 }
 
-  /* Valid path through the slot chip entry. */
+  /* Valid path through the line-context popup component. */
   await page.locator('#cvCondPop [data-cond-field="op"]').selectOption('lte');
   await page.locator('#cvCondPop [data-cond-field="value"]').fill('0.42');
   await page.locator('#cvCondPop [data-act="cond-confirm"]').click();
@@ -974,11 +1194,6 @@ test('7.4-06-condition-edit-dual-entry-dirty-undo', async () => {
 
 }, edgeId);
   assert.equal(await page.locator('#cvCondPop').isHidden(), true);
-  const focusedEdge = await page.evaluate(() => {
-    const active = document.activeElement;
-    return active && active.dataset ? (active.dataset.condEdge || '') : '';
-});
-  assert.equal(focusedEdge, edgeId, 'condition confirm did not return focus to the re-rendered condition chip');
   const chipText = (await page.locator(`#cvNodes [data-cond-edge="${edgeId}"]`).textContent()).trim();
   assert.equal(chipText, '≤ 0.42');
   let snapshot = await appSnapshot();
@@ -1012,6 +1227,7 @@ test('7.4-06-condition-edit-dual-entry-dirty-undo', async () => {
 
   /* Bad numbers must be rejected through the inspector entry too (same contract). */
   const inspectorHistoryBefore = (await appSnapshot()).history;
+  await showInspectorTab('body');
   for (const raw of ['', '   ', 'NaN', 'Infinity', '1e10', '-1000000001', 'abc']) {
     await page.locator('#cvInspectorBody [data-cond-field="op"]').selectOption('gt');
     await page.locator('#cvInspectorBody [data-cond-field="value"]').fill(raw);
@@ -1047,14 +1263,34 @@ test('7.4-06-condition-edit-dual-entry-dirty-undo', async () => {
   assert.deepEqual((await appSnapshot()).history, { undo: false, redo: true });
 });
 
-test('Task 11 · boolean conditions use a negation switch from both entries', async () => {
+test('Task 11 · boolean condition editor and edge inspector share semantics', async () => {
   await openCanvas();
   const edgeId = 'e-selected-easy-light';
-  await page.locator(`#cvNodes [data-cond-edge="${edgeId}"]`).click();
-  await waitCondPop(edgeId);
+  /* 取反是「复选框 + 文字」一行：.field 的纵向布局与 input{width:100%} 会把它
+     拉成上下两行、复选框横跨整个表单（2026-12-04 用户截图报告）。 */
+  async function assertNegateInline(selector, where) {
+    const row = await page.evaluate(sel => {
+      const label = document.querySelector(sel);
+      const box = label.querySelector('input');
+      const text = label.querySelector('span');
+      const a = box.getBoundingClientRect();
+      const b = text.getBoundingClientRect();
+      return {
+        sameRow: Math.abs((a.top + a.height / 2) - (b.top + b.height / 2)) <= 2,
+        inline: b.left >= a.right - 1,
+        width: a.width
+      };
+    }, selector);
+    assert.equal(row.sameRow, true, where + ' negate checkbox and its label are on different rows');
+    assert.equal(row.inline, true, where + ' negate label is not placed after the checkbox');
+    assert.ok(row.width < 30, where + ' negate checkbox is stretched to the form width');
+  }
+
+  await openEdgeConditionPop(edgeId);
   assert.equal(await page.locator('#cvCondPop [data-cond-field="bool"]').count(), 0);
   assert.equal(await page.locator('#cvCondPop [data-cond-field="negate"]').count(), 1);
   assert.equal(await page.locator('#cvCondPop [data-cond-field="negate"]').isChecked(), false);
+  await assertNegateInline('#cvCondPop .rtc-cond-negate', 'edge popup');
 
   await page.locator('#cvCondPop [data-cond-field="negate"]').check();
   await page.locator('#cvCondPop [data-act="cond-cancel"]').click();
@@ -1063,20 +1299,14 @@ test('Task 11 · boolean conditions use a negation switch from both entries', as
   assert.deepEqual((await appSnapshot()).history, { undo: false, redo: false });
   assert.equal((await appSnapshot()).kind, 'clean');
 
-  await page.locator(`#cvNodes [data-cond-edge="${edgeId}"]`).click();
-  await waitCondPop(edgeId);
+  await openEdgeConditionPop(edgeId);
   await page.locator('#cvCondPop [data-cond-field="negate"]').check();
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('#cvCondPop').isHidden(), true);
   assert.equal((await edgeOf(edgeId)).condition, null);
   assert.equal((await appSnapshot()).kind, 'clean');
-  assert.equal(await page.evaluate(() =>
-    document.activeElement && document.activeElement.dataset
-      ? document.activeElement.dataset.condEdge || '' : ''
-  ), edgeId, 'Esc did not return focus to the condition chip');
 
-  await page.locator(`#cvNodes [data-cond-edge="${edgeId}"]`).click();
-  await waitCondPop(edgeId);
+  await openEdgeConditionPop(edgeId);
   await page.locator('#cvCondPop [data-cond-field="negate"]').check();
   await page.locator('#cvCondPop [data-act="cond-confirm"]').click();
   await waitEdgeCondition(edgeId, { op: 'is', value: false });
@@ -1092,8 +1322,7 @@ const RTCondPop = await import('/console/routing/condpop.js');
     return (t('cv.cond.negated'));
 }));
 
-  await page.locator(`#cvNodes [data-cond-edge="${edgeId}"]`).click();
-  await waitCondPop(edgeId);
+  await openEdgeConditionPop(edgeId);
   assert.equal(await page.locator('#cvCondPop [data-cond-field="negate"]').isChecked(), true);
   await page.locator('#cvCondPop [data-cond-field="negate"]').uncheck();
   await page.locator('#cvCondPop [data-act="cond-confirm"]').click();
@@ -1116,6 +1345,8 @@ const RTCondPop = await import('/console/routing/condpop.js');
   assert.equal(await page.locator(
     '#cvInspectorBody [data-ins-branch="edge"]'
   ).getAttribute('data-edge-type'), 'boolean');
+  await showInspectorTab('body');
+  await assertNegateInline('#cvInspectorBody .rtc-cond-negate', 'edge inspector');
   await page.locator('#cvInspectorBody [data-cond-field="negate"]').check();
   await page.locator('#cvInspectorBody [data-act="ins-save-edge"]').click();
   await waitEdgeCondition(edgeId, { op: 'is', value: false });
@@ -1202,6 +1433,7 @@ test('Task 11 · validate-bar edge and graph issues locate and open the same con
     const { app, store } = await import('/console/routing/app.js');
     return (app.kit.getSelection());
 }), { kind: null, id: null });
+  await showInspectorTab('body');
   await page.locator('#cvInspectorBody [data-field="fallback"]').selectOption('standard-target');
   await page.locator('#cvInspectorBody [data-act="ins-save-graph"]').click();
   await waitFor(async () => {
@@ -1250,6 +1482,7 @@ test('option-delete-cascades-edges', async () => {
   await openCanvas();
   await clickNode('capability');
   await waitInspectorBranch('node', 'capability');
+  await showInspectorTab('body');
   await page.locator('#cvInspectorBody [data-opt-row="strong"] [data-act="opt-delete"]').click();
   await page.waitForFunction(() => !document.getElementById('cvDeleteModal').hidden, null, { timeout: 3000 });
   assert.equal(await page.locator('#cvDeleteBody li').count(), 3);
@@ -1335,6 +1568,7 @@ test('Task 12 · save clears dirty while the undo history stays usable', async (
     return (app.kit.clearSelection());
 });
   await waitInspectorBranch('graph', 'root');
+  await showInspectorTab('body');
   await page.locator('#cvInspectorBody [data-field="name"]').fill('保存后仍可撤销');
   await page.locator('#cvInspectorBody [data-act="ins-save-graph"]').click();
   await waitFor(async () => {
@@ -1536,6 +1770,7 @@ const RTGraph = await import('/console/routing/graph.js');
   assert.equal(ui.state, 'draft', 'an unsaved draft must be projected as draft');
   assert.equal(ui.disableHidden, true, 'a disabled draft must not offer disable');
 
+  /* 新建走 POST create：空草稿合法，首次保存即可落盘（停用态）。 */
   await saveNow();
   const saved = await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
@@ -1559,6 +1794,16 @@ const RTGraph = await import('/console/routing/graph.js');
   assert.equal(ui.label, ui.enable, 'a saved clean disabled draft must offer enable');
   assert.equal(ui.state, 'disabled', 'a saved clean disabled draft must be projected as disabled');
   assert.equal(ui.disableHidden, true, 'a disabled draft must not offer disable');
+
+  /* v6：启用图必须绑定主 KEY。QA 没有 token-factory，按主 KEY 选择器写回
+     草稿的同一路径（app.change('root-token', …)）绑定一个测试主 KEY。 */
+  await page.evaluate(async () => {
+    const { app } = await import('/console/routing/app.js');
+    app.change('root-token', tree => { tree.root_token_id = 7; });
+  });
+  /* 普通保存走完整画布校验（target 模型 + JEV 目录）：空草稿必须补齐才能 PUT。 */
+  await injectBaselineModel();
+  await saveNow();
 
   await clickCanvasAction('cvEnable');
   await waitFor(async () => {
@@ -1638,6 +1883,13 @@ test('multi-graph lifecycle: default switch survives a save and disables into an
         await api('POST', '/admin/trees/' + TREE_ID + '/copy', { id, name });
       }
     }
+    /* v7 复制 = 待配置草稿（空模型、未绑 KEY）：启用前把基线画布 + 运行快照
+       写回（幂等：已配置的图被同一份快照再覆盖一次）。 */
+    await configureCopiedTreeAsBaseline(MAIN);
+    await configureCopiedTreeAsBaseline(FINANCE);
+    /* 副本继承基线主 KEY 5：先换成互不相同的主 KEY，否则第二张图启用即冲突。 */
+    await bindTreeRoot(MAIN, 5);
+    await bindTreeRoot(FINANCE, 2);
     await api('POST', '/admin/trees/' + TREE_ID + '/disable');
     const emptyStart = await api('GET', '/admin/trees');
     assert.deepEqual(emptyStart.graph_status.enabled_tree_ids, [],
@@ -1861,6 +2113,12 @@ test('multi-graph lifecycle: disabling the default graph with other graphs enabl
         await api('POST', '/admin/trees/' + TREE_ID + '/copy', { id, name });
       }
     }
+    /* v7 复制 = 待配置草稿（空模型）：启用前写回基线画布 + 运行快照。 */
+    await configureCopiedTreeAsBaseline(MAIN);
+    await configureCopiedTreeAsBaseline(FINANCE);
+    /* 副本继承基线主 KEY 5：换成互不相同的主 KEY，两张图才能同时启用。 */
+    await bindTreeRoot(MAIN, 5);
+    await bindTreeRoot(FINANCE, 2);
     /* 清空路由集后先启用 main（第一张启用图自动成为默认），再启用 finance。 */
     await api('POST', '/admin/trees/' + TREE_ID + '/disable');
     await api('POST', '/admin/trees/' + MAIN + '/enable');
@@ -2203,6 +2461,9 @@ test('7.4-13-save-enable-unsaved-badge', async () => {
     const { app, store } = await import('/console/routing/app.js');
     return (app.saved === null);
 });
+    await bindDraftRoot(8);
+    /* 空草稿保存/启用都要求 target 有模型：先注入基线模型再启用。 */
+    await injectBaselineModel();
     await clickCanvasAction('cvEnable');
     await waitFor(async () => {
     const { app, store } = await import('/console/routing/app.js');
@@ -2302,11 +2563,21 @@ test('Task 12 · a boot fallback draft saves as a new UUID-slice tree, not "loca
     assert.notEqual(draft.treeId, 'local');
     assert.equal(draft.nodes, 2);
     assert.equal(draft.kind, 'behavior');
-    /* 严格自包含：boot 兜底草稿从数据库目录 createRuntime() 得到完整四字段快照。 */
+    /* 严格自包含 + 空草稿契约（spec §6.2）：boot 兜底草稿不再从目录物化模型，
+       而是空草稿（models=[]、空 providers、jev:null），四字段仍然齐全。 */
     assert.deepEqual(Object.keys(draft.runtime).sort(),
       ['backends', 'jev', 'jev_window', 'time_periods']);
-    assert.ok(draft.runtime.backends.models.length >= 1,
-      'the fallback draft runtime has no model to route to');
+    assert.deepEqual(draft.runtime.backends.models, [],
+      'the blank fallback draft must not carry model entries');
+    assert.deepEqual(draft.runtime.backends.providers, [],
+      'the blank fallback draft must not carry provider entries');
+    assert.equal(draft.runtime.jev, null, 'the blank fallback draft must not bind a JEV service');
+    const draftTargets = await page.evaluate(async () => {
+      const { app } = await import('/console/routing/app.js');
+      return app.graph.nodes.filter(node => node.type === 'target').map(node => node.models || []);
+    });
+    draftTargets.forEach(models => assert.deepEqual(models, [],
+      'a blank fallback draft target must not list models'));
 
     const posted = page.waitForRequest(request =>
       request.method() === 'POST' && new URL(request.url()).pathname === '/admin/trees');
@@ -2346,15 +2617,15 @@ test('Task 12 · a boot fallback draft saves as a new UUID-slice tree, not "loca
 }
 });
 
-test('Task 12 · export downloads the complete v4 envelope including timezone and sticky', async () => {
+test('Task 12 · export downloads the complete v7 envelope including timezone and sticky', async () => {
   const baseline = await ensureBaselineTree();
   await openCanvas();
   const download = await exportViaUi();
-  assert.equal(download.name, TREE_ID + '.sr-routing-graph-v4.json');
+  assert.equal(download.name, TREE_ID + '.sr-routing-graph-v7.json');
   const parsed = JSON.parse(download.text);
   assert.equal(parsed.kind, 'sr-routing-graph');
-  assert.equal(parsed.version, 4);
-  assert.deepEqual(parsed.departments, []);
+  assert.equal(parsed.version, 7);
+  assert.equal(parsed.root_token_id, 5);
   /* 生命周期随服务端：基线组是启用图，导出必须保留 enabled/default=true。 */
   assert.equal(parsed.enabled, baseline.enabled === true);
   assert.equal(parsed.default, baseline.default === true);
@@ -2366,7 +2637,7 @@ test('Task 12 · export downloads the complete v4 envelope including timezone an
   assert.equal(parsed.root.edges.length, EXAMPLE_EDGES);
   assert.equal(parsed.root.otherwise_target, undefined);
   assert.equal(parsed.root.error_fallback, EXAMPLE_TARGETS.fallback);
-  /* 自包含文档：导出的 v4 文件必须带四运行字段（与保存 payload 同一形状），
+  /* 自包含文档：导出的 v7 文件必须带四运行字段（与保存 payload 同一形状），
      且服务端密钥/密钥状态不得出现在文件里。 */
   ['backends', 'jev', 'jev_window', 'time_periods'].forEach(field => {
     assert.ok(Object.prototype.hasOwnProperty.call(parsed, field),
@@ -2390,13 +2661,13 @@ test('envelope-roundtrip-preserves-revision', async () => {
   /* 源文档的 canonical 必须走 parseImport 的整树投影：手工拼 {name,...,root}
      会丢掉四运行字段，导入后的整树 canonical 就永远不相等。 */
   const sourceCanonical = await page.evaluate(async text => {
-    const RTGraph = await import('/console/routing/graph.js');
+    const RTDocument = await import('/console/routing/document.js');
 
-    const parsed = RTGraph.parseImport(text);
-    return parsed.ok ? RTGraph.behaviorCanonical(parsed.tree) : null;
+    const parsed = RTDocument.parseImport(text);
+    return parsed.ok ? RTDocument.behaviorCanonical(parsed.tree) : null;
 
 }, source.text);
-  assert.ok(sourceCanonical, 'the exported document no longer parses as a self-contained v4 document');
+  assert.ok(sourceCanonical, 'the exported document no longer parses as a self-contained v7 document');
   const parsedSource = JSON.parse(source.text);
 
   await clickCanvasAction('cvNewTree');
@@ -2420,7 +2691,7 @@ test('envelope-roundtrip-preserves-revision', async () => {
   { nodes: EXAMPLE_NODES, edges: EXAMPLE_EDGES }, { timeout: 8000 });
   const imported = await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
-const RTGraph = await import('/console/routing/graph.js');
+const RTDocument = await import('/console/routing/document.js');
     return (({
     id: app.treeId,
     treeId: app.tree.id,
@@ -2429,7 +2700,7 @@ const RTGraph = await import('/console/routing/graph.js');
     sticky: app.tree.sticky,
     runtime: app.tree.runtime,
     kind: app.kind(),
-    canonical: RTGraph.behaviorCanonical(app.tree),
+    canonical: RTDocument.behaviorCanonical(app.tree),
     canUndo: store.canUndo
 }));
 });
@@ -2537,13 +2808,15 @@ test('Task C2 · import replaces the runtime and the imported runtime reaches sa
   /* 自包含文档：导入必须整组替换 runtime（jev.model 是可观测差异）。 */
   const patched = JSON.parse(JSON.stringify(source));
   patched.name = '导入带自定义运行配置';
-  patched.jev.model = 'qa-imported-runtime';
+  /* 换成一个该 Key 在 SystemOne 集合里、且与基线不同的模型：启用图保存会真实
+     校验 JEV 模型权限（qa-imported-runtime 会被 422 jev_model_not_allowed 拒绝）。 */
+  patched.jev.model = JEV_MODEL;
   await setImportPayload(patched, 'self-contained-runtime.json');
-  await waitFor(async () => {
+  await waitFor(async expected => {
     const { app } = await import('/console/routing/app.js');
     return !!(app.tree.runtime && app.tree.runtime.jev &&
-      app.tree.runtime.jev.model === 'qa-imported-runtime');
-}, null, { timeout: 8000 });
+      app.tree.runtime.jev.model === expected);
+  }, JEV_MODEL, { timeout: 8000 });
   const imported = await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
     return (({
@@ -2564,10 +2837,10 @@ test('Task C2 · import replaces the runtime and the imported runtime reaches sa
     request.method() === 'PUT' && new URL(request.url()).pathname === '/admin/trees/' + TREE_ID);
   await saveNow();
   const payload = (await captured).postDataJSON();
-  assert.equal(payload.jev.model, 'qa-imported-runtime', 'the imported runtime did not reach the save payload');
+  assert.equal(payload.jev.model, JEV_MODEL, 'the imported runtime did not reach the save payload');
   assert.equal(Array.isArray(payload.backends.models), true);
   const savedServer = await serverTree(TREE_ID);
-  assert.equal(savedServer.jev.model, 'qa-imported-runtime');
+  assert.equal(savedServer.jev.model, JEV_MODEL);
   assert.equal(await page.evaluate(async () => {
     const { app } = await import('/console/routing/app.js');
     return (app.kind());
@@ -2593,13 +2866,13 @@ test('Task C2 · import replaces the runtime and the imported runtime reaches sa
 }, null, { timeout: 8000 });
   const enabledServer = await serverTree(TREE_ID);
   assert.equal(enabledServer.enabled, true);
-  assert.equal(enabledServer.jev.model, 'qa-imported-runtime');
+  assert.equal(enabledServer.jev.model, JEV_MODEL);
   const selfContainedExport = JSON.parse((await exportViaUi()).text);
   ['backends', 'jev', 'jev_window', 'time_periods'].forEach(field => {
     assert.ok(Object.prototype.hasOwnProperty.call(selfContainedExport, field),
       'the enabled tree export dropped the ' + field + ' runtime field');
   });
-  assert.equal(selfContainedExport.jev.model, 'qa-imported-runtime');
+  assert.equal(selfContainedExport.jev.model, JEV_MODEL);
 
   /* 旧文档（无四运行字段）：严格契约下必须被拒绝，草稿保持上一份自包含快照。 */
   const legacy = JSON.parse(JSON.stringify(source));
@@ -2654,10 +2927,10 @@ test('Task C2 · import replaces the runtime and the imported runtime reaches sa
   await ensureBaselineTree();
 });
 
-test('Task C2 · inspector models come from the DB catalog, periods from the canvas runtime', async () => {
+test('Task C2 · inspector models come from the canvas snapshot and periods from its runtime', async () => {
   await ensureBaselineTree();
   const baseline = await serverTree(TREE_ID);
-  /* 自包含树：runtime 里的模型/时段与数据库目录故意不一致（目录漂移）。 */
+  /* 自包含树：模型/时段全部来自这份文档的 runtime（目录没有模型段可物化）。 */
   const runtime = {
     backends: {
       providers: JSON.parse(JSON.stringify(baseline.backends.providers)),
@@ -2700,79 +2973,53 @@ test('Task C2 · inspector models come from the DB catalog, periods from the can
     return (app.treeId === id && app.booted && app.kind() === 'clean');
 }, RUNTIME_TREE_ID, { timeout: 8000 });
 
-  /* 目标节点：模型下拉来自数据库模型目录（spec「模型下拉框来自数据库模型目录」）。
-     画布快照里数据库已不存在的 runtime-only-model 不作为下拉选项出现（当前值兜底）。 */
+  /* 目标节点：模型下拉 = 主 KEY 的 token 模型（QA 未配置 token-factory，为空）
+     + 当前画布内嵌模型。runtime-only-model 只存在于这份快照，必须仍可编辑。 */
   await clickNode('power-target');
   await waitInspectorBranch('node', 'power-target');
+  /* 未绑定主 KEY 的画布：模型来源问号必须缺席，cv.ins.rootEmpty 警示必须常驻。 */
+  assert.equal(await page.locator('#cvInspectorBody [data-help="cv.ins.modelSourceHint"]').count(), 0,
+    'an unbound canvas still shows the model-source help trigger');
+  assert.equal(await page.evaluate(async () => {
+    const { t } = await import('/console/i18n.js');
+    return Array.from(document.querySelectorAll('#cvInspectorBody .rtc-ins-note'))
+      .some(node => node.textContent.includes(t('cv.ins.rootEmpty')));
+  }), true, 'the unbound main KEY warning is not visible');
+  await showInspectorTab('body');
   const modelOptions = await page.evaluate(() => Array.from(
-    document.querySelectorAll('#cvInspectorBody [data-model-field="model"] option')).map(option => option.value));
-  assert.ok(modelOptions.includes('tierless-model'),
-    'inspector models did not come from the DB catalog: ' + modelOptions.join(','));
-  assert.equal(modelOptions.includes('runtime-only-model'), false,
-    'inspector models still came from the canvas runtime snapshot');
-  /* 推理档位来自数据库模型 profile：deepseek-v3 声明 low/medium/high。 */
-  const reasoningOptions = await page.evaluate(() => Array.from(
-    document.querySelectorAll('#cvInspectorBody [data-model-field="reasoning"] option')).map(option => option.value));
-  ['low', 'medium', 'high'].forEach(level => {
-    assert.ok(reasoningOptions.includes(level),
-      'profile.reasoning.efforts map was not projected into the inspector array: ' + reasoningOptions.join(','));
-});
+    document.querySelectorAll('#cvInspectorBody [data-model-field="model"] option'))
+    .map(option => ({ value: option.value, disabled: option.disabled })));
+  assert.deepEqual(modelOptions.map(option => option.value), ['qwen3.8-flash-sft'],
+    'an unbound canvas must keep only the current model: ' +
+    JSON.stringify(modelOptions));
+  assert.equal(modelOptions[0].disabled, true,
+    'the current value must not be re-selectable without a main KEY catalog');
+  /* 未绑定主 KEY（token 目录为空）：当前值以「当前值」分组出现，不在画布快照
+     里其余旧模型全部隐藏；字段本身仍可编辑。 */
+  const fallbackOption = await page.evaluate(() => {
+    const option = document.querySelector('#cvInspectorBody [data-model-field="model"] option');
+    return option ? {
+      source: option.getAttribute('data-model-source'),
+      currentOnly: option.getAttribute('data-model-current-only') === '1',
+      inGroup: option.closest('optgroup') !== null,
+    } : null;
+  });
+  assert.ok(fallbackOption, 'the canvas-snapshot current value is missing from the dropdown');
+  assert.equal(fallbackOption.source, 'snapshot');
+  assert.equal(fallbackOption.currentOnly, true);
+  assert.equal(fallbackOption.inGroup, true);
+  /* 控制台已隐藏推理档位：声明了 low/medium/high 的模型也不再渲染档位控件。 */
+  assert.equal(await page.locator('#cvInspectorBody [data-model-field="reasoning"]').count(), 0,
+    'the hidden reasoning tier editor must not be rendered for a declared model');
 
-  /* 时段节点：复选框只列画布 runtime 的时段（全局目录还有 normal/offpeak）。 */
+  /* 时段节点：复选框只列画布 runtime 的时段（core.json 目录还有 normal/offpeak）。 */
   await clickNode('cond-peak');
   await waitInspectorBranch('node', 'cond-peak');
   assert.deepEqual(await page.evaluate(() => Array.from(
     document.querySelectorAll('#cvInspectorBody [data-field="periods"] input')).map(input => input.value)),
     ['peak'], 'inspector periods did not come from the canvas runtime');
 
-  /* 选择数据库模型 = 把该模型及 provider 的非密钥目录信息补进画布快照（同一历史项）。 */
-  await clickNode('power-target');
-  await waitInspectorBranch('node', 'power-target');
-  const beforeApply = await page.evaluate(async () => {
-    const { app } = await import('/console/routing/app.js');
-    return {
-      models: app.tree.runtime.backends.models.map(model => model.id),
-      upstreams: app.tree.runtime.backends.models.map(model => model.upstream),
-      kind: app.kind()
-};
-});
-  assert.equal(beforeApply.models.includes('tierless-model'), false,
-    'the baseline snapshot unexpectedly already declared the DB-only model');
-  await page.locator('#cvInspectorBody [data-model-field="model"]').first().selectOption('tierless-model');
-  await page.locator('#cvInspectorBody [data-act="ins-save-node"]').click();
-  await waitFor(async () => {
-    const { app } = await import('/console/routing/app.js');
-    return (app.tree.runtime.backends.models.some(model => model.id === 'tierless-model'));
-}, null, { timeout: 8000 });
-  const applied = await page.evaluate(async () => {
-    const { app } = await import('/console/routing/app.js');
-    return {
-      kind: app.kind(),
-      models: app.tree.runtime.backends.models.map(model => model.id),
-      upstreams: app.tree.runtime.backends.models.map(model => model.id + '=' + model.upstream),
-      targetModels: app.graph.nodes.find(node => node.id === 'power-target').models
-};
-});
-  assert.equal(applied.kind, 'behavior', 'embedding a DB model was not a behavior change');
-  assert.ok(applied.models.includes('tierless-model'),
-    'target model submission did not embed the DB model into the canvas snapshot');
-  assert.deepEqual(applied.models.slice(0, beforeApply.models.length), beforeApply.models,
-    'embedding a new model reordered the existing snapshot entries');
-  assert.deepEqual(applied.upstreams.slice(0, beforeApply.upstreams.length),
-    beforeApply.models.map((id, index) => id + '=' + beforeApply.upstreams[index]),
-    'embedding a new model overwrote an existing same-id snapshot entry');
-  assert.equal(applied.targetModels[0].model, 'tierless-model');
-  await clickCanvasAction('cvUndo');
-  await waitFor(async () => {
-    const { app } = await import('/console/routing/app.js');
-    return (!app.tree.runtime.backends.models.some(model => model.id === 'tierless-model'));
-});
-  assert.equal(await page.evaluate(async () => {
-    const { app } = await import('/console/routing/app.js');
-    return (app.kind());
-}), 'clean', 'undo did not restore the pre-embed snapshot');
-
-  /* 新建草稿同样从数据库目录生成快照：目录模型（tierless-model）与全部时段可见。 */
+  /* 新建草稿（空草稿契约）：没有模型可选、runtime 模型为空，时段取 core.json 目录。 */
   await clickCanvasAction('cvNewTree');
   await waitFor(async () => {
     const { app } = await import('/console/routing/app.js');
@@ -2780,28 +3027,34 @@ test('Task C2 · inspector models come from the DB catalog, periods from the can
 });
   await clickNode('target-1');
   await waitInspectorBranch('node', 'target-1');
-  const fallbackModels = await page.evaluate(() => Array.from(
-    document.querySelectorAll('#cvInspectorBody [data-model-field="model"] option')).map(option => option.value));
-  assert.ok(fallbackModels.includes('tierless-model'),
-    'a new draft did not take its model options from the database catalog');
-  const fallbackPeriods = await page.evaluate(async () => {
+  const draftState = await page.evaluate(async () => {
     const { app } = await import('/console/routing/app.js');
-    return (app.tree.runtime.time_periods.map(period => period.name));
-});
-  assert.deepEqual(fallbackPeriods, ['peak', 'normal', 'offpeak'],
-    'a new draft runtime did not take the periods from the database catalog');
+    return {
+      options: Array.from(document.querySelectorAll(
+        '#cvInspectorBody [data-model-field="model"] option')).map(option => option.value),
+      models: app.tree.runtime.backends.models.map(model => model.id),
+      periods: app.tree.runtime.time_periods.map(period => period.name),
+    };
+  });
+  assert.deepEqual(draftState.models, [],
+    'a new blank draft must not inherit model entries from any catalog');
+  assert.deepEqual(draftState.options, [],
+    'a new blank draft must not offer models before a main KEY is bound: ' +
+    draftState.options.join(','));
+  assert.deepEqual(draftState.periods, ['peak', 'normal', 'offpeak'],
+    'a new blank draft did not take the periods from the core.json catalog');
   await ensureBaselineTree();
 });
 
-test('7.4-14-import-export-v4-only', async () => {
+test('7.4-14-import-export-v7-only', async () => {
   const baseline = await ensureBaselineTree();
   await openCanvas();
-  /* 导出只产出 sr-routing-graph v4；导入下面只接受同一格式。 */
+  /* 导出只产出 sr-routing-graph v7；导入下面只接受同一格式。 */
   const exported = await exportViaUi();
   const exportedDoc = JSON.parse(exported.text);
   assert.equal(exportedDoc.kind, 'sr-routing-graph');
-  assert.equal(exportedDoc.version, 4);
-  assert.deepEqual(exportedDoc.departments, []);
+  assert.equal(exportedDoc.version, 7);
+  assert.equal(exportedDoc.root_token_id, 5);
   assert.equal(exportedDoc.enabled, baseline.enabled === true);
   assert.equal(exportedDoc.default, baseline.default === true);
   assert.equal(exportedDoc.root.type, 'graph');
@@ -2822,8 +3075,8 @@ test('7.4-14-import-export-v4-only', async () => {
   assert.equal(keptDirty.state, 'unpublished');
 
   const rejection = await page.evaluate(async () => {
-    const RTGraph = await import('/console/routing/graph.js');
-    return (RTGraph.REJECT_MESSAGE);
+    const RTDocument = await import('/console/routing/document.js');
+    return (RTDocument.REJECT_MESSAGE);
 });
   const keptBefore = await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
@@ -2890,7 +3143,7 @@ test('shared graph · missing required envelope field keeps the draft', async ()
   assert.deepEqual(await draft(), before, 'a document missing sticky replaced the local draft');
 });
 
-test('Task 12 · a v4 document with a malformed root reports graph_parse_error and keeps the draft', async () => {
+test('Task 12 · a v7 document with a malformed root reports graph_parse_error and keeps the draft', async () => {
   await ensureBaselineTree();
   await openCanvas();
   await dragNodeBy('start', 34, 22);
@@ -2910,14 +3163,14 @@ test('Task 12 · a v4 document with a malformed root reports graph_parse_error a
 
   await clearToasts();
   await setImportPayload(strictDocument({
-    name: 'v4 但 root 非法',
+    name: 'v7 但 root 非法',
     timezone: BASELINE.timezone,
     sticky: BASELINE.sticky,
     root: { type: 'jev', branches: [] }
-}), 'malformed-v4.json');
+}), 'malformed-v7.json');
 
   /* root 形状非法没有节点位置：必须显示解析原因本身，而不是「N 个校验问题」。 */
-  await expectImportReason('图解析失败：root 不符合 sr-routing-graph v4 结构（未知字段或类型非法）');
+  await expectImportReason('图解析失败：root 不符合 sr-routing-graph v7 结构（未知字段或类型非法）');
   const issues = await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
     return (app.issues.map(issue => ({
@@ -2928,7 +3181,7 @@ test('Task 12 · a v4 document with a malformed root reports graph_parse_error a
   /* 被拒文件的 Issue 不能留在校验条：否则「定位」会指向草稿里不存在的节点。
      校验条恢复为当前草稿的 4 条提示（§5.3）。 */
   assert.deepEqual(issues.map(issue => issue.code), ['hint', 'hint', 'hint', 'hint'],
-    'a malformed v4 import leaked its parse issue into the draft validation bar');
+    'a malformed v7 import leaked its parse issue into the draft validation bar');
   assert.equal(issues.every(issue => issue.level === 'hint'), true);
   assert.deepEqual(issues.map(issue => [issue.node_id, issue.edge_id]),
     [['', ''], ['', ''], ['', ''], ['', '']]);
@@ -2936,10 +3189,10 @@ test('Task 12 · a v4 document with a malformed root reports graph_parse_error a
     'the validation bar rendered the rejected file as a hard issue');
   assert.equal(await page.locator('#cvIssues [data-locate]').count(), 0,
     'the rejected file left locatable issues pointing at draft nodes');
-  assert.deepEqual(await draftOf(), kept, 'a malformed v4 import changed the draft');
+  assert.deepEqual(await draftOf(), kept, 'a malformed v7 import changed the draft');
 });
 
-test('Task 12 · a valid v4 import without positions lays every node out with finite coordinates', async () => {
+test('Task 12 · a valid v7 import without positions lays every node out with finite coordinates', async () => {
   await ensureBaselineTree();
   await openCanvas();
   const stripped = JSON.parse(JSON.stringify(EXAMPLE_ROOT));
@@ -2971,7 +3224,7 @@ const RTGraph = await import('/console/routing/graph.js');
 })
 }));
 });
-  assert.deepEqual(result.issues, [], 'position-less valid v4 import failed structure validation');
+  assert.deepEqual(result.issues, [], 'position-less valid v7 import failed structure validation');
   result.nodes.forEach(node => {
     assert.ok(Number.isFinite(node.x) && Number.isFinite(node.y), `${node.id} has no finite position`);
     assert.deepEqual({ x: node.x, y: node.y }, result.expected[node.id],
@@ -3238,11 +3491,15 @@ test('Task 12 · an imported graph saves, enables and survives a page refresh wi
 },
   { nodes: EXAMPLE_NODES, edges: EXAMPLE_EDGES }, { timeout: 8000 });
   await saveNow();
+  /* v6：启用图必须绑定主 KEY；绑定的保存发生在下面捕获 revision 之前，
+     因此「启用不改变 revision」仍是被验证的那条契约。 */
+  await bindDraftRoot(10);
 
   const savedServer = await serverTree(newId);
   assert.equal(savedServer.enabled, false);
   assert.equal(savedServer.root.nodes.length, EXAMPLE_NODES);
   assert.equal(savedServer.root.edges.length, EXAMPLE_EDGES);
+  assert.equal(savedServer.root_token_id, 10);
   const revision = savedServer.tree_revision;
 
   await clickCanvasAction('cvEnable');
@@ -3338,7 +3595,7 @@ test('quick-create-compatible-node', async () => {
 });
   /* 快速创建只列出「有输入槽位、且当前输出类型可连」的节点；条件/起点不在列。 */
   assert.deepEqual(menu.kinds, [
-    'question-choice', 'question-noul', 'question-score',
+    'question-choice', 'question-noul', 'question-agent', 'question-score',
     'logic-and', 'logic-or', 'target'
   ]);
   assert.deepEqual(menu.quick, { source: 'capability', port: 'prob.easy' });
@@ -3350,6 +3607,14 @@ test('quick-create-compatible-node', async () => {
   assert.equal(after.edges.length, before.edges.length + 1);
   const created = after.nodes.find(node => !before.nodes.some(previous => previous.id === node.id));
   assert.equal(created.type, 'target');
+  const createdModels = await page.evaluate(async id => {
+    const { app } = await import('/console/routing/app.js');
+    const RTGraph = await import('/console/routing/graph.js');
+    return JSON.parse(JSON.stringify(RTGraph.findNode(app.graph, id).models));
+  }, created.id);
+  assert.equal(createdModels.length, 1);
+  assert.equal(Object.prototype.hasOwnProperty.call(createdModels[0], 'reasoning'), false,
+    'a new target must not inherit the model profile default reasoning tier');
   assert.equal(await page.evaluate(async id => {
     const { app, store } = await import('/console/routing/app.js');
 const RTGraph = await import('/console/routing/graph.js');
@@ -3378,7 +3643,7 @@ const RTGraph = await import('/console/routing/graph.js');
   await page.waitForFunction(() => !document.getElementById('cvQuick').hidden, null, { timeout: 3000 });
   assert.deepEqual(await page.evaluate(() =>
     Array.from(document.querySelectorAll('#cvQuick [data-qkind]')).map(el => el.dataset.qkind)), [
-    'question-choice', 'question-noul', 'question-score',
+    'question-choice', 'question-noul', 'question-agent', 'question-score',
     'logic-and', 'logic-or', 'target'
   ]);
   await page.locator('#cvQuick [data-qkind="question-noul"]').click();
@@ -3435,24 +3700,34 @@ test('200-node-400-edge-smoke', async () => {
         target, target_port: targetPort, condition: null
 });
 };
-    /* 32：start → 每个问题；196：每个 OR 门由两个问题的 selected 端口各接一条。 */
-    for (let i = 0; i < 32; i += 1) addEdge('start', 'out', 'q' + i, G.nextSlot(graph, 'q' + i));
+    /* v7 单根：condition 必须由 start 喂入。这里把 q0 改成「start→condition→q0」的条件
+       分支：start 出边仍是 32 条（31 个问题 + condition），q0 仍只有 1 条入边。
+       196：每个 OR 门由两个问题的 selected 端口各接一条。 */
+    for (let i = 0; i < 32; i += 1) {
+      if (i === 0) {
+        addEdge('start', 'out', 'cond', G.nextSlot(graph, 'cond'));
+        addEdge('cond', 'out', 'q0', G.nextSlot(graph, 'q0'));
+      } else {
+        addEdge('start', 'out', 'q' + i, G.nextSlot(graph, 'q' + i));
+      }
+    }
     for (let i = 0; i < 98; i += 1) {
       const logic = 'l' + i;
       addEdge('q' + ((2 * i) % 32), 'selected.easy', logic, G.nextSlot(graph, logic));
       addEdge('q' + ((2 * i + 1) % 32), 'selected.strong', logic, G.nextSlot(graph, logic));
 }
-    /* 68：前 68 个门 → target[i]；104：再按固定公式补齐到 400 边。 */
+    /* 68：前 68 个门 → target[i]；103：再按固定公式补齐到 400 边
+       （v6 的 104 减 1：多出的 start→condition 边占掉了极限图的一条边预算）。 */
     for (let i = 0; i < 68; i += 1) {
       addEdge('l' + i, 'out', 't' + i, G.nextSlot(graph, 't' + i));
 }
-    for (let i = 0; i < 104; i += 1) {
+    for (let i = 0; i < 103; i += 1) {
       const target = 't' + ((7 * i + 1) % 68);
       addEdge('l' + (i % 98), 'out', target, G.nextSlot(graph, target));
 }
     return {
-      kind: 'sr-routing-graph', version: 4, name: '极限图 200 节点 / 400 边',
-      departments: [], enabled: false, default: false,
+      kind: 'sr-routing-graph', version: 7, name: '极限图 200 节点 / 400 边',
+      root_token_id: 0, enabled: false, default: false,
       timezone: 'Asia/Shanghai', sticky: { enabled: false, ttl_seconds: 1800 }, root: graph,
       backends: runtime.backends,
       jev: runtime.jev,
@@ -3513,7 +3788,7 @@ test('200-node-400-edge-smoke', async () => {
   const wrongGates = counts.logicInputs.filter(gate => gate.inputs !== 2);
   assert.deepEqual(wrongGates, [],
     'OR gates with a slot count other than 2: ' + JSON.stringify(wrongGates.slice(0, 5)));
-  assert.equal(counts.targetIn, 172);
+  assert.equal(counts.targetIn, 171);
   assert.equal(counts.domNodes, 200, 'the DOM did not render 200 node cards');
   assert.equal(counts.domEdges, 400, 'the DOM did not render 400 edge paths');
   assert.equal(counts.limit, 0, 'the 200/400 graph reported limit_exceeded');
@@ -3583,8 +3858,8 @@ test('condition-only-question-is-valid', async () => {
      所以用 QA 基线的 mock 快照（而不是仓库示例的 127.0.0.1 端点）。 */
   const doc = Object.assign({
     kind: 'sr-routing-graph',
-    version: 4,
-    departments: [], enabled: false, default: false,
+    version: 7,
+    root_token_id: 9, enabled: false, default: false,
     name: '条件可达性图',
     timezone: 'Asia/Shanghai',
     sticky: { enabled: false, ttl_seconds: 1800 },
@@ -3605,6 +3880,11 @@ test('condition-only-question-is-valid', async () => {
         { id: 'target-cond', type: 'target', models: [{ model: 'qwen3-8b' }], priority: 1 }
       ],
       edges: [
+        /* v7 单根：condition 不再是根，必须由 start 喂入；问题仍只由条件节点触发。 */
+        {
+          id: 'e-start-cond-gate', source: 'start', source_port: 'out',
+          target: 'cond-gate', target_port: 'in_1', condition: null
+},
         {
           id: 'e-cond-q', source: 'cond-gate', source_port: 'out',
           target: 'cond-q', target_port: 'in_1', condition: null
@@ -3626,7 +3906,7 @@ test('condition-only-question-is-valid', async () => {
   await setImportPayload(doc, 'condition-only.json');
   await waitFor(async () => {
     const { app, store } = await import('/console/routing/app.js');
-    return (app.graph.nodes.length === 4 && app.graph.edges.length === 2);
+    return (app.graph.nodes.length === 4 && app.graph.edges.length === 3);
 });
   const imported = await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
@@ -3634,14 +3914,17 @@ test('condition-only-question-is-valid', async () => {
     hard: app.issues.filter(issue => issue.level !== 'hint').map(issue => issue.code),
     questionSources: app.graph.edges
       .filter(edge => edge.target === 'cond-q').map(edge => edge.source),
-    startOut: app.graph.edges.filter(edge => edge.source === 'start').length
+    startOut: app.graph.edges.filter(edge => edge.source === 'start').length,
+    startTargets: app.graph.edges.filter(edge => edge.source === 'start').map(edge => edge.target)
 }));
 });
   assert.deepEqual(imported.hard, [], 'condition-only reachability was rejected by the client validator');
   assert.deepEqual(imported.questionSources, ['cond-gate'],
     'the fixture question must be fed by the condition node only');
-  assert.equal(imported.startOut, 0,
-    'the fixture start node must be isolated, so the question is only reachable from the condition');
+  assert.equal(imported.startOut, 1,
+    'v7 单根：start 必须且只能把流程喂给条件节点');
+  assert.deepEqual(imported.startTargets, ['cond-gate'],
+    'the fixture start edge must feed the condition, so the question stays condition-only');
 
   await saveNow();
   const treeId = await page.evaluate(async () => {
@@ -3651,17 +3934,27 @@ test('condition-only-question-is-valid', async () => {
   const saved = await serverTree(treeId);
   assert.equal(saved.enabled, false);
   assert.equal(saved.root.nodes.length, 4);
-  assert.equal(saved.root.edges.length, 2);
+  assert.equal(saved.root.edges.length, 3);
+  /* 落盘文档必须真的带上 start→condition 边（不只是本地草稿里有）。 */
+  const persistedStartEdge = saved.root.edges.find(edge => edge.source === 'start');
+  assert.ok(persistedStartEdge, 'the saved document lost the start → condition edge');
+  assert.equal(persistedStartEdge.target, 'cond-gate');
+  assert.equal(persistedStartEdge.target_port, 'in_1');
+  assert.equal(persistedStartEdge.condition, null);
   assert.match(saved.tree_revision, /^[0-9a-f]{64}$/);
   assert.equal(saved.root.error_fallback, 'target-cond');
 
-  /* 只由第 0 阶段条件触发的问题也必须能被真链路执行：启用后走 /admin/try。 */
+  /* 只由第 0 阶段条件触发的问题也必须能被真链路执行：启用后走 /admin/try。
+     严格 try DTO 必须带完整 request_facts（该图不引用事实，取 false 向量）。 */
   await api('POST', '/admin/trees/' + encodeURIComponent(treeId) + '/enable');
   const tried = await api('POST', '/admin/try', {
     tree_id: treeId,
     text: '10kV 线路故障，请安排抢修。',
-    now: S1_NOW
+    now: S1_NOW,
+    request_facts: { has_tool_history: false },
 });
+  assert.deepEqual(tried.request_facts, { has_tool_history: false },
+    'the live try response did not echo the complete request facts');
   assert.equal(tried.outcome.type, 'hit', 'a condition-only question did not route');
   assert.equal(tried.outcome.target_id, 'target-cond',
     'the condition-only question did not reach its selected.easy target');
@@ -3715,7 +4008,7 @@ test('layout-persists-across-save-and-reload', async () => {
   assert.ok(Math.abs(after.positions.start.x - moved.x) < 0.01, 'the dragged layout was not persisted');
 });
 
-test('Task 14 · a malformed v4 import with non-array fields is rejected before applying', async () => {
+test('Task 14 · a malformed v7 import with non-array fields is rejected before applying', async () => {
   await ensureBaselineTree();
   await openCanvas();
   const draftOf = () => page.evaluate(async () => {
@@ -3734,9 +4027,9 @@ test('Task 14 · a malformed v4 import with non-array fields is rejected before 
   const malformed = JSON.parse(JSON.stringify(EXAMPLE_ROOT));
   malformed.nodes.find(node => node.type === 'target').models = 5;
   const probe = await page.evaluate(async payload => {
-    const RTGraph = await import('/console/routing/graph.js');
+    const RTDocument = await import('/console/routing/document.js');
 
-    const result = RTGraph.parseImport(JSON.stringify(payload));
+    const result = RTDocument.parseImport(JSON.stringify(payload));
     return {
       ok: result.ok,
       error: result.error,
@@ -3760,7 +4053,7 @@ test('Task 14 · a malformed v4 import with non-array fields is rejected before 
 }), 'malformed-models.json');
   /* 被拒文件不得只报「1 个校验问题」：必须点名非数组的 models 字段。 */
   await expectImportReason(probe.reason);
-  assert.deepEqual(await draftOf(), kept, 'a rejected malformed v4 import changed the draft');
+  assert.deepEqual(await draftOf(), kept, 'a rejected malformed v7 import changed the draft');
   assert.equal(await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
     return (app.issues.every(issue => issue.level === 'hint'));
@@ -3873,9 +4166,9 @@ const { setLang, t, tf } = await import('/console/i18n.js');
     /* 即使有代码绕过 selectTree 直接 loadTree，旧回包也不能写进新草稿。 */
     const raced = await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
-const RTGraph = await import('/console/routing/graph.js');
+const RTDocument = await import('/console/routing/document.js');
 
-      const other = RTGraph.createMinimalTree('qwen3-8b', app.tree.runtime);
+      const other = RTDocument.createMinimalTree('qwen3-8b', app.tree.runtime);
       other.id = 'stale-race';
       other.name = 'raced tree';
       app.loadTree(other, true);
@@ -4402,6 +4695,7 @@ test('7.4-20-responsive-keyboard-and-visual', async () => {
   /* 删除确认：焦点入场、Tab 圈定、Esc 关闭并把焦点还给触发按钮。 */
   await clickNode('capability');
   await waitInspectorBranch('node', 'capability');
+  await showInspectorTab('adv');
   const trigger = '#cvInspectorBody [data-act="ins-delete-node"]';
   await page.locator(trigger).click();
   await page.waitForFunction(() => !document.getElementById('cvDeleteModal').hidden);
@@ -4495,8 +4789,7 @@ test('7.4-21-chinese-product-and-actionable-errors', async () => {
   /* 槽位条件的错误同样具体：文案来自词典、指出阈值非法，且不写回。 */
   const edgeId = 'e-cap-strong-and-power';
   const original = (await edgeOf(edgeId)).condition;
-  await page.locator(`#cvNodes [data-cond-edge="${edgeId}"]`).click();
-  await waitCondPop(edgeId);
+  await openEdgeConditionPop(edgeId);
   await page.locator('#cvCondPop [data-cond-field="value"]').fill('NaN');
   await page.locator('#cvCondPop [data-act="cond-confirm"]').click();
   assert.equal((await page.locator('#cvCondPop [data-cond-error]').textContent()).trim(),
@@ -4650,9 +4943,9 @@ test('review-import-contract-rejects-before-draft-replacement', async () => {
   await ensureBaselineTree();
   await openCanvas();
   const base = await page.evaluate(async () => {
-    const RTGraph = await import('/console/routing/graph.js');
+    const RTDocument = await import('/console/routing/document.js');
     const { app } = await import('/console/routing/app.js');
-    return (RTGraph.createMinimalTree('qwen3.8-flash-sft', app.tree.runtime));
+    return (RTDocument.createMinimalTree('qwen3.8-flash-sft', app.tree.runtime));
 });
   const kept = await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
@@ -4676,8 +4969,8 @@ test('review-import-contract-rejects-before-draft-replacement', async () => {
   for (const tree of invalid) {
     await clearToasts();
     const document = Object.assign({
-      kind: 'sr-routing-graph', version: 4, name: tree.name,
-      departments: [], enabled: false, default: false,
+      kind: 'sr-routing-graph', version: 7, name: tree.name,
+      root_token_id: 0, enabled: false, default: false,
       timezone: tree.timezone, sticky: tree.sticky, root: tree.root,
 }, runtimeDocumentFields(base.runtime));
     await setImportPayload(document, 'invalid-contract.json');
@@ -4694,9 +4987,9 @@ test('review-import-envelope-types-preserve-draft', async () => {
   await ensureBaselineTree();
   await openCanvas();
   const base = await page.evaluate(async () => {
-    const RTGraph = await import('/console/routing/graph.js');
+    const RTDocument = await import('/console/routing/document.js');
     const { app } = await import('/console/routing/app.js');
-    return (RTGraph.createMinimalTree('qwen3.8-flash-sft', app.tree.runtime));
+    return (RTDocument.createMinimalTree('qwen3.8-flash-sft', app.tree.runtime));
 });
   const kept = await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
@@ -4713,8 +5006,8 @@ test('review-import-envelope-types-preserve-draft', async () => {
   for (const tree of invalid) {
     await clearToasts();
     const document = Object.assign({
-      kind: 'sr-routing-graph', version: 4, name: tree.name,
-      departments: [], enabled: false, default: false,
+      kind: 'sr-routing-graph', version: 7, name: tree.name,
+      root_token_id: 0, enabled: false, default: false,
       timezone: tree.timezone, sticky: tree.sticky, root: tree.root,
 }, runtimeDocumentFields(base.runtime));
     await setImportPayload(document, 'invalid-envelope-value.json');
@@ -4809,8 +5102,8 @@ test('boolean start is read-only and legacy negation needs an explicit clear', a
   assert.equal(await slot.locator('[data-cond-edge]').count(), 0);
   assert.equal(await slot.locator('[data-start-condition]').count(), 0,
     'the read-only start slot still renders a condition chip');
-  assert.equal(await slot.getAttribute('tabindex'), '-1',
-    'the condition-less start slot is not reachable for focus restore');
+  assert.equal(await slot.getAttribute('tabindex'), null,
+    'the condition-less start slot retained the removed node-condition focus hook');
   await screenshot('boolean-start-readonly-1440.png');
 
   await clickEdge(startEdge.id);
@@ -4833,8 +5126,7 @@ test('boolean start is read-only and legacy negation needs an explicit clear', a
     const { setLang, t, tf } = await import('/console/i18n.js');
     return (t('cv.cond.negated'));
 }));
-  await slot.locator('[data-cond-edge]').click();
-  await waitCondPop(startEdge.id);
+  await openEdgeConditionPop(startEdge.id);
   assert.equal(await page.locator('#cvCondPop [data-cond-field="negate"]').isChecked(), true);
   await page.locator('#cvCondPop [data-cond-field="negate"]').uncheck();
   await page.locator('#cvCondPop [data-act="cond-confirm"]').click();
@@ -4842,8 +5134,8 @@ test('boolean start is read-only and legacy negation needs an explicit clear', a
   assert.equal(await slot.locator('[data-cond-edge]').count(), 0);
   assert.equal(await slot.locator('[data-start-condition]').count(), 0,
     'clearing the negation brought the start condition chip back');
-  assert.equal(await slot.getAttribute('tabindex'), '-1',
-    'the condition-less start slot is not reachable for focus restore');
+  assert.equal(await slot.getAttribute('tabindex'), null,
+    'the condition-less start slot retained the removed node-condition focus hook');
   await clickCanvasAction('cvUndo');
   await waitEdgeCondition(startEdge.id, { op: 'is', value: false });
 });
@@ -4866,40 +5158,60 @@ test('the start slot carries no condition chip and no hover feedback', async () 
   assert.deepEqual(await style(), resting);
 });
 
-test('clearing legacy start negation restores keyboard focus', async () => {
+test('condition popup does not restore focus through a removed node condition trigger', async () => {
   await openCanvas();
   const startEdge = (await appSnapshot()).edges.find(edge => edge.source === 'start');
   await page.evaluate(async id => {
-    const { app, store } = await import('/console/routing/app.js');
-
+    const { app } = await import('/console/routing/app.js');
     app.change('behavior', tree => {
-      tree.root.edges.find(item => item.id === id).condition = { op: 'is', value: false };
+      tree.root.edges.find(edge => edge.id === id).condition = { op: 'is', value: false };
+    });
+  }, startEdge.id);
+
+  const result = await page.evaluate(async id => {
+    const { app } = await import('/console/routing/app.js');
+    const RTCondPop = await import('/console/routing/condpop.js');
+    const trigger = document.createElement('button');
+    trigger.dataset.condEdge = id;
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const opened = RTCondPop.open(id);
+    app.change('behavior', tree => {
+      tree.root.edges.find(edge => edge.id === id).condition = null;
+    });
+    trigger.remove();
+    RTCondPop.close();
+    const active = document.activeElement;
+    return {
+      opened,
+      edge: active && active.dataset ? active.dataset.edge || active.dataset.condEdge || '' : ''
+    };
+  }, startEdge.id);
+  assert.equal(result.opened, true);
+  assert.equal(result.edge, '', 'closing the popup restored focus to a node-only legacy target');
 });
 
-}, startEdge.id);
+test('clearing legacy start negation uses the edge inspector with keyboard', async () => {
+  await openCanvas();
+  const startEdge = (await appSnapshot()).edges.find(edge => edge.source === 'start');
+  await page.evaluate(async id => {
+    const { app } = await import('/console/routing/app.js');
+    app.change('behavior', tree => {
+      tree.root.edges.find(edge => edge.id === id).condition = { op: 'is', value: false };
+    });
+  }, startEdge.id);
 
-  const chip = page.locator(`#cvNodes [data-cond-edge="${startEdge.id}"]`);
-  await chip.focus();
-  await page.keyboard.press('Enter');
-  await waitCondPop(startEdge.id);
-  const negate = page.locator('#cvCondPop [data-cond-field="negate"]');
+  await clickEdge(startEdge.id);
+  await waitInspectorBranch('edge', startEdge.id);
+  await showInspectorTab('body');
+  const negate = page.locator('#cvInspectorBody [data-cond-field="negate"]');
   assert.equal(await negate.isChecked(), true);
   await negate.focus();
   await page.keyboard.press('Space');
   assert.equal(await negate.isChecked(), false);
-  await page.locator('#cvCondPop [data-act="cond-confirm"]').focus();
+  await page.locator('#cvInspectorBody [data-act="ins-save-edge"]').focus();
   await page.keyboard.press('Enter');
   await waitEdgeCondition(startEdge.id, null);
-
-  const focused = await page.evaluate(() => {
-    const element = document.activeElement;
-    return {
-      tag: element ? element.tagName : '',
-      edge: element && element.dataset ? element.dataset.edge || '' : '',
-      tabIndex: element ? element.tabIndex : null
-};
-});
-  assert.deepEqual(focused, { tag: 'DIV', edge: startEdge.id, tabIndex: -1 });
   assert.equal(await page.locator(`#cvNodes [data-cond-edge="${startEdge.id}"]`).count(), 0);
 
   await clickCanvasAction('cvUndo');
@@ -4959,6 +5271,7 @@ test('boolean deletion and connection feedback use the new labels', async () => 
 }, edgeId);
   await clickEdge(edgeId);
   await waitInspectorBranch('edge', edgeId);
+  await showInspectorTab('adv');
   await page.locator('#cvInspectorBody [data-act="ins-delete-edge"]').click();
   await page.waitForFunction(() => !document.getElementById('cvDeleteModal').hidden);
   const deletion = await page.locator('#cvDeleteBody').innerText();
@@ -5013,8 +5326,7 @@ test('numeric unset and English boolean condition labels stay explicit', async (
     );
     const chip = page.locator(`#cvNodes [data-cond-edge="${directEdge.id}"]`);
     assert.equal((await chip.textContent()).trim(), 'Pass through');
-    await chip.click();
-    await waitCondPop(directEdge.id);
+    await openEdgeConditionPop(directEdge.id);
     assert.equal(
       (await page.locator('#cvCondPop .rtc-cond-negate span').textContent()).trim(),
       'Negate'
@@ -5073,23 +5385,24 @@ test('P0 route-check copy is consistent in Chinese and English', async () => {
 });
 
 
-test('Task 9 · departments: route-set try-run picks the department graph and draft keeps the canvas', async () => {
-  /* Task 9 的真实浏览器场景：默认图 main(fast) + 部门图 finance(strong, 财务部) 由
-     真实管理 API 建立（自包含运行快照，无问题节点因此不触发 JEV）。
-     route_set 模式必须只发 text/session_id/可选 department；draft 模式必须继续
-     测当前画布（此处是 finance），而不是默认图。
-     两张图使用不同的开始/目标/边 ID（<id>-start / <id>-target / <id>-edge）：
-     路由集回放一旦被投影到当前草稿画布，错误的高亮、节点重排和 dirty 才可观察。 */
+test('Task 9 · draft try-run always exercises the current canvas', async () => {
+  /* 路由集试算范围已移除：检查路由只有当前草稿一条路径。默认图 main(fast) +
+     主 KEY 图 finance(strong) 由真实管理 API 建立（自包含运行快照，无问题节点
+     因此不触发 JEV）。当前画布切到 finance：草稿回放必须命中 finance 的目标、
+     高亮 finance 的节点，绝不回退默认图；payload 必须是自包含草稿 envelope
+     （无 root_token_id / tree_id）。 */
   const MAIN = 'main';
   const FINANCE = 'finance';
-  const directDocument = (id, model, departments) => {
+  const MAIN_TOKEN = 5;
+  const FINANCE_TOKEN = 2;
+  const directDocument = (id, model, rootTokenId) => {
     const start = id + '-start';
     const target = id + '-target';
     const edge = id + '-edge';
     return {
       id: id,
       name: id === MAIN ? '默认图' : '财务图',
-      departments: departments.slice(),
+      root_token_id: rootTokenId,
       timezone: 'Asia/Shanghai',
       sticky: { enabled: false, ttl_seconds: 1800 },
       root: {
@@ -5116,10 +5429,10 @@ test('Task 9 · departments: route-set try-run picks the department graph and dr
       time_periods: []
     };
   };
-  const ensureDirectGraph = async (id, model, departments) => {
+  const ensureDirectGraph = async (id, model, rootTokenId) => {
     /* 早前的多图生命周期用例会用同一 id 复制示例图（并留下停用状态）：这里把文档
-       整体改写成自包含的直连图（fast/strong + 财务部），而不是因为 id 已存在就跳过。 */
-    const doc = directDocument(id, model, departments);
+       整体改写成自包含的直连图（fast/strong + 令牌绑定），而不是因为 id 已存在就跳过。 */
+    const doc = directDocument(id, model, rootTokenId);
     const listed = (await api('GET', '/admin/trees')).trees;
     if (!listed.some(tree => tree.id === id)) {
       await api('POST', '/admin/trees', doc);
@@ -5131,24 +5444,11 @@ test('Task 9 · departments: route-set try-run picks the department graph and dr
       base_document_sha256: existing.document_sha256
     });
   };
-  const current = async () => page.evaluate(async () => {
-    const { app } = await import('/console/routing/app.js');
-    return ({
-      treeId: app.treeId,
-      kind: app.changeKind,
-      enabled: !!(app.tree && app.tree.enabled),
-      departments: (app.tree && app.tree.departments || []).slice(),
-      running: !!app.tryRunning,
-      replayText: app.replay ? app.replay.text : ''
-    });
-  });
-  /* 画布状态快照：graph.js 没有导出 editableCanonical，这里用整棵内部树（含节点
-     position）的稳定序列化做更严格的等价物——任何重排、增删或 dirty 都会变。 */
   const canvasState = () => page.evaluate(async () => {
     const { app } = await import('/console/routing/app.js');
-    const RTGraph = await import('/console/routing/graph.js');
+    const RTSchema = await import('/console/routing/runtime-schema.js');
     return {
-      canonical: RTGraph.stableStringify(app.tree),
+      canonical: RTSchema.stableStringify(app.tree),
       dirty: app.changeKind,
       replayNodes: document.querySelectorAll('#cvNodes .is-replay').length,
       finalEdges: document.querySelectorAll('#cvEdges .is-final-edge').length
@@ -5170,10 +5470,10 @@ test('Task 9 · departments: route-set try-run picks the department graph and dr
   });
   try {
     await ensureBaselineTree();
-    await ensureDirectGraph(MAIN, 'fast', []);
-    await ensureDirectGraph(FINANCE, 'strong', ['财务部']);
+    await ensureDirectGraph(MAIN, 'fast', MAIN_TOKEN);
+    await ensureDirectGraph(FINANCE, 'strong', FINANCE_TOKEN);
 
-    /* 路由集 = main(默认) + finance(财务部)；先停用基线图得到合法空路由集，
+    /* 路由集 = main(默认, root 5) + finance(root 2)：先停用基线图得到合法空路由集，
        再按「第一张启用图自动默认」启用 main，最后启用 finance。 */
     await api('POST', '/admin/trees/' + TREE_ID + '/disable');
     await api('POST', '/admin/trees/' + MAIN + '/enable');
@@ -5182,7 +5482,7 @@ test('Task 9 · departments: route-set try-run picks the department graph and dr
     assert.equal(routeSet.graph_status.default_tree_id, MAIN);
     assert.deepEqual(routeSet.graph_status.enabled_tree_ids.slice().sort(), [FINANCE, MAIN]);
 
-    /* boot 打开默认图 main；切到 finance，让 draft 模式测「当前画布 ≠ 默认图」。 */
+    /* boot 打开默认图 main；切到 finance，让草稿试算测「当前画布 ≠ 默认图」。 */
     await openCanvas();
     await waitFor(async id => {
       const { app } = await import('/console/routing/app.js');
@@ -5193,22 +5493,13 @@ test('Task 9 · departments: route-set try-run picks the department graph and dr
       const { app } = await import('/console/routing/app.js');
       return app.treeId === id && app.changeKind === 'clean' && !!(app.tree && app.tree.enabled);
     }, FINANCE, { timeout: 10000 });
-    assert.deepEqual((await current()).departments, ['财务部']);
 
-    /* 范围选择默认 draft，且部门输入在 draft 模式隐藏。 */
-    assert.equal(await page.locator('#cvTryScope').inputValue(), 'draft',
-      'the try scope must default to the current draft');
-    assert.equal(await page.locator('#cvTryDepartment').isVisible(), false,
-      'the department input must be hidden in draft mode');
-
-    /* 打开 finance 草稿后的干净画布快照：路由集结果绝不能投影或修改它。 */
     const cleanCanvas = await canvasState();
     assert.equal(cleanCanvas.dirty, 'clean');
     assert.equal(cleanCanvas.replayNodes, 0);
     assert.equal(cleanCanvas.finalEdges, 0);
 
-    /* 1) route_set + 财务部 → 部门图 finance / graph_selection=department / 模型 strong，
-       请求体只含 text/session_id/department（无 root/tree_id/canvas/运行字段）。 */
+    /* 草稿试算：payload 是自包含画布 envelope，绝不携带 root_token_id / tree_id。 */
     const captured = [];
     const matcher = url => url.pathname === '/admin/try';
     const handler = async route => {
@@ -5217,138 +5508,6 @@ test('Task 9 · departments: route-set try-run picks the department graph and dr
     };
     await page.route(matcher, handler);
     try {
-      await page.locator('#cvTryScope').selectOption('route_set');
-      assert.equal(await page.locator('#cvTryDepartment').isVisible(), true,
-        'route_set mode must reveal the department input');
-      await page.locator('#cvTryDepartment').fill('财务部');
-      await page.locator('#cvTryInput').fill('部门路由试算');
-      await page.locator('#cvTryRun').click();
-      await waitFor(async text => {
-        const { app } = await import('/console/routing/app.js');
-        return !app.tryRunning && app.replay && app.replay.text === text;
-      }, '部门路由试算', { timeout: 15000 });
-    } finally {
-      await page.unroute(matcher, handler);
-    }
-    let snap = await trySnapshot();
-    assertIncludes(snap.resultText, FINANCE,
-      'the route-set result does not report the selected tree_id');
-    assertIncludes(snap.resultText, 'department',
-      'the route-set result does not report graph_selection=department');
-    assertIncludes(snap.resultText, 'strong',
-      'the department graph model is not part of the try outcome');
-    /* 路由集结果只显示原始图/节点 ID：当前画布 finance 的标题不得混进来。 */
-    assert.equal(await resultFinalLabel(), FINANCE + '-target',
-      'route-set result rendered the current canvas title instead of the raw target id');
-    assert.equal(snap.resultText.includes('独立目标'), false,
-      'route-set result read target/candidate names from the current canvas');
-    const departmentActions = await resultActions();
-    assert.equal(departmentActions.rerun, true, 'route-set result lost the rerun action');
-    assert.equal(departmentActions.clear, true, 'route-set result lost the clear action');
-    assert.equal(departmentActions.wavesVisible, false,
-      'route-set result must not offer by-waves layout for the current canvas');
-    const afterDepartment = await canvasState();
-    assert.equal(afterDepartment.replayNodes, 0,
-      'route-set replay painted the current finance canvas (department trace)');
-    assert.equal(afterDepartment.finalEdges, 0,
-      'route-set replay painted final edges on the current finance canvas (department trace)');
-    assert.equal(afterDepartment.canonical, cleanCanvas.canonical,
-      'route-set try-run mutated the open draft canvas');
-    assert.equal(afterDepartment.dirty, 'clean',
-      'route-set try-run dirtied the open draft');
-    const departmentPayload = captured[captured.length - 1];
-    assert.deepEqual(Object.keys(departmentPayload).sort(), ['department', 'session_id', 'text'],
-      'route-set try payload leaked draft/run fields instead of sending only text+session_id+department');
-    for (const field of ['root', 'tree_id', 'canvas', 'timezone', 'sticky',
-      'backends', 'jev', 'jev_window', 'time_periods', 'now']) {
-      assert.equal(Object.prototype.hasOwnProperty.call(departmentPayload, field), false,
-        'route-set try payload must not carry ' + field);
-    }
-
-    /* 2) 未知部门 → 默认图 main / graph_selection=default / 模型 fast。
-       当前画布是 finance，回放却属于 main：结果必须如实指 main，画布毫无动静。 */
-    const beforeDefault = await canvasState();
-    await page.locator('#cvTryDepartment').fill('未知部门');
-    await page.locator('#cvTryInput').fill('未知部门试算');
-    await page.locator('#cvTryRun').click();
-    await waitFor(async text => {
-      const { app } = await import('/console/routing/app.js');
-      return !app.tryRunning && app.replay && app.replay.text === text;
-    }, '未知部门试算', { timeout: 15000 });
-    snap = await trySnapshot();
-    assertIncludes(snap.resultText, MAIN, 'unknown department did not fall back to the default graph');
-    assertIncludes(snap.resultText, 'default', 'unknown department did not report graph_selection=default');
-    assertIncludes(snap.resultText, 'fast', 'the default graph model is not part of the try outcome');
-    assertIncludes(snap.resultText, MAIN + '-target',
-      'the default-graph result did not report the main target');
-    assert.equal(snap.resultText.includes(FINANCE + '-target'), false,
-      'the default-graph result leaked the finance canvas target');
-    const afterDefault = await canvasState();
-    assert.equal(afterDefault.replayNodes, 0,
-      'the main trace painted the finance canvas nodes');
-    assert.equal(afterDefault.finalEdges, 0,
-      'the main trace painted final edges on the finance canvas');
-    assert.equal(afterDefault.canonical, beforeDefault.canonical,
-      'the default-graph route-set result moved or mutated the finance canvas');
-    assert.equal(afterDefault.dirty, 'clean',
-      'the default-graph route-set result dirtied the finance canvas');
-    assert.equal((await resultActions()).wavesVisible, false,
-      'default-graph route-set result offered by-waves layout on the finance canvas');
-
-    /* 2b) 防御守卫：即使绕过隐藏按钮直接调用模块，也不能按 main 的波次重排 finance。 */
-    const blocked = await page.evaluate(async () => {
-      const RTTryRun = await import('/console/routing/tryrun.js');
-      const { app } = await import('/console/routing/app.js');
-      const { t } = await import('/console/i18n.js');
-      const originalToast = app.toast;
-      const toasts = [];
-      app.toast = (message, tone) => {
-        toasts.push({ message: String(message), tone: String(tone || '') });
-      };
-      let result = null;
-      try {
-        result = RTTryRun.layoutByWaves();
-      } finally {
-        app.toast = originalToast;
-      }
-      return { result: result, toasts: toasts, expected: t('cv.tryRouteSetLayoutBlocked') };
-    });
-    assert.equal(blocked.result, false, 'layoutByWaves accepted a route-set replay');
-    assert.ok(blocked.toasts.some(item => item.message === blocked.expected && item.tone === 'warn'),
-      'layoutByWaves on a route-set replay must warn with cv.tryRouteSetLayoutBlocked');
-    const afterBlocked = await canvasState();
-    assert.equal(afterBlocked.canonical, beforeDefault.canonical,
-      'the blocked by-waves layout still moved the finance canvas');
-
-    /* 3) route_set 空部门 → 同样走默认图（空部门等价于默认图）。 */
-    await page.locator('#cvTryDepartment').fill('');
-    await page.locator('#cvTryInput').fill('空部门试算');
-    await page.locator('#cvTryRun').click();
-    await waitFor(async text => {
-      const { app } = await import('/console/routing/app.js');
-      return !app.tryRunning && app.replay && app.replay.text === text;
-    }, '空部门试算', { timeout: 15000 });
-    snap = await trySnapshot();
-    assertIncludes(snap.resultText, MAIN, 'an empty department must use the default graph');
-    assertIncludes(snap.resultText, 'default', 'an empty department must report graph_selection=default');
-    assert.equal((await resultActions()).wavesVisible, false,
-      'an empty-department route-set result offered by-waves layout on the finance canvas');
-    assert.equal((await canvasState()).canonical, beforeDefault.canonical,
-      'the empty-department route-set result mutated the finance canvas');
-
-    /* 4) 切回 draft：测当前画布 finance（模型 strong），不是默认图 main(fast)；
-       请求体重新携带草稿 root/runtime，且不再携带 department。
-       草稿回放必须逐字保留：画布高亮、画布标题、按波次整理入口都还在。 */
-    const draftCaptured = [];
-    const draftHandler = async route => {
-      draftCaptured.push(route.request().postDataJSON());
-      await route.continue();
-    };
-    await page.route(matcher, draftHandler);
-    try {
-      await page.locator('#cvTryScope').selectOption('draft');
-      assert.equal(await page.locator('#cvTryDepartment').isVisible(), false,
-        'the department input must hide again in draft mode');
       await page.locator('#cvTryInput').fill('草稿画布试算');
       await page.locator('#cvTryRun').click();
       await waitFor(async text => {
@@ -5356,60 +5515,40 @@ test('Task 9 · departments: route-set try-run picks the department graph and dr
         return !app.tryRunning && app.replay && app.replay.text === text;
       }, '草稿画布试算', { timeout: 15000 });
     } finally {
-      await page.unroute(matcher, draftHandler);
+      await page.unroute(matcher, handler);
     }
-    snap = await trySnapshot();
+
+    /* 结果描述当前画布：基线图是草稿快照 id（draft）、模型 strong，
+       绝不是默认图 main(fast)。 */
+    const snap = await trySnapshot();
     assertIncludes(snap.resultText, 'draft',
-      'draft mode must return the canvas snapshot id (draft), not a route-set tree_id');
+      'the draft try must report the draft snapshot id');
     assertIncludes(snap.resultText, 'strong',
-      'draft mode did not exercise the current canvas (finance/strong)');
+      'the draft try did not exercise the current canvas (finance/strong)');
     assert.equal(snap.resultText.includes('fast'), false,
-      'draft mode fell back to the default graph main(fast) instead of the current canvas');
+      'the draft try fell back to the default graph main(fast)');
+    assert.equal(snap.resultText.includes(MAIN + '-target'), false,
+      'the draft result leaked the default-graph target');
+
+    /* 回放作用于当前画布：高亮、最终边、中文节点名都来自 finance。 */
     const draftCanvas = await canvasState();
     assert.ok(draftCanvas.replayNodes > 0,
-      'draft replay stopped highlighting the current canvas nodes');
+      'the draft replay stopped highlighting the current canvas nodes');
     assert.ok(draftCanvas.finalEdges > 0,
-      'draft replay stopped highlighting the final edge on the current canvas');
+      'the draft replay stopped highlighting the final edge on the current canvas');
     assert.equal(await resultFinalLabel(), FINANCE + ' 独立目标',
-      'draft replay must keep rendering node names from the current canvas');
-    assert.equal(draftCanvas.dirty, 'clean', 'draft replay dirtied the current canvas');
+      'the draft replay must keep rendering node names from the current canvas');
+    assert.equal(draftCanvas.dirty, 'clean', 'the draft replay dirtied the current canvas');
     const draftActions = await resultActions();
     assert.equal(draftActions.wavesVisible, true,
-      'draft replay lost the by-waves layout action');
+      'the draft replay lost the by-waves layout action');
 
-    /* 5) 草稿回放还在画布上时切到 route_set 再跑：前一次草稿高亮必须被清掉，
-       画布只剩静态图，路由集结果也不提供按波次整理。 */
-    await page.locator('#cvTryScope').selectOption('route_set');
-    await page.locator('#cvTryDepartment').fill('财务部');
-    await page.locator('#cvTryInput').fill('清理草稿高亮');
-    await page.locator('#cvTryRun').click();
-    await waitFor(async text => {
-      const { app } = await import('/console/routing/app.js');
-      return !app.tryRunning && app.replay && app.replay.text === text;
-    }, '清理草稿高亮', { timeout: 15000 });
-    const cleared = await canvasState();
-    assert.equal(cleared.replayNodes, 0,
-      'a stale draft replay highlight survived the route-set try-run');
-    assert.equal(cleared.finalEdges, 0,
-      'a stale draft replay final edge survived the route-set try-run');
-    assert.equal(cleared.dirty, 'clean',
-      'the route-set try-run dirtied the canvas after a draft replay');
-    assert.equal((await resultActions()).wavesVisible, false,
-      'route-set result offered by-waves layout after a draft replay');
-
-    /* 6) 再切回 draft：草稿回放与按波次整理仍然逐字保留。 */
-    await page.locator('#cvTryScope').selectOption('draft');
-    await page.locator('#cvTryInput').fill('草稿画布复测');
-    await page.locator('#cvTryRun').click();
-    await waitFor(async text => {
-      const { app } = await import('/console/routing/app.js');
-      return !app.tryRunning && app.replay && app.replay.text === text;
-    }, '草稿画布复测', { timeout: 15000 });
-    const repainted = await canvasState();
-    assert.ok(repainted.replayNodes > 0,
-      'draft replay did not repaint the canvas after a route-set run');
-    assert.ok(repainted.finalEdges > 0,
-      'draft replay did not repaint the final edge after a route-set run');
+    const draftPayload = captured[captured.length - 1];
+    assert.ok(draftPayload && draftPayload.root, 'the draft try payload lost the canvas root');
+    assert.equal(Object.prototype.hasOwnProperty.call(draftPayload, 'root_token_id'), false,
+      'the draft try payload must not send a root_token_id');
+    assert.equal(Object.prototype.hasOwnProperty.call(draftPayload, 'tree_id'), false,
+      'the draft try payload must stay a self-contained canvas envelope');
 
     /* 按波次整理仍然工作：只改布局、把节点排进波次列，并清掉陈旧回放。 */
     const positionsBefore = await page.evaluate(async () => {
@@ -5454,12 +5593,762 @@ test('Task 9 · departments: route-set try-run picks the department graph and dr
     assert.ok(startAfter.x !== startBefore.x || startAfter.y !== startBefore.y ||
       targetAfter.x !== targetBefore.x || targetAfter.y !== targetBefore.y,
       'by-waves layout did not move any node');
-    const draftPayload = draftCaptured[draftCaptured.length - 1];
-    assert.ok(draftPayload && draftPayload.root, 'draft try payload lost the canvas root');
-    assert.equal(Object.prototype.hasOwnProperty.call(draftPayload, 'department'), false,
-      'draft try payload must not send a department');
-    assert.equal(Object.prototype.hasOwnProperty.call(draftPayload, 'tree_id'), false,
-      'draft try payload must stay a self-contained canvas envelope');
+  } finally {
+    await ensureBaselineTree();
+  }
+});
+
+/* ══ 2026-11-27 控制台重构 · 画布专项 ═══════════════════════════════════
+   ?tree 导航 / 返回列表 / 决策组描述 / 渠道动态模型 / 渠道失败可见。
+   ──────────────────────────────────────────────────────────────────── */
+
+/* openCanvas 的带查询参数版本：URL 路由参数只有在真实导航时才生效。 */
+async function openCanvasAt(query) {
+  await page.goto(routerBase + '/console/routing.html' + (query || ''));
+  await page.waitForSelector('#cvStage [data-node-id]', { timeout: 20000 });
+  await waitFor(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return !!(app && app.booted && app.kit);
+  });
+  await page.waitForTimeout(180);
+}
+
+test('Task 4 · routing.html?tree=<id> opens that group, syncs the URL and links back to the list', async () => {
+  await ensureBaselineTree();
+  const baseline = await serverTree(TREE_ID);
+  const runtime = treeRuntimeFields(baseline);
+  const PARAM_TREE_ID = 'qa-tree-param';
+  await api('POST', '/admin/trees', {
+    id: PARAM_TREE_ID,
+    name: '参数打开决策组',
+    description: '来自决策管理列表的描述',
+    timezone: BASELINE.timezone,
+    sticky: BASELINE.sticky,
+    root: JSON.parse(JSON.stringify(EXAMPLE_ROOT)),
+    canvas: EXAMPLE.canvas,
+    ...runtime
+  });
+  await openCanvasAt('?tree=' + encodeURIComponent(PARAM_TREE_ID));
+  const opened = await page.evaluate(() => {
+    const back = document.getElementById('cvBack');
+    return {
+      selected: document.getElementById('cvTreeSelect').value,
+      description: document.getElementById('cvDescription').value,
+      savedAt: document.getElementById('cvSavedAt').textContent.trim(),
+      backHref: back ? back.getAttribute('href') : null,
+      backVisible: !!back && back.getBoundingClientRect().width > 0,
+      search: window.location.search
+    };
+  });
+  const appTreeId = await page.evaluate(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return app.treeId;
+  });
+  assert.equal(appTreeId, PARAM_TREE_ID, '?tree did not open the requested decision group');
+  assert.equal(opened.selected, PARAM_TREE_ID, 'the tree selector does not show the ?tree group');
+  assert.equal(opened.description, '来自决策管理列表的描述',
+    'the decision-group description from GET /admin/trees was not loaded');
+  assert.match(opened.savedAt, /保存|saved/i, 'the saved-at time pill is missing');
+  assert.equal(opened.backHref, 'decisions.html', '#cvBack must link back to the decision list');
+  assert.equal(opened.backVisible, true, '#cvBack is not visible');
+  assert.ok(opened.search.includes('tree=' + encodeURIComponent(PARAM_TREE_ID)),
+    '?tree was dropped from the URL after boot: ' + opened.search);
+
+  /* 切到默认组后地址栏同步；再切回 ?tree 组验证双向同步。 */
+  const fallback = await page.evaluate(async () => {
+    const { app } = await import('/console/routing/app.js');
+    const target = app.trees.find(tree => tree.default) || app.trees[0];
+    return { id: target.id, switched: await app.selectTree(target.id) };
+  });
+  assert.equal(fallback.switched, true, 'switching back to the default group was rejected');
+  await waitFor(async id => {
+    const { app } = await import('/console/routing/app.js');
+    return app.treeId === id && app.changeKind === 'clean';
+  }, fallback.id, { timeout: 8000 });
+  const afterSwitch = await page.evaluate(() => window.location.search);
+  assert.ok(afterSwitch.includes('tree=' + encodeURIComponent(fallback.id)),
+    'switching groups did not sync the ?tree parameter: ' + afterSwitch);
+  /* 切组后描述必须跟着新组刷新（不能把上一组的描述留在输入框里）。 */
+  const defaultDescription = (await api('GET', '/admin/trees/' + fallback.id)).tree.description || '';
+  assert.equal(await page.locator('#cvDescription').inputValue(), defaultDescription,
+    'switching decision groups did not refresh the description input');
+  await ensureBaselineTree();
+});
+
+test('Task 4 · an unknown ?tree falls back to the default group with a visible hint', async () => {
+  await ensureBaselineTree();
+  await openCanvasAt('?tree=qa-missing-tree');
+  const state = await page.evaluate(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return {
+      treeId: app.treeId,
+      isDefault: !!(app.tree && app.tree.default),
+      toast: document.getElementById('cvToast').textContent.replace(/\s+/g, ' ').trim(),
+      nodes: document.querySelectorAll('#cvStage [data-node-id]').length
+    };
+  });
+  assert.equal(state.isDefault, true, 'an unknown ?tree did not fall back to the default group');
+  assert.ok(state.nodes > 0, 'the canvas is empty after falling back from an unknown ?tree');
+  assert.ok(state.toast.includes('qa-missing-tree'),
+    'the unknown ?tree fallback did not mention the requested id: ' + state.toast);
+  await ensureBaselineTree();
+});
+
+test('Task 4 · the decision-group description saves through PUT and reads back after reload', async () => {
+  await ensureBaselineTree();
+  await openCanvas();
+  const copy = 'QA 决策组描述 · ' + Date.now();
+  await page.locator('#cvDescription').fill(copy);
+  await page.locator('#cvDescription').press('Tab');
+  await waitFor(async value => {
+    const { app } = await import('/console/routing/app.js');
+    return app.tree.description === value && app.changeKind !== 'clean';
+  }, copy, { timeout: 8000 });
+  await page.locator('#cvSave').click();
+  await waitFor(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return app.changeKind === 'clean';
+  }, null, { timeout: 15000 });
+  const stored = (await api('GET', '/admin/trees/' + TREE_ID)).tree;
+  assert.equal(stored.description, copy,
+    'description did not reach PUT /admin/trees (server GET: ' + JSON.stringify(stored.description) + ')');
+  /* 刷新页面：描述从 GET 回读，而不是只停留在本地草稿。 */
+  await openCanvas();
+  assert.equal(await page.locator('#cvDescription').inputValue(), copy,
+    'the saved description was not restored from GET /admin/trees');
+  /* 清空描述（显式空串）并保存，避免污染后续基线用例。 */
+  await page.locator('#cvDescription').fill('');
+  await page.locator('#cvDescription').press('Tab');
+  await waitFor(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return app.tree.description === '' && app.changeKind !== 'clean';
+  }, null, { timeout: 8000 });
+  await page.locator('#cvSave').click();
+  await waitFor(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return app.changeKind === 'clean';
+  }, null, { timeout: 15000 });
+  assert.equal((await api('GET', '/admin/trees/' + TREE_ID)).tree.description, '');
+});
+
+test('Task 2 · embedded snapshot models appear in the target dropdown and embed without weight', async () => {
+  /* 开源模型页随 9a 回归：渠道实时模型发现以 POST /admin/fetch-models 恢复
+     （代理 provider 的 /v1/models）；画布 target 下拉仍只来自绑定主 KEY 的
+     token-factory 目录与画布内嵌快照，不依赖这个端点。 */
+  const discovered = await api('POST', '/admin/fetch-models', { provider: 'local' });
+  assert.ok(Array.isArray(discovered.models),
+    'POST /admin/fetch-models must serve the restored channel discovery contract');
+  await ensureBaselineTree();
+  await openCanvas();
+  await waitFor(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return ((app.catalog && app.catalog.modelOptions) || []).length > 0;
+  }, null, { timeout: 15000 });
+  const catalog = await page.evaluate(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return {
+      modelOptions: (app.catalog.modelOptions || []).map(option => option.id),
+      tokenFactoryConfigured: app.catalog.tokenFactoryConfigured,
+    };
+  });
+  assert.equal(catalog.tokenFactoryConfigured, true,
+    'the QA deployment must configure the token-factory (JEV keys come from it)');
+  /* 主 KEY 的可用模型进入下拉（auto 仍被排除），内嵌快照模型同时可见。 */
+  assert.equal(catalog.modelOptions.includes('auto'), false,
+    'the model source leaked the auto channel into the dropdown');
+  for (const model of ['qwen3-8b', 'qwen3-32b', 'deepseek-v3', 'qwen3.8-flash-sft']) {
+    assert.ok(catalog.modelOptions.includes(model),
+      'the bound main KEY model is missing from the catalog: ' + catalog.modelOptions.join(','));
+  }
+
+  /* 检查器下拉：只有画布内嵌快照模型，且不带任何权重/密钥字段。 */
+  await clickNode('power-target');
+  await waitInspectorBranch('node', 'power-target');
+  await showInspectorTab('body');
+  const dropdown = await page.evaluate(() => Array.from(
+    document.querySelectorAll('#cvInspectorBody [data-model-field="model"] option'))
+    .map(option => ({ value: option.value, source: option.getAttribute('data-model-source') })));
+  const values = dropdown.map(option => option.value);
+  for (const model of ['qwen3-8b', 'qwen3-32b', 'deepseek-v3', 'qwen3.8-flash-sft']) {
+    assert.ok(values.includes(model),
+      'an embedded canvas model is missing from the Inspector dropdown: ' + values.join(','));
+  }
+  assert.equal(values.includes('mock-upstream'), false,
+    'a channel-discovered model leaked back into the dropdown: ' + values.join(','));
+  /* 选项来源只能是「主 KEY 可用」或「画布内嵌快照」两种（都不再由渠道模型发现
+     提供）。QA 基线的主 KEY 目录覆盖了这四个内嵌模型，所以这里应全部是 token。 */
+  dropdown.forEach(option => assert.equal(option.source, 'token',
+    'unexpected model option source: ' + option.source + ' (' + option.value + ')'));
+
+  /* 选中并提交内嵌模型：只写非密钥字段，快照绝不含 weight。 */
+  await page.locator('#cvInspectorBody [data-model-field="model"]').first()
+    .selectOption('qwen3-8b');
+  await page.locator('#cvInspectorBody [data-act="ins-save-node"]').click();
+  await waitFor(async () => {
+    const { app } = await import('/console/routing/app.js');
+    const target = app.graph.nodes.find(node => node.id === 'power-target');
+    return (target.models || []).some(item => item.model === 'qwen3-8b');
+  }, null, { timeout: 8000 });
+  const embedded = await page.evaluate(async () => {
+    const { app } = await import('/console/routing/app.js');
+    const target = app.graph.nodes.find(node => node.id === 'power-target');
+    const model = app.tree.runtime.backends.models.find(item => item.id === 'qwen3-8b');
+    const provider = app.tree.runtime.backends.providers
+      .find(item => item.name === (model && model.provider));
+    return { targetModels: target.models, model: model, provider: provider, snapshot: app.tree.runtime };
+  });
+  assert.equal(embedded.model.upstream, 'qwen3-8b');
+  assert.equal(embedded.model.provider, 'local');
+  assert.equal(embedded.model.profile && typeof embedded.model.profile === 'object', true);
+  ['weight', 'api_key', 'key_source', 'key_present'].forEach(field => {
+    assert.equal(field in embedded.model, false,
+      'the embedded model carries the forbidden field: ' + field);
+});
+  ['api_key', 'key_source', 'key_present'].forEach(field => {
+    assert.equal(field in (embedded.provider || {}), false,
+      'the embedded provider carries a secret/derived field: ' + field);
+});
+  assert.equal(/"weight"\s*:/.test(JSON.stringify(embedded.snapshot)), false,
+    'the canvas runtime snapshot now contains a weight field');
+});
+
+test('Task 2 · an unavailable model source shows a visible hint and the canvas stays usable', async () => {
+  /* 画布契约（spec §6.3/§7.2）：画布模型来源是绑定主 KEY 的 token-factory 目录
+     与画布内嵌快照（开源 SQLite 执行目录不参与画布）。主 KEY 的 ``/v1/models``
+     失败时必须给出可见 banner，画布照常可编辑，
+     检查器退回画布内嵌模型。
+
+     用一个**从未被拉取过**的令牌（9999）承载失败，避免 30s 模型缓存把故障屏蔽。 */
+  await ensureBaselineTree();
+  const baseline = await serverTree(TREE_ID);
+  const TREE2 = 'qa-model-source';
+  const payload = {
+    id: TREE2, name: 'QA model source', description: '',
+    root_token_id: 9999,
+    root: JSON.parse(JSON.stringify(baseline.root)),
+    canvas: JSON.parse(JSON.stringify(baseline.canvas || {})),
+    timezone: baseline.timezone,
+    sticky: baseline.sticky,
+    backends: JSON.parse(JSON.stringify(baseline.backends)),
+    jev: JSON.parse(JSON.stringify(baseline.jev)),
+    jev_window: JSON.parse(JSON.stringify(baseline.jev_window)),
+    time_periods: JSON.parse(JSON.stringify(baseline.time_periods)),
+  };
+  mockState.modelsFailStatus = 500;
+  await api('POST', '/admin/trees', payload);
+  try {
+    await page.goto(routerBase + '/console/routing.html?tree=' + TREE2);
+    await page.waitForSelector('#cvStage [data-node-id]', { timeout: 20000 });
+    await page.waitForFunction(() => {
+      const host = document.getElementById('cvModelNotice');
+      return host && host.hidden === false && host.dataset.failures === 'token';
+    }, null, { timeout: 20000 });
+    const notice = await page.evaluate(() => {
+      const host = document.getElementById('cvModelNotice');
+      return {
+        hidden: host.hidden,
+        failures: host.dataset.failures || '',
+        text: host.textContent.replace(/\s+/g, ' ').trim(),
+        nodes: document.querySelectorAll('#cvStage [data-node-id]').length,
+      };
+    });
+    assert.equal(notice.hidden, false, 'an unavailable model source produced no visible canvas hint');
+    assert.equal(notice.failures, 'token',
+      'the failure banner is not in the token-failure state: ' + notice.text);
+    assert.match(notice.text, /#9999/, 'the banner does not name the failing main KEY: ' + notice.text);
+    assert.ok(notice.nodes > 0, 'the canvas lost its nodes when the model source was unavailable');
+
+    /* 画布仍可编辑：选中 target 节点，模型下拉退回画布内嵌模型。 */
+    await clickNode('power-target');
+    await waitInspectorBranch('node', 'power-target');
+    const inspector = await page.evaluate(() => {
+      const select = document.querySelector('#cvInspectorBody [data-model-field="model"]');
+      return {
+        options: select ? Array.from(select.options).map(option => ({
+          value: option.value,
+          disabled: option.disabled,
+        })) : [],
+        editable: !!document.querySelector('#cvInspectorBody [data-field="priority"]'),
+      };
+    });
+    assert.equal(inspector.editable, true, 'the inspector lost its edit fields');
+    assert.deepEqual(inspector.options.map(option => option.value), ['qwen3.8-flash-sft'],
+      'an unavailable source must keep the current model only: ' +
+      JSON.stringify(inspector.options));
+    assert.equal(inspector.options[0].disabled, true,
+      'the current value must stay disabled without a usable main KEY catalog');
+  } finally {
+    mockState.modelsFailStatus = null;
+    const stored = await serverTree(TREE2);
+    if (stored) {
+      await api('DELETE', '/admin/trees/' + TREE2, {
+        base_document_sha256: stored.document_sha256,
+      });
+    }
+    await ensureBaselineTree();
+  }
+});
+
+/* ── Task 10 · 请求事实开关的端到端浏览器验收 ───────────────────────────
+   从节点库拖出（注册表生成的）请求条件 → 连 start→condition→true/false 两个
+   target → 两种事实状态各跑一次真实 /admin/try → 保存并重新打开页面确认持久
+   化 → 真实数据面请求产生持久事件 → 打开日志回放确认事实只读展示且工具载荷
+   不进入页面（Task 9 的试算控件/回放用例不覆盖「画布内新建请求条件」这条链）。 */
+test('Task 10 · request-fact conditions are retired: no palette item, no fact controls, neutral try vector', async () => {
+  /* v7（9a 级联）：请求事实条件从所有界面移除——节点库不再有 condition.request*
+     条目，试算区没有事实控件，/admin/try 恒发送完整中性向量（严格 DTO 要求
+     request_facts 为完整成员；事实只由后端注册表抽取）。遗留 source:"request"
+     文档在解析期被拒（console_graph_test 覆盖）。 */
+  await prepareTryCanvas();
+  try {
+    /* 1. 节点库没有请求事实条目（旧 kind 由事实注册表生成，注册表已无此项）。 */
+    const factItems = await page.locator('[data-lib-kind^="condition.request"]').count();
+    assert.equal(factItems, 0,
+      'the node library still offers request-fact condition items');
+
+    /* 2. 试算区没有事实控件（#cvTryFacts 宿主与生成的复选框都已移除）。 */
+    const factControls = await page.evaluate(() => ({
+      host: !!document.getElementById('cvTryFacts'),
+      inputs: document.querySelectorAll('[data-try-fact]').length,
+      prefixed: document.querySelectorAll('[id^="cvTryFact-"]').length,
+    }));
+    assert.deepEqual(factControls, { host: false, inputs: 0, prefixed: 0 },
+      'the try panel still renders request-fact controls');
+
+    /* 3. 真实 /admin/try 恒带完整中性向量（无论输入文本是什么）。 */
+    const tryPost = request => request.method() === 'POST'
+      && new URL(request.url()).pathname === '/admin/try';
+    const waited = page.waitForRequest(tryPost);
+    await page.locator('#cvTryInput').fill('带工具历史的请求');
+    await page.locator('#cvTryRun').click();
+    const payload = (await waited).postDataJSON();
+    assert.deepEqual(payload.request_facts, { has_tool_history: false },
+      'the try payload must carry the complete neutral vector, never a collected fact');
+    await waitFor(async () => {
+      const { app, store } = await import('/console/routing/app.js');
+      return !!(app.replay && !app.tryRunning);
+    }, null, { timeout: 15000 });
+
+    /* 4. 图画布草稿不可能携带请求事实节点（无 source:"request"/fact 字段）。 */
+    const requestNodes = await page.evaluate(async () => {
+      const { app, store } = await import('/console/routing/app.js');
+      return app.graph.nodes.filter(node => node.type === 'condition'
+        && (node.source === 'request'
+          || Object.prototype.hasOwnProperty.call(node, 'fact'))).length;
+    });
+    assert.equal(requestNodes, 0,
+      'the canvas draft carries a request-fact condition node');
+  } finally {
+    await ensureBaselineTree();
+  }
+});
+
+/* ── Task 5 · Agent 请求判断（实验）：卡片 / 只读检查器 / 布尔直出连线 ─────
+   spec §6.1–§6.2 / §8.1–§8.2：卡片显示固定名称「Agent 请求判断（实验）」与备注
+   「判断是否是 agent 请求（实验）」，输出恰好 是/否 两个布尔直出端口（不是 noul
+   的 P(yes)/P(no) 数值契约）；连线沿用默认布尔条件（不弹阈值编辑器、不需要
+   「is true」）；检查器只有通用标题 + 只读实验说明；保存并重载后直出边原样持久化。 */
+
+/* 节点库拖拽的落点必须同时满足两件事，否则节点会全部叠在世界原点 (0,0)：
+   1) 卡片落在拖拽点左上 (110,50) 世界像素处，makeNode 把负坐标夹到 0，所以拖拽点
+      的世界坐标必须 ≥ (110,50)；
+   2) blankPoint 只看一个像素：连续两次会给出相邻点，而卡片约 250×150 世界像素，
+      彼此盖住端口，后面的连线拖拽就会落到别的卡片上（静默取消）。
+   这里按卡片足迹取样判空白，并由调用方强制落点间隔。 */
+async function libraryDropPoint(minX, minY) {
+  return page.evaluate(async ([minX, minY]) => {
+    const { app } = await import('/console/routing/app.js');
+    const stageEl = document.getElementById('cvStage');
+    const rect = stageEl.getBoundingClientRect();
+    const k = app.kit.getViewport().k;
+    const blank = (x, y) => {
+      if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return false;
+      const el = document.elementFromPoint(x, y);
+      if (!el) return false;
+      if (el.closest('[data-node-id]') || el.closest('.rtc-overlay') ||
+          el.closest('.rtc-edge-hit')) return false;
+      return el === stageEl || stageEl.contains(el);
+    };
+    /* 卡片足迹：拖拽点左上 (110,50) 世界像素，按最大卡片尺寸取样五个点。 */
+    const cardBlank = (x, y) => {
+      const left = x - 110 * k;
+      const top = y - 50 * k;
+      const width = 250 * k;
+      const height = 150 * k;
+      return blank(left, top) && blank(left + width, top) &&
+        blank(left, top + height) && blank(left + width, top + height) &&
+        blank(left + width / 2, top + height / 2);
+    };
+    for (let y = Math.max(rect.top + 14, minY); y < rect.bottom - 150; y += 16) {
+      for (let x = Math.max(rect.left + 14, minX); x < rect.right - 14; x += 16) {
+        const world = app.kit.screenToWorld(x, y);
+        if (world.x < 130 || world.y < 70) continue;
+        if (!blank(x, y) || !cardBlank(x, y)) continue;
+        return { x: x, y: y };
+      }
+    }
+    return null;
+  }, [minX, minY]);
+}
+
+/* 拖出节点并等它真的画进 DOM：下一次落点计算依赖 elementFromPoint，
+   DOM 未落盘会让空白判断看到旧画面。 */
+async function dropNodeFromLibrary(kind, point) {
+  const before = (await appSnapshot()).nodes.map(node => node.id);
+  await dragLibraryItem(kind, point);
+  const id = await page.evaluate(async ids => {
+    const { app } = await import('/console/routing/app.js');
+    const created = app.graph.nodes.filter(node => !ids.includes(node.id));
+    return created.length ? created[created.length - 1].id : null;
+  }, before);
+  assert.ok(id, 'dragging ' + kind + ' from the library did not create a node');
+  await page.waitForFunction(value => {
+    const el = document.querySelector('#cvNodes [data-node-id="' + value + '"]');
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 1 && rect.height > 1;
+  }, id, { timeout: 5000 });
+  return id;
+}
+
+/* 卡片可见事实：名称 / 备注 / 是·否 行 / 端口类型 / 结果位；noulContract 证明
+   agent 卡片没有复用 noulCard 的数值概率契约。 */
+async function agentCardView(nodeId) {
+  return page.evaluate(id => {
+    const el = document.querySelector('#cvNodes [data-node-id="' + id + '"]');
+    if (!el) return null;
+    const text = value => String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+    return {
+      classes: el.className,
+      title: text((el.querySelector('.rtc-title') || {}).textContent),
+      badge: text((el.querySelector('.rtc-badge') || {}).textContent),
+      desc: text((el.querySelector('.rtc-instr') || {}).textContent),
+      rows: Array.prototype.map.call(el.querySelectorAll('.rtc-sump[data-agent]'), row => ({
+        key: row.dataset.agent,
+        label: text((row.querySelector('i') || {}).textContent),
+        portType: (row.querySelector('[data-port]') || { dataset: {} }).dataset.portType,
+        selected: row.classList.contains('is-sel')
+      })),
+      result: text((el.querySelector('[data-live="agent"]') || {}).textContent),
+      noulContract: /P\(yes\)|P\(no\)/.test(el.textContent)
+    };
+  }, nodeId);
+}
+
+test('Agent 请求判断（实验）· card, read-only inspector and boolean wiring', async () => {
+  await ensureBaselineTree();
+  await openCanvas();
+  /* 1 · 节点库「问题」组拖出 Agent 请求判断（实验）：工厂只产出契约字段。
+        三个节点（agent + 两个 target）落在互相不覆盖的空白点：落点间隔由
+        libraryDropPoint 的足迹判断与下面的 minX/minY 一起保证。 */
+  const first = await libraryDropPoint(0, 0);
+  assert.ok(first, 'no blank library drop point for the agent node');
+  const agentId = await dropNodeFromLibrary('question-agent', first);
+  const second = await libraryDropPoint(first.x + 240, first.y - 40);
+  assert.ok(second, 'no blank library drop point for the first target');
+  const yesTarget = await dropNodeFromLibrary('target', second);
+  const third = await libraryDropPoint(first.x + 240, first.y + 170);
+  assert.ok(third, 'no blank library drop point for the second target');
+  const noTarget = await dropNodeFromLibrary('target', third);
+
+  const factory = await page.evaluate(async id => {
+    const { app } = await import('/console/routing/app.js');
+    const RTGraph = await import('/console/routing/graph.js');
+    const node = RTGraph.findNode(app.graph, id);
+    return {
+      fields: Object.keys(node).filter(key => key !== 'position').sort(),
+      instructions: node.instructions === undefined ? null : node.instructions,
+      outputs: RTGraph.portsOf(node, app.graph)
+        .filter(port => port.dir === 'out')
+        .map(port => port.id + ':' + port.type)
+    };
+  }, agentId);
+  assert.deepEqual(factory.outputs, ['yes:boolean', 'no:boolean'],
+    'the agent node must expose exactly two complementary boolean ports');
+  assert.equal(factory.instructions, null, 'the agent factory must not seed instructions');
+  assert.equal(factory.fields.includes('options'), false, 'the agent factory must not seed options');
+  assert.equal(factory.fields.includes('criteria'), false, 'the agent factory must not seed criteria');
+  assert.equal(factory.fields.includes('models'), false, 'the agent node must not create a model target');
+
+  /* 2 · 卡片：固定名称 + 备注 + 是/否 直出（不是 noul 数值契约）。 */
+  const card = await agentCardView(agentId);
+  assert.ok(card, 'the agent card is missing from the canvas');
+  assert.equal(card.title, 'Agent 请求判断（实验）');
+  assert.equal(card.desc, '判断是否是 agent 请求（实验）');
+  assert.deepEqual(card.rows.map(row => row.key), ['yes', 'no']);
+  assert.deepEqual(card.rows.map(row => row.label), ['是', '否']);
+  assert.deepEqual(card.rows.map(row => row.portType), ['boolean', 'boolean']);
+  assert.equal(card.noulContract, false,
+    'the agent card still renders the noul P(yes)/P(no) numeric contract');
+
+  /* 3 · 是/否 各接一个用户自连 target：默认布尔条件，不弹阈值编辑器。 */
+  assert.ok(yesTarget && noTarget && yesTarget !== noTarget, 'two targets were not created');
+  await dragPort('start', 'out', { node: agentId, port: 'in_1' });
+  await dragPort(agentId, 'yes', { node: yesTarget, port: 'in_1' });
+  await dragPort(agentId, 'no', { node: noTarget, port: 'in_1' });
+  const wired = await appSnapshot();
+  const feedEdge = wired.edges.find(edge => edge.source === 'start' && edge.target === agentId);
+  const yesEdge = wired.edges.find(edge => edge.source === agentId && edge.source_port === 'yes');
+  const noEdge = wired.edges.find(edge => edge.source === agentId && edge.source_port === 'no');
+  assert.ok(feedEdge, 'start did not feed the agent node');
+  assert.ok(yesEdge && yesEdge.target === yesTarget, 'the yes port did not connect to its target');
+  assert.ok(noEdge && noEdge.target === noTarget, 'the no port did not connect to its target');
+  for (const edge of [feedEdge, yesEdge, noEdge]) {
+    assert.equal(edge.target_port, 'in_1', 'a direct edge did not land on the first slot');
+    assert.equal(edge.condition, null,
+      'a boolean agent edge must keep the default condition (no threshold)');
+  }
+  assert.equal(await page.locator('#cvCondPop').isHidden(), true,
+    'a default boolean agent edge opened the condition editor');
+  /* 没有数值阈值编辑器：直出边是布尔边，检查器只给布尔语义，不给 op/value 控件。 */
+  await clickEdge(yesEdge.id);
+  await waitInspectorBranch('edge', yesEdge.id);
+  assert.equal(await page.locator(
+    '#cvInspectorBody [data-cond-field="value"], #cvInspectorBody [data-cond-field="op"]').count(),
+  0, 'a numeric threshold editor appeared for the agent yes edge');
+  const edgeType = await page.evaluate(async ([id, agentId]) => {
+    const { app } = await import('/console/routing/app.js');
+    const RTGraph = await import('/console/routing/graph.js');
+    const edge = app.graph.edges.find(item => item.id === id);
+    const source = RTGraph.findNode(app.graph, agentId);
+    return {
+      type: RTGraph.edgeType(edge, app.graph),
+      portType: (RTGraph.portOf(source, edge.source_port, app.graph) || {}).type
+    };
+  }, [yesEdge.id, agentId]);
+  assert.equal(edgeType.portType, 'boolean', 'the agent yes port is not boolean');
+  assert.equal(edgeType.type, 'boolean', 'the agent yes edge is not a boolean edge');
+
+  /* 4 · 检查器：只有通用标题 + 只读实验说明，没有任何判定配置控件。 */
+  await clickNode(agentId);
+  await waitInspectorBranch('node', agentId);
+  await showInspectorTab('body');
+  const inspector = await page.evaluate(() => {
+    const pane = document.getElementById('cvInsPane-body');
+    const count = selector => pane.querySelectorAll(selector).length;
+    const text = value => String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+    return {
+      title: count('[data-field="title"]'),
+      instructions: count('[data-field="instructions"]') + count('textarea'),
+      options: count('[data-opt-row]') + count('[data-act="opt-add"]'),
+      criteria: count('[data-field="criteria"]'),
+      fact: count('[data-field="fact"]') + count('[data-fact-hint]'),
+      model: count('[data-model-field]') + count('[data-model-row]'),
+      priority: count('[data-field="priority"]'),
+      keywords: count('[data-field="keywords"]') + count('[data-field="periods"]'),
+      operator: count('[data-field="operator"]'),
+      select: count('select'),
+      text: text(pane.textContent),
+      pill: text(document.getElementById('cvInspectorPill').textContent)
+    };
+  });
+  assert.ok(inspector.title >= 1, 'the common title field must stay editable on the agent node');
+  assert.equal(inspector.instructions, 0, 'the agent inspector still exposes prompt editing');
+  assert.equal(inspector.options, 0, 'the agent inspector still exposes an option editor');
+  assert.equal(inspector.criteria, 0, 'the agent inspector still exposes a criteria editor');
+  assert.equal(inspector.fact, 0, 'the agent inspector still exposes a request-fact selector');
+  assert.equal(inspector.model, 0, 'the agent inspector still exposes model selection');
+  assert.equal(inspector.priority, 0, 'the agent inspector still exposes target priority');
+  assert.equal(inspector.keywords, 0, 'the agent inspector still exposes keyword/period controls');
+  assert.equal(inspector.operator, 0, 'the agent inspector still exposes an operator control');
+  assert.equal(inspector.select, 0, 'the agent body pane still renders a dropdown control');
+  assertIncludes(inspector.text, 'Agent 请求判断（实验）', 'the inspector lost the agent name');
+  assertIncludes(inspector.text, '判断是否是 agent 请求（实验）',
+    'the inspector lost the agent description');
+  assertIncludes(inspector.text, '插件身份认证',
+    'the inspector does not explain that this is a probability judgment, not plugin identity');
+  assert.notEqual(inspector.pill, '打分',
+    'the agent node still falls back to the score-question label');
+
+  /* 5 · 保存并重载：节点与两条直出边原样持久化（条件仍是默认布尔）。 */
+  await saveNow();
+  const saved = await serverTree(TREE_ID);
+  const savedAgent = (saved.root.nodes || []).find(node => node.id === agentId);
+  assert.ok(savedAgent, 'the agent node disappeared from the saved document');
+  assert.equal(savedAgent.question_type, 'agent');
+  assert.ok(!savedAgent.instructions,
+    'the saved agent document carries custom instructions (' + savedAgent.instructions + ')');
+  assert.equal(savedAgent.options == null || savedAgent.options.length === 0, true,
+    'the saved agent document carries options');
+
+  await page.reload();
+  await page.waitForSelector('#cvStage [data-node-id]', { timeout: 20000 });
+  await waitFor(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return !!(app && app.booted && app.kit && app.changeKind === 'clean');
+  }, null, { timeout: 10000 });
+  const reloaded = await appSnapshot();
+  const reloadedAgent = reloaded.nodes.find(node => node.id === agentId);
+  assert.ok(reloadedAgent && reloadedAgent.question_type === 'agent',
+    'the agent node did not survive the reload');
+  for (const edge of [yesEdge, noEdge]) {
+    const persisted = reloaded.edges.find(item => item.id === edge.id);
+    assert.ok(persisted, 'edge ' + edge.id + ' disappeared after reload');
+    assert.equal(persisted.source_port, edge.source_port);
+    assert.equal(persisted.target, edge.target);
+    assert.equal(persisted.condition, null,
+      'a reloaded boolean agent edge gained a threshold condition');
+  }
+  const reloadedCard = await agentCardView(agentId);
+  assert.equal(reloadedCard.title, 'Agent 请求判断（实验）');
+  assert.equal(reloadedCard.desc, '判断是否是 agent 请求（实验）');
+  assert.deepEqual(reloadedCard.rows.map(row => row.label), ['是', '否']);
+});
+
+/* ── 用户评审 Important 2 · Agent 是/否 边不可取反 ─────────────────────
+   spec §3.2.1「输出端口与连线」：Agent 是/否 输出边直接表达端口语义，用户不需要——也不应该能够——
+   把它们取反。条件编辑器对 Agent 源边隐藏「取反」复选框（也不给数值阈值编辑器：
+   这是布尔边），只读说明替代；唯一提交路径拒绝 {op:'is', value:false}，损坏草稿
+   也写不进去。对照组：noul 数值边仍有 算子/阈值 编辑器，非 Agent 布尔边
+   （条件节点出边）仍有「取反」并可提交取反——既有行为不受影响。
+   a11y：Agent 边没有可聚焦的复选框，浮层打开与 refresh() 重绘后焦点必须落在
+   只读说明上（tabindex="-1"），不能留在浮层之外。 */
+
+test('agent edge · negate hidden on yes/no edges and negated condition rejected', async () => {
+  await ensureBaselineTree();
+  await openCanvas();
+  try {
+    /* 1 · 拖出 Agent 节点 + target，接 start → agent → target：yes 边是测试对象。
+          target 工厂自带默认模型、全图可达，后面的保存才能通过启用级校验。 */
+    const first = await libraryDropPoint(0, 0);
+    assert.ok(first, 'no blank library drop point for the agent node');
+    const agentId = await dropNodeFromLibrary('question-agent', first);
+    const second = await libraryDropPoint(first.x + 240, first.y - 40);
+    assert.ok(second, 'no blank library drop point for the agent target');
+    const agentTarget = await dropNodeFromLibrary('target', second);
+    await dragPort('start', 'out', { node: agentId, port: 'in_1' });
+    await dragPort(agentId, 'yes', { node: agentTarget, port: 'in_1' });
+    const wired = await appSnapshot();
+    const agentEdge = wired.edges.find(edge =>
+      edge.source === agentId && edge.source_port === 'yes');
+    assert.ok(agentEdge, 'the agent yes edge was not created');
+    assert.equal(agentEdge.condition, null,
+      'the new agent yes edge must default to a null condition');
+
+    /* 2 · 条件浮层：没有「取反」复选框、没有数值阈值编辑器，只有只读说明。 */
+    await openEdgeConditionPop(agentEdge.id);
+    assert.equal(await page.locator('#cvCondPop [data-cond-field="negate"]').count(), 0,
+      'the agent yes/no edge still offers the negate checkbox');
+    assert.equal(await page.locator(
+      '#cvCondPop [data-cond-field="op"], #cvCondPop [data-cond-field="value"]').count(), 0,
+      'the agent yes/no edge still offers the numeric threshold editor');
+    assert.equal(await page.locator('#cvCondPop [data-cond-agent-note]').count(), 1,
+      'the agent edge condition editor has no read-only port-semantics note');
+    const note = (await page.locator('#cvCondPop [data-cond-agent-note]').first().textContent() || '').trim();
+    const expectedNote = await page.evaluate(async () => {
+      const { t } = await import('/console/i18n.js');
+      return t('cv.cond.agentDirect');
+    });
+    assert.equal(note, expectedNote,
+      'the read-only note text does not match cv.cond.agentDirect');
+
+    /* 2b · a11y：Agent 边没有「取反」复选框可聚焦，浮层打开后焦点必须留在
+          dialog 内部——落在只读说明上，且该说明不进 Tab 序列（tabindex="-1"）。 */
+    const focus = await page.evaluate(() => {
+      const pop = document.getElementById('cvCondPop');
+      const active = document.activeElement;
+      return {
+        insidePop: !!(pop && active && pop.contains(active)),
+        isNote: !!(active && active.matches && active.matches('#cvCondPop [data-cond-agent-note]')),
+        tabIndex: active && active.getAttribute ? active.getAttribute('tabindex') : ''
+      };
+    });
+    assert.equal(focus.insidePop, true,
+      'opening the agent-edge condition popup left focus outside the dialog');
+    assert.equal(focus.isNote, true,
+      'the agent-edge condition popup did not focus the read-only port-semantics note');
+    assert.equal(focus.tabIndex, '-1',
+      'the focused agent note is in the tab order instead of tabindex="-1"');
+
+    /* 2c · refresh() 重绘同一份表单后，焦点同样回到只读说明（同一处修复）。 */
+    const afterRefresh = await page.evaluate(async () => {
+      const RTCondPop = await import('/console/routing/condpop.js');
+      RTCondPop.refresh();
+      const active = document.activeElement;
+      return !!(active && active.matches && active.matches('#cvCondPop [data-cond-agent-note]'));
+    });
+    assert.equal(afterRefresh, true,
+      'refresh() repainted the agent-edge condition popup without refocusing the note');
+
+    /* 3 · 连线检查器边分支同样没有「取反」复选框（同一份 formHTML）。 */
+    assert.equal(await page.locator('#cvInspectorBody [data-cond-field="negate"]').count(), 0,
+      'the agent edge inspector still offers the negate checkbox');
+
+    /* 4 · readForm 在 Agent 边上永远读不出取反（即使表单被注入过控件）。 */
+    const formRead = await page.evaluate(async edgeId => {
+      const { app } = await import('/console/routing/app.js');
+      const RTCondPop = await import('/console/routing/condpop.js');
+      const edge = app.graph.edges.find(item => item.id === edgeId);
+      const form = document.querySelector('#cvCondPop [data-cond-form="pop"]');
+      return RTCondPop.readForm(form, edge, app.graph);
+    }, agentEdge.id);
+    assert.deepEqual(formRead, { ok: true, condition: null },
+      'readForm produced a negated or numeric condition for the agent edge');
+
+    /* 5 · 浮层确认不改写条件：边保持直出（condition null），不产生历史项。 */
+    const historyBefore = (await appSnapshot()).history;
+    await page.locator('#cvCondPop [data-act="cond-confirm"]').click();
+    await waitEdgeCondition(agentEdge.id, null);
+    assert.equal(await page.locator('#cvCondPop').isHidden(), true,
+      'the condition popup did not close after confirming an unchanged agent edge');
+    const historyAfter = (await appSnapshot()).history;
+    assert.deepEqual(historyAfter, historyBefore,
+      'confirming an unchanged agent edge pushed a history entry');
+
+    /* 6 · 唯一提交路径拒绝 Agent 边上的取反条件（损坏草稿也写不进去）：
+          {op:'is', value:false} → error(cv.cond.agentNegateForbidden)；
+          null / {op:'is', value:true} → 归一为直出（null）。 */
+    const guard = await page.evaluate(async edgeId => {
+      const { app } = await import('/console/routing/app.js');
+      const RTCondPop = await import('/console/routing/condpop.js');
+      const { t } = await import('/console/i18n.js');
+      const edge = app.graph.edges.find(item => item.id === edgeId);
+      const negated = { op: 'is', value: false };
+      const direct = { op: 'is', value: true };
+      return {
+        commitNegated: RTCondPop.validateAndCommit(edgeId, negated),
+        normNegated: RTCondPop.normaliseCondition(edge, negated, app.graph),
+        normDirect: RTCondPop.normaliseCondition(edge, direct, app.graph),
+        normNull: RTCondPop.normaliseCondition(edge, null, app.graph),
+        forbidden: t('cv.cond.agentNegateForbidden'),
+        conditionAfter: edge.condition
+      };
+    }, agentEdge.id);
+    assert.equal(guard.commitNegated.ok, false,
+      'validateAndCommit accepted a negated condition on the agent yes edge');
+    assert.equal(guard.commitNegated.message, guard.forbidden,
+      'the rejected-commit message is not the agent-negate i18n message');
+    assert.equal(guard.normNegated.ok, false,
+      'normaliseCondition accepted a negated condition on the agent yes edge');
+    assert.equal(guard.normNegated.message, guard.forbidden,
+      'the normalise rejection message is not the agent-negate i18n message');
+    assert.equal(guard.normDirect.ok && guard.normDirect.condition === null, true,
+      'normaliseCondition did not normalize {op:is,value:true} to direct (null)');
+    assert.equal(guard.normNull.ok && guard.normNull.condition === null, true,
+      'normaliseCondition did not keep null direct on the agent yes edge');
+    assert.equal(guard.conditionAfter, null,
+      'the agent yes edge condition changed after rejected commits');
+
+    /* 7 · 对照组：noul 数值边仍有 算子/阈值 编辑器，没有「取反」。 */
+    await openEdgeConditionPop('e-domain-and-power');
+    assert.equal(await page.locator('#cvCondPop [data-cond-field="op"]').count(), 1,
+      'the noul numeric edge lost its operator editor');
+    assert.equal(await page.locator('#cvCondPop [data-cond-field="value"]').count(), 1,
+      'the noul numeric edge lost its threshold editor');
+    assert.equal(await page.locator('#cvCondPop [data-cond-field="negate"]').count(), 0,
+      'the noul numeric edge gained a negate checkbox');
+    await page.locator('#cvCondPop [data-act="cond-cancel"]').click();
+
+    /* 8 · 对照组：非 Agent 布尔边（条件节点出边）仍有「取反」，且取反可提交。 */
+    await openEdgeConditionPop('e-cond-text-or');
+    assert.equal(await page.locator('#cvCondPop [data-cond-field="negate"]').count(), 1,
+      'the condition-node boolean edge lost its negate checkbox');
+    await page.locator('#cvCondPop [data-cond-field="negate"]').check();
+    await page.locator('#cvCondPop [data-act="cond-confirm"]').click();
+    await waitEdgeCondition('e-cond-text-or', { op: 'is', value: false });
+
+    /* 9 · 保存通过（草稿转 clean，后续用例的页面导航不受 beforeunload 影响）。 */
+    await saveNow();
   } finally {
     await ensureBaselineTree();
   }
@@ -5467,36 +6356,74 @@ test('Task 9 · departments: route-set try-run picks the department graph and dr
 
 await runIfMain(import.meta.url);
 
-test('inspector · target model row hints when the model declares no reasoning tiers', async () => {
+test('reasoning UI · target model rows hide tier controls and hints', async () => {
+  /* 画布契约：画布内嵌快照是画布模型元数据的唯一来源；用一份自带 runtime 的树
+     覆盖「模型未声明推理档位」的行内提示（不依赖 SQLite 执行目录）。 */
   await ensureBaselineTree();
+  const baseline = await serverTree(TREE_ID);
+  const TREE2 = 'qa-no-reasoning';
+  const blankRoot = {
+    id: 'root', type: 'graph',
+    nodes: [
+      { id: 'start', type: 'start' },
+      { id: 'target-1', type: 'target',
+        models: [{ model: 'deepseek-v3', reasoning: 'high' }], priority: 1 }
+    ],
+    edges: [{
+      id: 'e-start-out-target-1-in_1', source: 'start', source_port: 'out',
+      target: 'target-1', target_port: 'in_1', condition: null
+    }],
+    error_fallback: 'target-1'
+  };
+  const blankCanvas = { start: { x: 40, y: 180 }, 'target-1': { x: 420, y: 180 } };
+  const runtime = {
+    backends: {
+      providers: JSON.parse(JSON.stringify(baseline.backends.providers)),
+      models: [
+        { id: 'plain-model', upstream: 'plain-model', provider: 'local', profile: {} },
+        JSON.parse(JSON.stringify(baseline.backends.models.find(model => model.id === 'deepseek-v3')))
+      ]
+    },
+    jev: JSON.parse(JSON.stringify(baseline.jev)),
+    jev_window: JSON.parse(JSON.stringify(baseline.jev_window)),
+    time_periods: JSON.parse(JSON.stringify(baseline.time_periods))
+  };
+  await api('POST', '/admin/trees', {
+    id: TREE2, name: '无推理档位模型组',
+    timezone: BASELINE.timezone, sticky: BASELINE.sticky,
+    root: blankRoot, canvas: blankCanvas, ...runtime
+  });
   await openCanvas();
-  await clickNode('power-target');
-  await waitInspectorBranch('node', 'power-target');
-  const reasoningSelect = page.locator('#cvInspectorBody [data-model-row] [data-model-field="reasoning"]').first();
-  const modelSelect = page.locator('#cvInspectorBody [data-model-row] [data-model-field="model"]').first();
-  assert.equal(await page.locator('#cvInspectorBody [data-reasoning-hint]').count(), 0,
-    'a declared model row must not show the undeclared-reasoning hint');
-
-  /* 切换所选模型即时生效：档位只剩「不指定」，并出现可操作提示（无需保存）。 */
-  await modelSelect.selectOption('tierless-model');
-  await page.waitForSelector('#cvInspectorBody [data-reasoning-hint]', { timeout: 4000 });
-  const hint = page.locator('#cvInspectorBody [data-reasoning-hint]').first();
-  assert.equal(await hint.count(), 1, 'an undeclared-reasoning model row shows no hint');
-  const hintText = (await hint.innerText()).trim();
-  assert.ok(hintText.length > 0, 'the undeclared-reasoning hint is empty');
-  const options = await reasoningSelect.locator('option').allInnerTexts();
-  assert.equal(options.length, 1, 'an undeclared model must only offer the unspecified tier');
-
-  /* 切回已声明模型：提示消失、档位可选。 */
-  const declared = await page.evaluate(async () => {
+  assert.equal(await page.evaluate(async id => {
     const { app } = await import('/console/routing/app.js');
-    const model = app.models.find(item => item && item.id !== 'tierless-model');
-    return model ? model.id : null;
-});
-  await modelSelect.selectOption(declared);
-  await page.waitForFunction(
-    () => document.getElementById('cvInspectorBody').querySelectorAll('[data-reasoning-hint]').length === 0,
-    null, { timeout: 4000 });
-  const declaredOptions = await reasoningSelect.locator('option').allInnerTexts();
-  assert.ok(declaredOptions.length > 1, 'a declared model must offer reasoning tiers');
+    return app.selectTree(id);
+  }, TREE2), true, 'switching to the no-reasoning tree was rejected');
+  await waitFor(async id => {
+    const { app } = await import('/console/routing/app.js');
+    return app.treeId === id && app.booted;
+  }, TREE2, { timeout: 8000 });
+
+  await clickNode('target-1');
+  await waitInspectorBranch('node', 'target-1');
+  await showInspectorTab('body');
+  const modelSelect = page.locator('#cvInspectorBody [data-model-row] [data-model-field="model"]').first();
+  const reasoningSelect = page.locator('#cvInspectorBody [data-model-row] [data-model-field="reasoning"]').first();
+  const reasoningHints = page.locator('#cvInspectorBody [data-reasoning-hint]');
+
+  assert.equal(await reasoningSelect.count(), 0);
+  /* 未绑定主 KEY：当前值保留为禁用的「当前值」项，不能再选别的快照模型；
+     但当前行仍不渲染推理档位控件/提示。 */
+  assert.equal(await modelSelect.inputValue(), 'deepseek-v3');
+  const currentOption = page.locator(
+    '#cvInspectorBody [data-model-row] option[data-model-current-only="1"]');
+  assert.equal(await currentOption.count(), 1,
+    'current-only option missing: ' + await page.evaluate(() =>
+      document.querySelector('#cvInspectorBody [data-model-row]')?.innerHTML || ''));
+  const currentState = await currentOption.evaluate(el => ({
+    outer: el.outerHTML, disabled: el.disabled, hasAttr: el.hasAttribute('disabled'),
+  }));
+  assert.equal(currentState.disabled, true,
+    'current-only option is not disabled: ' + JSON.stringify(currentState));
+  assert.equal(await reasoningSelect.count(), 0);
+  assert.equal(await reasoningHints.count(), 0);
 });

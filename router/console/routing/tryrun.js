@@ -1,20 +1,30 @@
 /* RTTryRun · 真实草稿试算 / 画布回放 / 按波次整理（规格 §6.8 / §6.9）
    ------------------------------------------------------------------
-   回放唯一数据源：POST /admin/try 返回的 trace（§3.9）。rebuild() 只消费事件，
-   绝不调用 RTGraph.evaluateCondition、也不读取 graph_scenarios 的 answers。
-   卡片回写走 cards.js 已有的 data-live / data-slot / data-edge 契约；边回写走
-   canvas.js 的 edgeEl() + class。试算只展示画布回放与结论，不再有执行轨迹抽屉；
-   决策回放复用同一套 rebuild()/apply()，通过 ``readOnly`` 关闭重跑/清除/整理。
+   回放唯一数据源：POST /admin/try 返回的 trace（§3.9）。trace → 回放模型由
+   replay.js 的纯函数 rebuild() 负责（不读 app/deps、不碰 DOM）；本模块只保留
+   请求锁、API 调用、DOM 绘制与结果面板。卡片回写走 cards.js 已有的 data-live /
+   data-slot / data-edge 契约；边回写走 canvas.js 的 edgeEl() + class。试算只展示
+   画布回放与结论，不再有执行轨迹抽屉；决策回放复用同一套 rebuild()/apply()，
+   通过 ``readOnly`` 关闭重跑/清除/整理。
 
    ES module：app.js 装配时调用 configureTryRun({ store, getKit, getBooted,
    change, toast, render, collapsePanels, updateToolbar, readOnly })；运行锁写回
    Store，回放结果由 current() 暴露给装配层重绘。
    ------------------------------------------------------------------ */
 import * as RTGraph from './graph.js';
+import * as RTSchema from './runtime-schema.js';
+import {
+  rebuild,
+  errorPathEdges,
+  finalEdgeIds,
+  edgeWaveOf,
+  waveStepOf,
+} from './replay.js';
 import { api, apiErrText } from '../api.js';
 import { t, tf } from '../i18n.js';
 import { escape as esc, nodeName as nodeNameOf } from './cards.js';
 import { close as closeCondition, conditionLabel, conditionText, isOpen as isCondPopOpen } from './condpop.js';
+import { neutralRequestFacts } from './request-facts.js';
 
 let deps = null;
 export function configureTryRun(next) { deps = next || null; }
@@ -35,17 +45,6 @@ const nodeName = id => {
   const node = graph ? RTGraph.findNode(graph, id) : null;
   return node ? nodeNameOf(node, graph) : (id || '—');
 };
-/* 试算范围：只有 select 显式选 route_set 才走当前生效路由集，其余（含控件缺失）
-   一律按当前草稿处理，保持既有行为。 */
-function currentScope() {
-  const select = byId('cvTryScope');
-  return select && select.value === 'route_set' ? 'route_set' : 'draft';
-}
-/* 路由集结果只描述当前生效图，节点标题不能被当前草稿画布「翻译」：同一 id 在
-   两张图里含义不同，直接显示原始 id 才是结果真正指向的节点。 */
-function resultNodeName(replay, id) {
-  return replay && replay.scope === 'route_set' ? String(id) : nodeName(id);
-}
 const clone = value => (value == null ? value : JSON.parse(JSON.stringify(value)));
 
 /* 五个样例 = 文本 + 固定 now。文本与 tests/fixtures/graph_scenarios.json 完全一致，
@@ -63,28 +62,26 @@ const NODE_STATE_CLASSES = ['is-replay', 'is-dim', 'is-final', 'is-cand', 'is-fa
 const SLOT_STATE_CLASSES = ['is-true', 'is-false', 'is-unknown', 'is-invalid', 'is-error-path'];
 const EDGE_STATE_CLASSES = ['is-true', 'is-false', 'is-unknown', 'is-invalid', 'is-error-path'];
 
-/* 只有这些事件把 trace 变成「图上的执行状态」。time/window/request_outcome 与
-   未知事件只描述广延元数据；sticky_hit/scheduled 只在 final 已存在时补字段，
-   都不能单独把静态图涂成回放。 */
-const GRAPH_EVENTS = new Set([
-  'condition', 'slot', 'gate', 'activate', 'wave', 'question',
-  'fallback', 'final', 'routing_error'
-]);
-
 const KIND_KEYS = {
   target: 'cv.tryKind.target', otherwise: 'cv.tryKind.fallback',
   error_fallback: 'cv.tryKind.fallback', sticky: 'cv.tryKind.sticky'
 };
 
-/* runtime_mismatch 的资源类型 → i18n 文案键（字面量键便于 i18n 死键检查）。 */
+/* runtime_mismatch 的资源类型 → i18n 文案键（字面量键便于 i18n 死键检查）。
+   JSON 目录没有模型目录（模型不比较），因此不再有 model 条目。 */
 const MISMATCH_KIND_KEYS = {
   provider: 'cv.tryMismatchKind.provider',
-  model: 'cv.tryMismatchKind.model',
-  jev: 'cv.tryMismatchKind.jev'
+  jev: 'cv.tryMismatchKind.jev',
+  jev_window: 'cv.tryMismatchKind.jevWindow',
+  period: 'cv.tryMismatchKind.period'
 };
 
+/* 目录相关提示的 code：逐字段漂移行。只是 hint，必须可见但绝不能把试算
+   变成失败态。 */
+const MISMATCH_CODES = new Set(['runtime_mismatch']);
+
 let state = null;        /* 最近一次回放（与 App.replay 同一对象） */
-let lastRun = null;      /* {text, now} 供「重跑」复用固定 now */
+let lastRun = null;      /* {text, now} 供「重跑」复用固定 now 与输入快照 */
 let runSeq = 0;
 let bound = false;
 let waveLayout = null;   /* 最近一次按波次整理的列信息（未触发列头用） */
@@ -130,274 +127,6 @@ function slotLine(slot) {
   pieces.push('→', statusText(slot.status));
   /* 开始节点的默认边没有条件文案（label 为空）：不要留下空片段和双空格。 */
   return pieces.filter(piece => piece !== '').join(' ');
-}
-
-/* ── Step 3 · trace-only rebuild ──────────────────────────────── */
-function rebuild(trace, graph) {
-  const events = Array.isArray(trace) ? trace : [];
-  const source = graph || graphNow() || { nodes: [], edges: [] };
-  const nodeStates = Object.create(null);
-  const edgeStates = Object.create(null);
-  const waves = [];
-  const meta = { timezone: '', active_periods: [], tokens_before: null, tokens_after: null, truncated: false };
-  let candidates = [];
-  let final = null;
-  let fallback = null;
-  let error = null;
-
-  function ensureNode(id, type) {
-    if (!nodeStates[id]) {
-      nodeStates[id] = {
-        id: id, type: type || '', status: type === 'logic' ? 'unknown' : 'not-triggered',
-        wave: null, ports: null, slots: Object.create(null), slotHistory: Object.create(null),
-        activated: false, candidate: false, final: false, error: null
-      };
-    }
-    return nodeStates[id];
-  }
-
-  (source.nodes || []).forEach(node => {
-    if (!node || !node.id) return;
-    if (node.type === 'question') {
-      nodeStates[node.id] = {
-        id: node.id, type: 'question', status: 'not-triggered', wave: null, ports: null,
-        slots: Object.create(null), slotHistory: Object.create(null), activated: false,
-        selected: null, p_top: null, margin: null, duration_ms: null, usage: null, error: null
-      };
-    } else if (node.type === 'logic') {
-      nodeStates[node.id] = {
-        id: node.id, type: 'logic', status: 'unknown', wave: null, value: null, ports: null,
-        slots: Object.create(null), slotHistory: Object.create(null), inputs: [], operator: node.operator, error: null
-      };
-    } else if (node.type === 'target') {
-      nodeStates[node.id] = {
-        id: node.id, type: 'target', status: 'not-triggered', wave: null,
-        slots: Object.create(null), slotHistory: Object.create(null), candidate: false,
-        final: false, priority: null, kind: null, via_port: null, via_node: null, error: null
-      };
-    } else {
-      nodeStates[node.id] = {
-        id: node.id, type: node.type, status: 'done', wave: 0, ports: { out: true },
-        slots: Object.create(null), slotHistory: Object.create(null), error: null
-      };
-    }
-  });
-  (source.edges || []).forEach(edge => {
-    if (!edge || !edge.id) return;
-    edgeStates[edge.id] = {
-      edge_id: edge.id, node_id: edge.target, port: edge.target_port,
-      source: edge.source, source_port: edge.source_port,
-      status: 'unknown', raw: null, condition: null, wave: null, history: []
-    };
-  });
-  Object.keys(nodeStates).forEach(id => {
-    const nodeState = nodeStates[id];
-    if (nodeState.type !== 'start') return;
-    nodeState.status = 'done';
-    nodeState.wave = 0;
-    nodeState.ports = { out: true };
-  });
-
-  function lastWave() {
-    return waves.length ? waves[waves.length - 1].wave : 0;
-  }
-
-  function applySlot(event) {
-    const nodeState = ensureNode(event.node_id, '');
-    const record = {
-      slot: event.port, edge_id: event.edge_id, source: event.source, source_port: event.source_port,
-      raw: event.raw, condition: event.condition, status: event.status, wave: event.wave
-    };
-    nodeState.slots[event.port] = record;
-    if (!nodeState.slotHistory[event.port]) nodeState.slotHistory[event.port] = [];
-    nodeState.slotHistory[event.port].push(record);
-    const edgeState = edgeStates[event.edge_id] ||
-      (edgeStates[event.edge_id] = { edge_id: event.edge_id, history: [] });
-    Object.assign(edgeState, record, { node_id: event.node_id, port: event.port });
-    edgeState.history = (edgeState.history || []).concat(record);
-  }
-
-  events.forEach(event => {
-    if (!event || typeof event !== 'object') return;
-    switch (event.event) {
-      case 'time':
-        meta.timezone = event.timezone || '';
-        meta.active_periods = (event.active_periods || []).slice();
-        break;
-      case 'window':
-        meta.tokens_before = event.tokens_before;
-        meta.tokens_after = event.tokens_after;
-        meta.truncated = event.truncated === true;
-        break;
-      case 'condition': {
-        const nodeState = ensureNode(event.node_id, 'condition');
-        nodeState.status = 'done';
-        nodeState.wave = 0;
-        nodeState.ports = Object.assign({}, nodeState.ports || {}, { out: event.value });
-        nodeState.value = event.value;
-        nodeState.matched = (event.matched || []).slice();
-        nodeState.source = event.source;
-        break;
-      }
-      case 'slot':
-        applySlot(event);
-        break;
-      case 'gate': {
-        const nodeState = ensureNode(event.node_id, 'logic');
-        nodeState.status = 'done';
-        nodeState.wave = event.wave;
-        nodeState.value = event.value;
-        nodeState.ports = Object.assign({}, nodeState.ports || {}, { out: event.value });
-        nodeState.inputs = clone(event.inputs || []);
-        nodeState.operator = event.operator;
-        break;
-      }
-      case 'activate': {
-        const nodeState = ensureNode(event.node_id, '');
-        nodeState.activated = true;
-        nodeState.wave = event.wave;
-        nodeState.via_port = event.via_port;
-        if (nodeState.type === 'target') nodeState.status = 'activated';
-        break;
-      }
-      case 'wave': {
-        const wave = {
-          wave: event.wave,
-          questions: (event.questions || []).slice(),
-          duration_ms: event.duration_ms,
-          failed: event.failed === true,
-          error: event.error == null ? null : String(event.error)
-        };
-        waves.push(wave);
-        if (wave.failed) {
-          wave.questions.forEach(id => {
-            const nodeState = ensureNode(id, 'question');
-            nodeState.status = 'failed';
-            nodeState.wave = wave.wave;
-            nodeState.error = wave.error;
-          });
-          candidates = [];
-          Object.keys(nodeStates).forEach(id => { nodeStates[id].candidate = false; });
-        }
-        break;
-      }
-      case 'question': {
-        const nodeState = ensureNode(event.node_id, 'question');
-        nodeState.status = 'done';
-        nodeState.wave = event.wave;
-        nodeState.ports = Object.assign({}, event.ports || {});
-        nodeState.duration_ms = event.duration_ms;
-        nodeState.usage = clone(event.usage);
-        if (event.selected !== undefined) nodeState.selected = event.selected;
-        if (event.p_top !== undefined) nodeState.p_top = event.p_top;
-        if (event.margin !== undefined) nodeState.margin = event.margin;
-        break;
-      }
-      case 'fallback': {
-        fallback = {
-          target_id: event.target_id,
-          reason: event.reason == null ? null : String(event.reason),
-          edge_ids: []
-        };
-        candidates = [];
-        Object.keys(nodeStates).forEach(id => { nodeStates[id].candidate = false; });
-        break;
-      }
-      case 'final': {
-        final = {
-          target_id: event.target_id,
-          kind: event.kind || 'target',
-          priority: event.priority == null ? null : event.priority,
-          candidates: (event.candidates || []).map(candidate => ({
-            target_id: candidate.target_id,
-            priority: candidate.priority,
-            via_node: candidate.via_node,
-            via_port: candidate.via_port,
-            wave: candidate.wave
-          })),
-          model: null,
-          selection_reason: event.kind || 'target',
-          sticky_hit: false,
-          reason: null,
-          wave: lastWave()
-        };
-        candidates = final.candidates;
-        Object.keys(nodeStates).forEach(id => {
-          if (nodeStates[id].type === 'target') nodeStates[id].candidate = false;
-        });
-        final.candidates.forEach(candidate => {
-          const nodeState = ensureNode(candidate.target_id, 'target');
-          nodeState.candidate = true;
-          nodeState.priority = candidate.priority;
-          nodeState.via_node = candidate.via_node;
-          nodeState.via_port = candidate.via_port;
-          nodeState.wave = candidate.wave;
-        });
-        const targetState = ensureNode(event.target_id, 'target');
-        targetState.final = true;
-        targetState.kind = final.kind;
-        targetState.priority = final.priority;
-        if (targetState.status === 'not-triggered') targetState.status = 'activated';
-        if (targetState.wave === null || targetState.wave === undefined) targetState.wave = final.wave;
-        final.wave = targetState.wave;
-        if (final.kind === 'error_fallback') {
-          if (!fallback) fallback = { target_id: event.target_id, reason: null, edge_ids: [] };
-          fallback.target_id = event.target_id;
-        }
-        break;
-      }
-      case 'routing_error':
-        /* error 与 final 独立：命中目标后的调度/上游失败不得清除 final，
-           也绝不把失败合成一个「最终目标」。 */
-        error = {
-          stage: event.stage || '',
-          error_class: event.error_class || '',
-          message: event.message || ''
-        };
-        break;
-      case 'sticky_hit': {
-        if (final) {
-          final.sticky_hit = true;
-          final.model = event.model;
-        }
-        break;
-      }
-      case 'scheduled': {
-        if (final) {
-          final.model = event.model;
-          if (event.reason) final.selection_reason = event.reason;
-        }
-        break;
-      }
-      default:
-        break;
-    }
-  });
-
-  if (final && final.kind === 'error_fallback') {
-    /* §6.8「error_fallback 路径整链琥珀」：只点亮回退目标的入边（+ 目标节点），
-       不能把此前所有 true 槽位边都算成异常路径。 */
-    const edgeIds = Object.create(null);
-    Object.keys(edgeStates).forEach(id => {
-      if (edgeStates[id].node_id === final.target_id) edgeIds[id] = true;
-    });
-    if (!fallback) fallback = { target_id: final.target_id, reason: null, edge_ids: [] };
-    fallback.edge_ids = Object.keys(edgeIds).sort();
-  }
-  if (final) final.waves = waves;
-
-  return {
-    nodeStates: nodeStates,
-    edgeStates: edgeStates,
-    waves: waves,
-    candidates: candidates,
-    final: final,
-    fallback: fallback,
-    error: error,
-    meta: meta,
-    hasGraphEvents: events.some(event =>
-      !!event && typeof event === 'object' && GRAPH_EVENTS.has(event.event))
-  };
 }
 
 /* ── 卡片 / 边回写 ────────────────────────────────────────────── */
@@ -462,6 +191,14 @@ function removeReplayClasses() {
       }
       const selected = el.querySelectorAll('.rtc-opt.is-sel');
       for (let optIndex = 0; optIndex < selected.length; optIndex += 1) selected[optIndex].classList.remove('is-sel');
+      /* Agent（实验）答案位同样必须复位：无图事件的回放只清样式不重绘卡片，
+         上一次的是/否 不能残留成这一次的结果。 */
+      const agentRows = el.querySelectorAll('.rtc-sump[data-agent]');
+      for (let rowIndex = 0; rowIndex < agentRows.length; rowIndex += 1) {
+        agentRows[rowIndex].classList.remove('is-sel');
+      }
+      const agentResult = el.querySelector('[data-live="agent"]');
+      if (agentResult) agentResult.textContent = '—';
       const keywords = el.querySelectorAll('.rtc-kw');
       for (let kwIndex = 0; kwIndex < keywords.length; kwIndex += 1) {
         keywords[kwIndex].classList.remove('is-hit', 'is-miss');
@@ -480,6 +217,39 @@ function removeReplayClasses() {
       delete paths[index].dataset.step;
     }
   }
+}
+
+/* Agent（实验，spec §8.3）答案只来自持久化 question 事件的机器字段：
+   selected（yes/no）优先，其次互补布尔端口。绝不从请求文本或任何展示元数据
+   推导，也不把失败/缺答案编造成「否」。 */
+function agentAnswerOf(nodeState) {
+  if (!nodeState) return null;
+  if (nodeState.selected === 'yes' || nodeState.selected === 'no') return nodeState.selected;
+  const ports = nodeState.ports;
+  if (ports && typeof ports.yes === 'boolean') return ports.yes ? 'yes' : 'no';
+  return null;
+}
+
+/* 卡片回写：选中的 是/否 行高亮 + 结果位显示「答案 · P(yes)」。
+   隐私边界：只展示答案标签、概率、margin 与耗时，绝不出现工具名/参数/结果/路径。 */
+function paintAgent(el, nodeState, done) {
+  const rows = el.querySelectorAll('.rtc-sump[data-agent]');
+  for (let index = 0; index < rows.length; index += 1) rows[index].classList.remove('is-sel');
+  const answer = done ? agentAnswerOf(nodeState) : null;
+  if (!answer) {
+    /* 失败波次走上面的 is-fail 呈现；未触发/缺答案只留占位，不显示任何是/否。 */
+    setLive(el, 'agent', done ? t('cv.tryUnknown') : '—');
+    return;
+  }
+  const row = el.querySelector('.rtc-sump[data-agent="' + answer + '"]');
+  if (row) row.classList.add('is-sel');
+  let probability = nodeState.noul;
+  if (probability == null && nodeState.ports && typeof nodeState.ports.yes === 'number') {
+    probability = nodeState.ports.yes;
+  }
+  setLive(el, 'agent',
+    t(answer === 'yes' ? 'cv.card.agentYes' : 'cv.card.agentNo') +
+    ' · P(yes) ' + numOrDash(probability));
 }
 
 function paintQuestion(el, node, nodeState) {
@@ -502,6 +272,9 @@ function paintQuestion(el, node, nodeState) {
       const probability = done && nodeState.ports ? nodeState.ports['prob.' + key] : undefined;
       setLive(option, 'prob.' + key, probability === undefined ? '—' : num(probability));
     }
+  } else if (node.question_type === 'agent') {
+    /* Agent（实验）：在 noul 数值分支之前分流——端口是互补布尔，没有 P(yes)/P(no)。 */
+    paintAgent(el, nodeState, done);
   } else if (node.question_type === 'noul') {
     setLive(el, 'yes', done && nodeState.ports ? numOrDash(nodeState.ports.yes) : '—');
     setLive(el, 'no', done && nodeState.ports ? numOrDash(nodeState.ports.no) : '—');
@@ -569,49 +342,6 @@ function paintStart(el) {
   setLive(el, 'state', 'true');
 }
 
-function errorPathEdges(replay) {
-  return replay && replay.fallback && replay.final && replay.final.kind === 'error_fallback'
-    ? (replay.fallback.edge_ids || [])
-    : [];
-}
-
-/* 最终命中链路：只有胜出候选到最终目标的那条入边涂绿色；
-   兜底/异常路径不涂绿，仍由 errorPathEdges 的琥珀整链表达。 */
-function finalEdgeIds(replay, graph) {
-  const ids = Object.create(null);
-  if (!replay || !replay.final || replay.final.kind === 'error_fallback') return ids;
-  const final = replay.final;
-  (final.candidates || []).forEach(candidate => {
-    if (!candidate || candidate.target_id !== final.target_id) return;
-    const edge = (graph.edges || []).find(item => item && item.source === candidate.via_node &&
-      item.target === candidate.target_id && item.target_port === candidate.via_port);
-    if (edge) ids[edge.id] = true;
-  });
-  return ids;
-}
-
-/* 边第一次通过的波次：后端每轮都会重评所有槽位，只看最后一次会把整条链路
-   压到最深的一波；history 里第一条 status=true 才是它真正被选中的时刻。 */
-function edgeWaveOf(edgeState) {
-  if (!edgeState) return null;
-  const history = edgeState.history || [];
-  for (let index = 0; index < history.length; index += 1) {
-    const record = history[index];
-    if (record && record.status === 'true') return record.wave;
-  }
-  return edgeState.wave;
-}
-
-/* 波次 → 色阶：开始/条件（第 0 轮）最浅，之后每波加深一档，最多三档。
-   整条被走通的链路都要着色，否则前缀是灰的、只红末端，一眼看不出完整路径。 */
-function waveStepOf(replay, wave) {
-  if (wave === 0 || wave === null || wave === undefined) return 1;
-  const waves = (replay.waves || []).map(item => item.wave);
-  const index = waves.indexOf(wave);
-  if (index < 0) return 1;
-  return Math.min(index + 2, 3);
-}
-
 function paintSlots(replay, graph) {
   const errorEdges = errorPathEdges(replay);
   (graph.edges || []).forEach(edge => {
@@ -665,9 +395,7 @@ function apply(replay) {
     renderResult(null);
     return;
   }
-  /* 路由集结果没有当前画布坐标：只渲染结论/事实，绝不 paint、也不清掉当前草稿
-     的静态图。草稿与决策回放继续回放到当前画布（逐字保留既有行为）。 */
-  const graph = replay.scope === 'route_set' ? null : graphNow();
+  const graph = graphNow();
   if (graph) {
     /* 先清旧回放样式：无图事件时只保留静态图，绝不能继承上一次回放的涂色。 */
     removeReplayClasses();
@@ -721,12 +449,12 @@ function candidateNote(replay) {
     const rival = final.candidates.find(candidate => candidate.target_id !== final.target_id) || final.candidates[1];
     if (!rival) {
       return tf('cv.tryUniqueTarget', {
-        target: resultNodeName(replay, final.target_id), priority: final.priority
+        target: nodeName(final.target_id), priority: final.priority
       });
     }
     if (winner.priority === rival.priority) {
       return tf('cv.tryPriorityTie', {
-        priority: winner.priority, winner: resultNodeName(replay, winner.target_id)
+        priority: winner.priority, winner: nodeName(winner.target_id)
       });
     }
     return tf('cv.tryPriorityWin', {
@@ -735,7 +463,7 @@ function candidateNote(replay) {
     });
   }
   return tf('cv.tryUniqueTarget', {
-    target: resultNodeName(replay, final.target_id), priority: final.priority
+    target: nodeName(final.target_id), priority: final.priority
   });
 }
 
@@ -743,7 +471,7 @@ function factHTML(labelKey, value) {
   return '<span class="rtc-try-fact"><i>' + esc(t(labelKey)) + '</i><b>' + esc(value) + '</b></span>';
 }
 
-/* 画布快照与数据库目录的差异只是 hint：展示资源/字段与两侧值，
+/* 画布快照与全局 JSON 目录的差异只是 hint：展示资源/字段与两侧值，
    绝不把它升级为运行失败或重跑语义。值可能很长（instructions/state_template/
    大 profile），单行只展示截断预览；完整值不进 DOM，避免撑爆提示行。 */
 const MISMATCH_VALUE_MAX = 120;
@@ -763,37 +491,42 @@ function mismatchPreview(value) {
     : text.slice(0, MISMATCH_VALUE_MAX - 1) + '…';
 }
 
-function mismatchHTML(replay) {
-  const warnings = Array.isArray(replay.warnings) ? replay.warnings : [];
-  const drifts = warnings.filter(item => item && item.code === 'runtime_mismatch');
-  if (!drifts.length) return '';
-  const lines = drifts.map(item => {
-    const params = item.params || {};
-    const kindKey = MISMATCH_KIND_KEYS[params.resource_kind];
-    const kind = kindKey ? t(kindKey) : String(params.resource_kind || '');
-    const line = tf('cv.tryMismatchLine', {
-      kind: kind, id: params.resource_id || '', field: params.field || ''
-    });
-    const values = tf('cv.tryMismatchValues', {
-      canvas: mismatchPreview(params.canvas),
-      database: mismatchPreview(params.database)
-    });
-    return '<div class="rtc-try-cmp"><span class="rtc-try-note is-warn">' +
-      esc(line) + ' · ' + esc(values) + '</span></div>';
-  });
-  return '<div class="rtc-try-mismatch" data-runtime-mismatch="' + drifts.length + '">' +
-    '<div class="rtc-try-cmp"><span class="rtc-try-cmp-l">' +
-      esc(t('cv.tryMismatchTitle')) + '</span></div>' +
-    lines.join('') + '</div>';
+function mismatchKind(params) {
+  const kindKey = MISMATCH_KIND_KEYS[params.resource];
+  return kindKey ? t(kindKey) : String(params.resource || '');
 }
 
-function candidateChips(replay) {
-  const final = replay.final;
+/* 目录提示行：params 形状由后端 consistency._hint 决定
+   （resource/id/field/canvas/catalog）。 */
+function mismatchRow(item) {
+  const params = item.params || {};
+  const line = tf('cv.tryMismatchLine', {
+    kind: mismatchKind(params), id: params.id || '', field: params.field || ''
+  });
+  const values = tf('cv.tryMismatchValues', {
+    canvas: mismatchPreview(params.canvas),
+    catalog: mismatchPreview(params.catalog)
+  });
+  return '<div class="rtc-try-cmp"><span class="rtc-try-note is-warn">' +
+    esc(line) + ' · ' + esc(values) + '</span></div>';
+}
+
+function mismatchHTML(replay) {
+  const warnings = Array.isArray(replay.warnings) ? replay.warnings : [];
+  const hints = warnings.filter(item => item && MISMATCH_CODES.has(item.code));
+  if (!hints.length) return '';
+  return '<div class="rtc-try-mismatch" data-runtime-mismatch="' + hints.length + '">' +
+    '<div class="rtc-try-cmp"><span class="rtc-try-cmp-l">' +
+      esc(t('cv.tryMismatchTitle')) + '</span></div>' +
+    hints.map(mismatchRow).join('') + '</div>';
+}
+
+function candidateChips(final) {
   if (!final.candidates.length) {
     return '<span class="rtc-try-none">' + esc(t('cv.tryNoCandidates')) + '</span>' +
       '<span class="rtc-try-op">→</span>' +
       '<span class="rtc-try-pick">' + esc(t('cv.tryFallback')) + ' ' +
-        esc(resultNodeName(replay, final.target_id)) + '</span>';
+        esc(nodeName(final.target_id)) + '</span>';
   }
   return final.candidates.map((candidate, index) => {
     const win = candidate.target_id === final.target_id;
@@ -801,7 +534,7 @@ function candidateChips(replay) {
       '<span class="rtc-try-cand' + (win ? ' is-win' : '') + '"' +
       ' data-candidate="' + esc(candidate.target_id) + '" data-priority="' + esc(candidate.priority) + '"' +
       ' title="' + esc(candidate.target_id) + '">' +
-      esc(resultNodeName(replay, candidate.target_id)) + '<i>p' + esc(candidate.priority) + '</i>' +
+      esc(nodeName(candidate.target_id)) + '<i>p' + esc(candidate.priority) + '</i>' +
       (win ? '<em>' + esc(t('cv.tryWin')) + '</em>' : '') +
       '</span>';
   }).join('');
@@ -818,7 +551,6 @@ function renderResult(replay) {
     delete host.dataset.selection;
     delete host.dataset.error;
     delete host.dataset.tree;
-    delete host.dataset.graphSelection;
     return;
   }
   /* error 与 final 独立维护：后续调度/上游失败既不清除 final，也不被 final 掩盖。 */
@@ -831,10 +563,8 @@ function renderResult(replay) {
     delete host.dataset.final;
     host.dataset.kind = 'routing_error';
     host.dataset.selection = 'routing_error';
-    /* 失败回放也可能带选图证据（route_set 选图后执行失败）：照样暴露，避免
-       dataset.tree 停在上一次成功回放的旧值。 */
+    /* 失败回放也带基线图 id：避免 dataset.tree 停在上一次成功回放的旧值。 */
     host.dataset.tree = replay.treeId || '';
-    host.dataset.graphSelection = replay.graphSelection || '';
     host.innerHTML =
       '<div class="rtc-try-res-h">' +
         '<span class="rtc-try-kind is-fb">' + esc(t('cv.tryRoutingFailed')) + '</span>' +
@@ -865,10 +595,7 @@ function renderResult(replay) {
   host.dataset.final = final.target_id;
   host.dataset.kind = final.kind;
   host.dataset.selection = final.sticky_hit ? 'sticky' : (final.selection_reason || final.kind);
-  /* 实际选图证据与最终目标分离：tree_id / graph_selection 描述「选了哪张图」，
-     dataset.selection 描述「目标为什么胜出」，两者不能互相覆盖。 */
   host.dataset.tree = replay.treeId || '';
-  host.dataset.graphSelection = replay.graphSelection || '';
   const kindClass = final.kind === 'target' && !final.sticky_hit ? 'ok'
     : final.kind === 'otherwise' ? 'cand' : 'fb';
   const priorityText = final.priority === null || final.priority === undefined
@@ -888,9 +615,8 @@ function renderResult(replay) {
     ? '<div class="rtc-try-cmp"><span class="rtc-try-note is-warn">' +
       esc(replay.error.message) + '</span></div>'
     : '';
-  /* 路由集回放不属于当前草图：不提供「按波次整理」，否则会按另一张图的波次
-     改写当前草稿的节点位置。决策回放（只读）依旧不提供任何写入口。 */
-  const wavesAction = !isReadOnly() && replay.scope !== 'route_set'
+  /* 决策回放（只读）不提供任何写入口。 */
+  const wavesAction = !isReadOnly()
     ? '<button type="button" class="btn sm" id="cvTryWavesBtn" data-try-act="waves">' +
       esc(t('cv.tryWavesLayout')) + '</button>'
     : '';
@@ -900,7 +626,7 @@ function renderResult(replay) {
       errorBadge +
       '<span class="rtc-try-lbl">' + esc(t('cv.tryFinal')) + '</span>' +
       '<b class="rtc-try-final" title="' + esc(final.target_id) + '">' +
-        esc(resultNodeName(replay, final.target_id)) + '</b>' +
+        esc(nodeName(final.target_id)) + '</b>' +
       '<span class="rtc-try-id">' + esc(final.target_id) + '</span>' +
       (final.model ? '<span class="rtc-try-model">' + esc(final.model) + '</span>' : '') +
       '<span class="rtc-try-acts">' +
@@ -914,7 +640,6 @@ function renderResult(replay) {
     '</div>' +
     '<div class="rtc-try-facts">' +
       factHTML('cv.tryFactTree', replay.treeId || '—') +
-      factHTML('cv.tryFactSelection', replay.graphSelection == null ? '—' : replay.graphSelection) +
       factHTML('cv.tryFactPriority', priorityText) +
       factHTML('cv.tryFactWaves', waveText) +
       factHTML('cv.tryFactCost', ms(totalDuration(replay))) +
@@ -922,7 +647,7 @@ function renderResult(replay) {
     '</div>' +
     '<div class="rtc-try-cmp">' +
       '<span class="rtc-try-cmp-l">' + esc(t('cv.tryCandidates')) + '</span>' +
-      candidateChips(replay) +
+      candidateChips(final) +
       '<span class="rtc-try-note' + (final.kind === 'error_fallback' ? ' is-warn' : '') + '">' +
         esc(candidateNote(replay)) + '</span>' +
     '</div>' +
@@ -1012,20 +737,6 @@ function clear() {
 }
 
 function payloadFor(text, now) {
-  /* 试算范围必须先判断（Task 9）：route_set 是「真实当前生效路由集」请求，只带
-     text/session_id/可选 department/now，绝不携带草稿的 root/tree_id/canvas/
-     timezone/sticky 与四运行字段 —— 这些字段一旦出现，服务端就会切到草稿路径，
-     按部门选图就不会发生。 */
-  const scopeSelect = byId('cvTryScope');
-  const scope = scopeSelect ? String(scopeSelect.value || 'draft') : 'draft';
-  if (scope === 'route_set') {
-    const payload = { text: text, session_id: '' };
-    const departmentInput = byId('cvTryDepartment');
-    const department = departmentInput ? String(departmentInput.value || '').trim() : '';
-    if (department) payload.department = department;
-    if (now) payload.now = now;
-    return payload;
-  }
   const graph = graphNow();
   const tree = treeNow();
   /* 画布坐标是内部工作状态：试算 payload 顶层只带 canvas，节点对象不带 position。 */
@@ -1038,10 +749,14 @@ function payloadFor(text, now) {
     text: text,
     session_id: ''
   };
+  /* 严格 DTO：request_facts 是必需成员，缺省/部分事实都会被 422 拒绝。
+     v7 起请求事实条件已下线，控制台不再采集事实：每次试算固定发送
+     注册表生成的完整中性（全 false）向量。 */
+  payload.request_facts = neutralRequestFacts();
   /* 完整草稿请求无条件携带四运行字段：试算严格使用画布快照，服务端不按任何
      图或数据库继承。画布不变量保证 runtime 完整；万一缺失则退回引用已存树
      （tree_id），由后端继承该树的已存快照，而不是发一个 root-only 半草稿。 */
-  const runtime = RTGraph.runtimeDocumentView(tree);
+  const runtime = RTSchema.runtimeDocumentView(tree);
   if (runtime) Object.assign(payload, runtime);
   else if (tree && tree.id) payload.tree_id = tree.id;
   if (now) payload.now = now;
@@ -1056,6 +771,8 @@ async function run(text, options) {
     return false;
   }
   if (store.tryRunning) return false;
+  /* 决策回放是只读观察入口：重跑/试算一律拒绝，绝不再发 /admin/try。 */
+  if (isReadOnly()) return false;
   const opts = options || {};
   const inputText = String(text == null ? '' : text);
   const now = opts.now === undefined || opts.now === null ? null : String(opts.now);
@@ -1075,25 +792,14 @@ async function run(text, options) {
     setBusy(true);
     const input = byId('cvTryInput');
     if (input && input.value !== inputText) input.value = inputText;
-    /* 范围在发请求前定格：运行期间用户改 select 也不能把回放归到另一个范围，
-       回放与请求体（payloadFor 同 tick 读取）必须描述同一次试算。 */
-    const requestScope = currentScope();
-    const response = await api.post('/admin/try', payloadFor(inputText, now));
+    const requestPayload = payloadFor(inputText, now);
+    const response = await api.post('/admin/try', requestPayload);
     if (token !== runSeq) return false;
-    /* 路由集回放不属于当前画布：用空图重建，target/candidate/wave 全部来自 trace
-       与 response.outcome；草稿范围才拿当前图作为回放底图。 */
-    const replayGraph = requestScope === 'route_set' ? { nodes: [], edges: [] } : graphNow();
-    const rebuilt = rebuild(response.trace || [], replayGraph);
-    rebuilt.scope = requestScope;
+    const rebuilt = rebuild(response.trace || [], graphNow());
     rebuilt.outcome = response.outcome || null;
     rebuilt.answers = response.answers || null;
     rebuilt.warnings = Array.isArray(response.warnings) ? response.warnings : [];
-    rebuilt.draft = response.draft === true;
-    /* 实际选图证据（Task 9）：route_set 路径返回 tree_id + graph_selection；
-       草稿路径的 graph_selection 是 null，tree_id 是服务端的草稿快照 id（draft）。 */
     rebuilt.treeId = typeof response.tree_id === 'string' ? response.tree_id : '';
-    rebuilt.graphSelection = typeof response.graph_selection === 'string'
-      ? response.graph_selection : null;
     rebuilt.trace = Array.isArray(response.trace) ? response.trace : [];
     rebuilt.text = inputText;
     rebuilt.now = now;
@@ -1130,12 +836,6 @@ function rerun() {
 /* ── Step 4 · 按波次整理（只写 position，一次 App.change） ──────── */
 function layoutByWaves() {
   const replay = state;
-  /* 防御：路由集结果描述的是当前生效图，绝不能拿它的波次去重排当前草稿画布
-     （按钮已隐藏，这里再拦一次直接调用）。 */
-  if (replay && replay.scope === 'route_set') {
-    toastNow(t('cv.tryRouteSetLayoutBlocked'), 'warn');
-    return false;
-  }
   const graph = graphNow();
   if (!graph) return false;
   if (!replay || !replay.final) {
@@ -1146,8 +846,12 @@ function layoutByWaves() {
   const waveOf = Object.create(null);
   graph.nodes.forEach(node => {
     const nodeState = replay.nodeStates[node.id] || {};
-    if (node.type === 'start' || node.type === 'condition') waveOf[node.id] = 0;
-    else if (node.type === 'question') {
+    if (node.type === 'start') waveOf[node.id] = 0;
+    else if (node.type === 'condition') {
+      /* 分支内 condition 与求值波次同列；只有回放里没有波次（旧 trace / 未触发）
+         才退回 0，不能把「就在 question 之后」的条件排到 question 之前。 */
+      waveOf[node.id] = Number.isInteger(nodeState.wave) ? nodeState.wave : 0;
+    } else if (node.type === 'question') {
       waveOf[node.id] = (nodeState.status === 'done' || nodeState.status === 'failed') &&
         Number.isInteger(nodeState.wave) ? nodeState.wave : null;
     } else if (node.type === 'target') {
@@ -1221,33 +925,6 @@ function layoutByWaves() {
 }
 
 /* ── 试算台绑定 ───────────────────────────────────────────────── */
-/* 试算范围（Task 9）：draft = 当前草稿（默认，既有行为）；route_set = 当前生效
-   路由集，按部门选图。控件由模块注入到输入行与样例 chips 之间，不新增
-   静态 HTML；可见性与禁用状态由 app.js 的 applyTryScope() 统一维护。 */
-function ensureScopeControls() {
-  const bar = byId('cvTryBar');
-  if (!bar || byId('cvTryScope')) return;
-  const host = document.createElement('div');
-  host.className = 'rtc-try-scope';
-  host.id = 'cvTryScopeRow';
-  host.innerHTML =
-    '<label class="rtc-try-scope-field">' +
-      '<span data-i18n="cv.tryScope">' + esc(t('cv.tryScope')) + '</span>' +
-      '<select id="cvTryScope" data-i18n-aria="cv.tryScope" aria-label="' + esc(t('cv.tryScope')) + '">' +
-        '<option value="draft" data-i18n="cv.tryScopeDraft">' + esc(t('cv.tryScopeDraft')) + '</option>' +
-        '<option value="route_set" data-i18n="cv.tryScopeRouteSet">' + esc(t('cv.tryScopeRouteSet')) + '</option>' +
-      '</select></label>' +
-    '<label class="rtc-try-scope-field" id="cvTryDepartmentLabel" hidden>' +
-      '<span data-i18n="cv.tryDepartment">' + esc(t('cv.tryDepartment')) + '</span>' +
-      '<input id="cvTryDepartment" type="text" autocomplete="off" spellcheck="false"' +
-      ' data-i18n-placeholder="cv.tryDepartmentPlaceholder" aria-label="' + esc(t('cv.tryDepartment')) +
-      '" placeholder="' + esc(t('cv.tryDepartmentPlaceholder')) + '"></label>' +
-    '<span class="rtc-try-scope-hint" data-i18n="cv.tryScopeHint">' + esc(t('cv.tryScopeHint')) + '</span>';
-  const row = bar.querySelector('.rtc-try-row');
-  if (row && row.nextSibling) bar.insertBefore(host, row.nextSibling);
-  else bar.appendChild(host);
-}
-
 function renderChips() {
   const host = byId('cvTryChips');
   if (!host) return;
@@ -1273,7 +950,6 @@ function onAction(event) {
 function init() {
   if (bound) return;
   bound = true;
-  ensureScopeControls();
   renderChips();
   const input = byId('cvTryInput');
   if (input) {
@@ -1317,7 +993,6 @@ function init() {
 }
 
 function refresh() {
-  ensureScopeControls();
   renderChips();
   renderWaveHeader();
   if (state) apply(state);
@@ -1335,7 +1010,6 @@ function current() {
 }
 
 export {
-  rebuild,
   run,
   rerun,
   clear,

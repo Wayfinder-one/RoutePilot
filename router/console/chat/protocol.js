@@ -13,13 +13,12 @@
 
 export const MAX_REQUEST_BYTES = 10 * 1024 * 1024;
 
-/* 管理端测试对话的请求头：会话 id 恒在；部门是可信管理端 Header，只有非空时
-   才发送，并按百分号编码（服务端 decode_department 严格解码）。部门绝不进入
-   OpenAI 请求体 —— 选图是控制台的 Header 能力，不是模型输入。 */
-export function chatHeaders({ sessionId, department }) {
-  const headers = { 'x-sr-session-id': sessionId };
-  if (department) headers['x-sr-department'] = encodeURIComponent(department);
-  return headers;
+/* 管理端测试对话的请求头：会话 id 恒在。部门选图已随 v7 退役（spec §4.4：
+   不保留部门图选择）——v7 后端对 x-sr-department 直接 400 department_removed，
+   所以这里不再有 department 参数，也绝不发送该头；任何遗留调用方传入的
+   department 一律被忽略。部门也绝不进入 OpenAI 请求体。 */
+export function chatHeaders({ sessionId }) {
+  return { 'x-sr-session-id': sessionId };
 }
 
 const TEXT_EXTENSION = /\.(?:txt|md|markdown|csv|json|jsonl|py|js|mjs|ts|tsx|html|css|xml|ya?ml|log)$/i;

@@ -1,4 +1,4 @@
-"""Task 7：跨服务目录同步与原子补偿。
+"""Task 5：跨服务目录同步与原子补偿（开源保留能力，跑在 v7 Core 上）。
 
 两条边界在本文件直接验证：
 
@@ -7,10 +7,11 @@
   哈希调用反向批次恢复；补偿自身失败必须显式抛 ``CatalogSyncDiverged``（503
   ``catalog_sync_diverged``），绝不返回成功。内核批次失败发生在 SQLite 提交之前
   时数据库必须整体回滚（内核未被改写）。
-* 内核 ``POST /internal/v1/graph-batches``：一个发布锁 + 一个 ``GraphBatch`` 内
-  完成基线复核 → 候选严格校验 → 结果启用集合校验 → 提交 → 发布；任一过期基线
-  整批拒绝且不落盘，非法候选 422 且不落盘，成功响应带每份新 ``document_sha256``
-  供外围补偿使用。
+* 内核 ``POST /internal/v1/graph-batches``：一个发布锁内完成基线复核
+  （``RoutingTreeRepo.stage_updates``）→ 候选严格校验 → 结果启用集合校验 →
+  ``RouteSetCommitter`` 提交/发布；任一过期基线整批拒绝且不落盘，非法候选或
+  路由集不变量破坏 422 且不落盘，成功响应带每份新 ``document_sha256`` 供外围
+  补偿使用。
 
 测试 fake 与生产异常共用同一契约（``CoreBatchError``/``CatalogSyncDiverged``）。
 """
@@ -26,7 +27,6 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from router.api.core_app import create_core_app
 from router.control.errors import ValidationFailed
 from router.control.remote_catalog_sync import (
     CatalogSyncDiverged,
@@ -35,12 +35,11 @@ from router.control.remote_catalog_sync import (
     RemoteCatalogSyncService,
 )
 from router.core_client import CoreClient
-from router.core_config import CoreSettings
 from router.routing.document import graph_document_bytes
 from router.routing.tree import RoutingTree, tree_from_dict, tree_to_dict
 from router.store.db import connect
 from router.store.routing_trees import GraphConflictError
-from tests.decision_fixtures import async_test
+from tests.decision_fixtures import async_test, kernel_app
 from tests.routing_fixtures import tree_dict
 
 OLD_A_SHA = "a" * 64
@@ -382,9 +381,8 @@ async def test_core_client_list_graphs_parses_kernel_documents():
 # --------------------------------------------------------------------------- #
 # 内核批次端点：原子条件写 + 新文档哈希
 # --------------------------------------------------------------------------- #
-def kernel_app(tmp_path):
-    return create_core_app(CoreSettings(graph_dir=str(tmp_path / "graphs")))
-
+#: ``tests.decision_fixtures.kernel_app`` 预置托管 JEV 目录（``id="default"``）
+#: 与 token-factory mock：启用图携带默认 JEV 服务时也能解析到 Key 并发布快照。
 
 def install_kernel_graphs(app, *trees: RoutingTree) -> None:
     for item in trees:
@@ -415,11 +413,11 @@ def batch_payload(*writes) -> dict:
 
 def test_kernel_batch_commits_all_candidates_and_returns_new_document_hashes(tmp_path):
     app = kernel_app(tmp_path)
-    first = tree("first", "", enabled=True, default=True)
-    second = tree("second", "", enabled=True)
+    first = tree("first", "", enabled=True, default=True, root_token_id=1)
+    second = tree("second", "", enabled=True, root_token_id=2)
     install_kernel_graphs(app, first, second)
     current = {item.id: item for item in app.state.graph_repo.list()}
-    before_set = app.state.snapshot_set
+    before_set = app.state.publisher.current
 
     first_update = updated_tree(current["first"], name="first-v2",
                                 upstream="first-v2-upstream")
@@ -437,8 +435,9 @@ def test_kernel_batch_commits_all_candidates_and_returns_new_document_hashes(tmp
     for committed in body["trees"]:
         path = graph_path(app, committed["id"])
         assert hashlib_sha(path.read_bytes()) == committed["document_sha256"]
-    assert app.state.snapshot_set.snapshot_revision != before_set.snapshot_revision
-    assert app.state.snapshot_set.default_snapshot.tree.name == "first-v2"
+    assert (app.state.publisher.current.snapshot_revision
+            != before_set.snapshot_revision)
+    assert app.state.publisher.current.default_snapshot.tree.name == "first-v2"
 
 
 def hashlib_sha(content: bytes) -> str:
@@ -448,15 +447,15 @@ def hashlib_sha(content: bytes) -> str:
 
 def test_kernel_batch_stale_base_rejects_the_whole_batch_without_touching_files(tmp_path):
     app = kernel_app(tmp_path)
-    first = tree("first", "", enabled=True, default=True)
-    second = tree("second", "", enabled=True)
+    first = tree("first", "", enabled=True, default=True, root_token_id=1)
+    second = tree("second", "", enabled=True, root_token_id=2)
     install_kernel_graphs(app, first, second)
     current = {item.id: item for item in app.state.graph_repo.list()}
     before = {
         tree_id: graph_path(app, tree_id).read_bytes()
         for tree_id in ("first", "second")
     }
-    before_set = app.state.snapshot_set
+    before_set = app.state.publisher.current
 
     response = TestClient(app).post("/internal/v1/graph-batches", json=batch_payload(
         (replace(current["first"], name="first-v2"), current["first"].document_sha256),
@@ -472,12 +471,12 @@ def test_kernel_batch_stale_base_rejects_the_whole_batch_without_touching_files(
         tree_id: graph_path(app, tree_id).read_bytes()
         for tree_id in ("first", "second")
     } == before
-    assert app.state.snapshot_set is before_set
+    assert app.state.publisher.current is before_set
 
 
 def test_kernel_batch_invalid_candidate_is_422_and_touches_no_file(tmp_path):
     app = kernel_app(tmp_path)
-    first = tree("first", "", enabled=True, default=True)
+    first = tree("first", "", enabled=True, default=True, root_token_id=1)
     install_kernel_graphs(app, first)
     current = app.state.graph_repo.get("first")
     before = graph_path(app, "first").read_bytes()
@@ -499,36 +498,39 @@ def test_kernel_batch_invalid_candidate_is_422_and_touches_no_file(tmp_path):
 
 def test_kernel_batch_rejects_a_resulting_route_set_without_default(tmp_path):
     app = kernel_app(tmp_path)
-    first = tree("first", "", enabled=True, default=True)
+    first = tree("first", "", enabled=True, default=True, root_token_id=1)
     install_kernel_graphs(app, first)
     current = app.state.graph_repo.get("first")
     before = graph_path(app, "first").read_bytes()
-    before_set = app.state.snapshot_set
+    before_set = app.state.publisher.current
 
     candidate = replace(current, default=False)
     response = TestClient(app).post("/internal/v1/graph-batches", json=batch_payload(
         (candidate, current.document_sha256)))
 
-    assert response.status_code == 503, response.text
-    assert response.json()["detail"]["code"] == "graph_storage_error"
+    # v7 路由集不变量在写盘前拒绝（与 GraphService 的启用集合写入同一映射）：
+    # 422 Issue 数组，整批不落盘、发布集不变。
+    assert response.status_code == 422, response.text
+    issues = response.json()["detail"]
+    assert any(issue["code"] == "no_default_tree" for issue in issues)
     assert graph_path(app, "first").read_bytes() == before
-    assert app.state.snapshot_set is before_set
+    assert app.state.publisher.current is before_set
 
 
 def test_kernel_batch_empty_writes_is_a_noop_success(tmp_path):
     app = kernel_app(tmp_path)
-    before_set = app.state.snapshot_set
+    before_set = app.state.publisher.current
 
     response = TestClient(app).post("/internal/v1/graph-batches", json={"writes": []})
 
     assert response.status_code == 200, response.text
     assert response.json() == {"trees": []}
-    assert app.state.snapshot_set is before_set
+    assert app.state.publisher.current is before_set
 
 
 def test_kernel_batch_rejects_duplicate_tree_ids_before_writing(tmp_path):
     app = kernel_app(tmp_path)
-    first = tree("first", "", enabled=True, default=True)
+    first = tree("first", "", enabled=True, default=True, root_token_id=1)
     install_kernel_graphs(app, first)
     current = app.state.graph_repo.get("first")
     before = graph_path(app, "first").read_bytes()
@@ -544,7 +546,7 @@ def test_kernel_batch_rejects_duplicate_tree_ids_before_writing(tmp_path):
 
 def test_kernel_batch_unknown_tree_id_is_a_conflict(tmp_path):
     app = kernel_app(tmp_path)
-    first = tree("first", "", enabled=True, default=True)
+    first = tree("first", "", enabled=True, default=True, root_token_id=1)
     install_kernel_graphs(app, first)
     ghost = tree("ghost", "", enabled=False)
 

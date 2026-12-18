@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the two RoutePilot service images from ONE Dockerfile on 76
-# (Harbor-insecure docker) and push them.
+# (Harbor-insecure docker) after the tested dev work has been merged to main.
+# Release builds are accepted only from a clean main checkout.
 # Usage: scripts/docker/docker-build.sh [tag] [ssh-target]
 #
 # Both tags point at the same image bytes; only the container argument differs:
@@ -18,8 +19,28 @@ SRC="$(cd "$(dirname "$0")/../.." && pwd)"
 DOCKERIGNORE="$(cd "$(dirname "$0")" && pwd)/.dockerignore"
 DOCKERFILE="$(cd "$(dirname "$0")" && pwd)/Dockerfile"
 
+RELEASE_BRANCH="$(git -C "$SRC" branch --show-current)"
+if [ "$RELEASE_BRANCH" != "main" ]; then
+  echo "ERROR: release images must be built from main (current: ${RELEASE_BRANCH:-detached HEAD})" >&2
+  exit 1
+fi
+
 if [ -z "$TAG" ]; then
   TAG="amd64-$(git -C "$SRC" rev-parse --short HEAD)"
+fi
+
+# 发布洁净检查：tag 里的 <short sha> 只有在工作区干净时才等于镜像内容。
+# 必须在任何 rsync/SSH 之前失败，绝不产出一个看似可追溯、实际含未提交改动的镜像。
+if ! git -C "$SRC" diff --quiet || ! git -C "$SRC" diff --cached --quiet; then
+  echo "ERROR: commit tracked changes before building a release image" >&2
+  exit 1
+fi
+UNTRACKED="$(git -C "$SRC" ls-files --others --exclude-standard -- \
+  router configs scripts/docker scripts/apply_default_routing_tree.py)"
+if [ -n "$UNTRACKED" ]; then
+  echo "ERROR: untracked runtime sources cannot produce a commit-matched image" >&2
+  echo "$UNTRACKED" >&2
+  exit 1
 fi
 
 echo "==> staging clean context to $TARGET:$STAGING (tag: $TAG)"

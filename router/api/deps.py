@@ -1,4 +1,9 @@
-"""Shared request-scoped dependencies."""
+"""Shared request-scoped dependencies.
+
+外围无图仓储：图管理只代理内核（``get_tree_repo`` 由内核应用解析）。开源保留
+（spec §4.3）：Provider/Model/时段/审计目录仍在Peripheral SQLite，公开数据面
+与固定模型测试对话的执行解析、管理面目录写都经这里的连接依赖。
+"""
 
 from __future__ import annotations
 

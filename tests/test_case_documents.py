@@ -1,18 +1,20 @@
 """五个演示案例与随仓库发布画布的严格自包含契约。
 
-覆盖（Task 7）：
+覆盖（Task 7；Task 11a 迁移到 v7）：
 
-1. 每份 ``configs/cases/case-*.json`` 都是可直接导入的 ``sr-routing-graph`` v4
-   文档：无外部状态 ``id``，生命周期 ``enabled``/``default`` 恒为 False，四个运行字段齐全，
-    内存无密钥；
+1. 每份 ``configs/cases/case-*.json`` 都是可直接导入的 ``sr-routing-graph`` v7
+   文档：无外部状态 ``id``，生命周期 ``enabled``/``default`` 恒为 False，显式演示
+   ``root_token_id``（root 绑定），四个运行字段齐全，内存无密钥，每个 target
+   只绑定一个模型；
 2. 每个案例只嵌入自身 target 实际使用的模型与完整 profile，provider 统一为
-   ``demo-tap``，JEV 统一为 ``demo-jev`` / 窗口 ``2048 / 4096``；
+   ``demo-tap``，JEV 统一为 ``demo-jev`` / 窗口 ``2048 / 4096``（v7 的 ``jev``
+   段只保留形状字段：``key_env`` 恒为空串，不再参与凭据解析）；
 3. ``configs/default_routing_tree.json``、``configs/production_routing_tree.json``、
-   ``router/console/routing/example.json`` 均严格可解析，``jev`` 带 ``id`` 与
-   ``key_env``；
+   ``router/console/routing/example.json`` 均严格可解析，``jev`` 带 ``id`` 且
+   ``key_env`` 为空（托管 JEV 的 Key 只经 Core 目录 token_id 解析）；
 4. ``scripts/demo/apply_cases.py`` 不再自带 ``MODEL_SPECS`` 等硬编码目录：纯函数
    ``case_runtime()`` 从案例文档合并数据库目录，冲突必须报错；``upsert_tree()``
-   剥离信封字段并携带四个运行字段；409 ``impact_confirmation_required`` 默认停止、
+   剥离信封字段、携带 ``root_token_id`` 与四个运行字段；409 ``impact_confirmation_required`` 默认停止、
    ``--confirm-sync`` 才带基线哈希重试，``graph_conflict`` 停止。
 """
 from __future__ import annotations
@@ -25,6 +27,7 @@ import sys
 import types
 from pathlib import Path
 
+import httpx
 import pytest
 
 from fastapi.testclient import TestClient
@@ -34,7 +37,13 @@ from router.control.validation import tree_issues
 from router.routing.document import parse_graph_document
 from router.routing.graph.model import TargetNode
 from router.routing.tree import tree_from_dict
-from tests.routing_fixtures import core_app_for, test_settings
+from tests.routing_fixtures import (
+    TokenFactoryMockTransport,
+    admin_session,
+    core_app_for,
+    default_graph_dir,
+    test_settings,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CASES_DIR = REPO_ROOT / "configs" / "cases"
@@ -53,18 +62,17 @@ DEMO_JEV_TIMEOUT_SECONDS = 10.0
 DEMO_INPUT_TOKENS = 2048
 DEMO_CONTEXT_TOKENS = 4096
 
-#: 五份案例内嵌的 JEV 指令/状态模板（2026-11-03 线上实例实测值，逐字钉死）。
-#: 旧测试只在 gitignore 的 ``docs/.../evidence/platform.json`` 存在时才比对，干净
-#: checkout / CI 里等于没测；现在无条件断言，prompt 被改写会直接失败。
-DEMO_JEV_INSTRUCTIONS = (
-    "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，"
-    "选择最合适处理这条请求的模型。"
-)
+#: 五份案例内嵌的 JEV 状态模板（2026-11-03 线上实例实测值，逐字钉死）。
+#: v7 的 ``jev`` 段没有 ``instructions`` 字段（问题节点的 instructions 才是
+#: JEV 选边依据）；旧测试只在 gitignore 的 ``docs/.../evidence/platform.json``
+#: 存在时才比对，干净 checkout / CI 里等于没测；现在无条件断言，模板被改写会直接失败。
 DEMO_JEV_STATE_TEMPLATE = (
     "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
 )
 
 #: 每个案例必须内嵌的模型 ID 全集（按案例文档实际内容钉死，增删即失败）。
+#: v7 单模型契约：case-ha 的多模型 target 已显式收敛（ha-balanced→ha-slow-a、
+#: ha-complex→ha-fail），不再使用的 ha-slow-b 从内嵌目录移除。
 CASE_MODEL_IDS = {
     "case-industry": {
         "industry-medical", "industry-legal", "industry-finance",
@@ -73,25 +81,34 @@ CASE_MODEL_IDS = {
     "case-multimodal": {"vl-qwen35-4b", "text-general"},
     "case-reasoning": {"reason-qwen", "reason-openai", "reason-deepseek"},
     "case-logic": {"industry-energy", "ha-general"},
-    "case-ha": {"ha-slow-a", "ha-slow-b", "ha-fail", "ha-general"},
+    "case-ha": {"ha-slow-a", "ha-fail", "ha-general"},
+}
+
+#: 每份案例文档的显式演示 root 绑定（root_token_id）：与 configs/cases/*.json
+#: 逐字钉死；0 = 未绑定（v5→v6 迁移对停用草稿的约定），演示案例一律显式给值。
+CASE_ROOT_TOKEN_IDS = {
+    "case-industry": 201,
+    "case-multimodal": 202,
+    "case-reasoning": 203,
+    "case-logic": 204,
+    "case-ha": 205,
 }
 
 #: 每个案例实际引用/嵌入的模型数量（设计文档 §案例与脚本）。
 CASE_MODEL_COUNTS = {case_id: len(model_ids) for case_id, model_ids in CASE_MODEL_IDS.items()}
 
-#: 五份案例按 ``case-*.json`` 文件名顺序展开的全部 17 条模型条目
+#: 五份案例按 ``case-*.json`` 文件名顺序展开的全部 16 条模型条目
 #: （``{id, upstream, provider, profile}``，含 ha-general / industry-energy 两处共享）
 #: 的规范化指纹：``sha256(json.dumps(entries, ensure_ascii=False, sort_keys=True))``。
 #: profile 在迁移/整理中被悄悄改写会在此失败；更新案例后按上面的方式重算此常量。
 CASE_MODEL_ENTRIES_SHA256 = (
-    "c7ceda8db669da239fed2af9b078803eb45e58606e6a607617b492fc47c0ce69")
+    "21347b65bcc177485d5ffe28ebbb02cd0a57acc93a0cd5e40cdfb70812705ec5")
 
-#: 15 个唯一模型的 (upstream, provider) 显式表；摘要失败时先查这里是否漂移。
+#: 14 个唯一模型的 (upstream, provider) 显式表；摘要失败时先查这里是否漂移。
 EXPECTED_MODEL_SOURCES = {
     "ha-fail": ("fail-upstream", "demo-tap"),
     "ha-general": ("general-backend", "demo-tap"),
     "ha-slow-a": ("slow-a", "demo-tap"),
-    "ha-slow-b": ("slow-b", "demo-tap"),
     "industry-code": ("industry-code", "demo-tap"),
     "industry-energy": ("industry-energy", "demo-tap"),
     "industry-finance": ("industry-finance", "demo-tap"),
@@ -112,7 +129,9 @@ SHIPPED_DOCUMENTS = {
     REPO_ROOT / "router" / "console" / "routing" / "example.json": ("default", 1024, 4096),
 }
 
-SHIPPED_JEV_KEY_ENV = "ROUTER_JEV_API_KEY"
+#: v7 契约：``jev.key_env`` 只是 schema 形状字段，不再参与凭据解析——托管 JEV
+#: 的 Key 只经 Core 目录 ``token_id`` → token-factory 解析，目录同步恒写空串。
+SHIPPED_JEV_KEY_ENV = ""
 
 
 def _case_paths() -> list[Path]:
@@ -199,9 +218,10 @@ def test_case_document_is_strict_self_contained(path: Path):
     text = path.read_text(encoding="utf-8")
 
     assert raw["kind"] == "sr-routing-graph"
-    assert raw["version"] == 4
+    assert raw["version"] == 7
     assert "id" not in raw, "部署 ID 由 manifest.json + 文件名提供，案例文件不保存外部状态"
-    assert raw["departments"] == []
+    # v7 root 绑定：演示案例显式给 token ID（departments 已随 v5 迁移删除）。
+    assert raw["root_token_id"] == CASE_ROOT_TOKEN_IDS[path.stem]
     assert raw["enabled"] is False and raw["default"] is False
     assert "api_key" not in text
 
@@ -257,23 +277,26 @@ def test_case_catalog_is_one_shared_demo_provider_and_jev():
     assert len(services) == 1
     assert len(windows) == 1
     model_ids = [model["id"] for document in documents for model in document["backends"]["models"]]
-    assert len(model_ids) == sum(CASE_MODEL_COUNTS.values()) == 17
-    # ha-general（案例四/五）与 industry-energy（案例一/四）各共享一次 → 15 个独立模型。
-    assert len(set(model_ids)) == 15
+    assert len(model_ids) == sum(CASE_MODEL_COUNTS.values()) == 16
+    # ha-general（案例四/五）与 industry-energy（案例一/四）各共享一次 → 14 个独立模型。
+    assert len(set(model_ids)) == 14
     duplicated = {model_id for model_id in model_ids if model_ids.count(model_id) > 1}
     assert duplicated == {"ha-general", "industry-energy"}
 
 
-def test_all_cases_embed_byte_identical_jev_prompt():
-    """五份案例必须内嵌逐字一致、且与线上实测快照一致的 JEV 指令/状态模板。"""
-    documents = _case_documents()
-    instructions = {document["jev"]["instructions"] for document in documents}
-    templates = {document["jev"]["state_template"] for document in documents}
+def test_all_cases_embed_byte_identical_jev_template():
+    """五份案例必须内嵌逐字一致、且与线上实测快照一致的 JEV 状态模板。
 
-    assert len(instructions) == 1, "五份案例的 JEV instructions 必须逐字一致"
+    v7 的 ``jev`` 段没有 ``instructions`` 字段：选边依据是问题选项的 capability，
+    指令在问题节点上；目录同步恒写 ``key_env=""``（Key 只经 token_id 解析）。
+    """
+    documents = _case_documents()
+    templates = {document["jev"]["state_template"] for document in documents}
+    key_envs = {document["jev"]["key_env"] for document in documents}
+
     assert len(templates) == 1, "五份案例的 JEV state_template 必须逐字一致"
+    assert key_envs == {""}, "v7 案例的 JEV key_env 必须恒为空串"
     # 钉死实测字面量：不依赖 gitignore 的 evidence/platform.json，干净 checkout 也生效。
-    assert next(iter(instructions)) == DEMO_JEV_INSTRUCTIONS
     assert next(iter(templates)) == DEMO_JEV_STATE_TEMPLATE
 
 
@@ -287,9 +310,9 @@ def _model_entries(documents: list[dict]) -> list[dict]:
 
 
 def test_case_model_profiles_match_pinned_snapshot():
-    """15 份模型 profile（含顺序与共享条目）逐字钉死：迁移不得悄悄重写。"""
+    """14 个独立模型、16 条 profile（含顺序与共享条目）逐字钉死：迁移不得悄悄重写。"""
     entries = _model_entries(_case_documents())
-    assert len(entries) == 17
+    assert len(entries) == 16
     payload = json.dumps(entries, ensure_ascii=False, sort_keys=True)
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     assert digest == CASE_MODEL_ENTRIES_SHA256
@@ -364,7 +387,7 @@ def test_case_runtime_merges_the_five_case_documents():
         for model in document["backends"]["models"]
     }
     assert [model["id"] for model in runtime["models"]] == list(document_models)
-    assert len(runtime["models"]) == 15  # 6+2+3+2+4 去重共享模型（ha-general/industry-energy）
+    assert len(runtime["models"]) == 14  # 6+2+3+2+3 去重共享模型（ha-general/industry-energy）
     assert all(model == document_models[model["id"]] for model in runtime["models"])
 
     assert len(runtime["jev_services"]) == 1
@@ -429,7 +452,9 @@ def test_upsert_tree_strips_envelope_and_carries_runtime():
     assert body["id"] == "case-multimodal"
     for stripped in ("kind", "version", "enabled", "default"):
         assert stripped not in body
-    assert body["departments"] == document["departments"]
+    # v7 root 绑定随文档携带（departments 已删除；生命周期仍不进写请求）。
+    assert body["root_token_id"] == document["root_token_id"]
+    assert "departments" not in body
     for runtime_field in ("backends", "jev", "jev_window", "time_periods"):
         assert body[runtime_field] == document[runtime_field]
     assert body["name"] == document["name"]
@@ -579,14 +604,43 @@ def test_main_stops_cleanly_on_first_attempt_graph_conflict(monkeypatch, capsys)
 
 
 def test_case_runtime_deploys_through_the_real_admin_api(tmp_path):
-    """真实组合根：按案例文档部署目录 + 画布，再走两阶段影响确认重跑。"""
+    """真实组合根：按案例文档部署目录 + 画布，再走两阶段影响确认重跑。
+
+    管理面继续由开源账号门保护（spec §4.3.4）：脚本 Api 像浏览器一样走真实
+    ``/admin/login`` 会话。JEV 目录写还过 token-factory 凭据守卫：mock 静态
+    认识 manifest 的演示令牌绑定——第一次目录写发生在画布/目录落地之前，
+    动态目录解析不到它。
+    """
     module = _load_apply_cases()
     manifest = json.loads((CASES_DIR / "manifest.json").read_text(encoding="utf-8"))
     documents = module.load_case_documents(manifest["cases"])
     runtime = module.case_runtime(list(documents.values()))
 
+    class DemoAwareTokenFactory(TokenFactoryMockTransport):
+        """动态 TF mock 之外，静态认识 manifest 声明的演示 JEV 令牌绑定。"""
+
+        def _token_rows(self):
+            rows = super()._token_rows()
+            if not any(row["id"] == manifest["jev_token_id"] for row in rows):
+                rows.append({"id": manifest["jev_token_id"], "name": "demo-jev",
+                             "status": 1, "expired_time": -1, "parent_id": 0,
+                             "token_type": 0, "sub_tokens": []})
+            return rows
+
+        def _models(self):
+            models = super()._models()
+            if DEMO_JEV_MODEL not in models:
+                models = sorted(set(models) | {DEMO_JEV_MODEL})
+            return models
+
+    transport = DemoAwareTokenFactory(
+        httpx.MockTransport(
+            lambda request: httpx.Response(404, json={"detail": "not found"})),
+        default_graph_dir(tmp_path))
     client = TestClient(create_app(
-        test_settings(tmp_path), core_transport=core_app_for(tmp_path)))
+        test_settings(tmp_path), transport=transport,
+        core_transport=core_app_for(tmp_path)))
+    admin_session(client)
     api = module.Api("http://testserver")
 
     def fake_raw(method, path, body=None, *, auth=True):
@@ -606,7 +660,7 @@ def test_case_runtime_deploys_through_the_real_admin_api(tmp_path):
     def deploy():
         module.step_providers(api, runtime, False)
         module.step_models(api, runtime, False)
-        module.step_jev_services(api, runtime, False)
+        module.step_jev_services(api, runtime, False, manifest["jev_token_id"])
         module.step_time_periods(api, runtime, False)
         module.step_trees(api, manifest["cases"], documents, False)
 

@@ -3,7 +3,7 @@
     "name": "valid-choice-noul-score",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "contract",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -40,7 +40,6 @@
         "model": "json-jev",
         "key_env": "ROUTER_JEV_API_KEY",
         "timeout_seconds": 10.0,
-        "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
         "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
       },
       "jev_window": {
@@ -233,6 +232,14 @@
               "op": "lte",
               "value": 8.5
             }
+          },
+          {
+            "id": "e-start-cond-text",
+            "source": "start",
+            "source_port": "out",
+            "target": "cond-text",
+            "target_port": "in_1",
+            "condition": null
           }
         ],
         "error_fallback": "target-b"
@@ -271,18 +278,18 @@
           "y": 460
         }
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [],
-    "behavior_sha256": "1bda6fa32c12908976bede4202e4ccc9e4188ee964d08e3a65090bc95be8bb4f"
+    "behavior_sha256": "6e14797c776c0ee763847d9085dad6e8e574a7553ad94ebe2a8733b7f8d6984a"
   },
   {
     "name": "valid-node-edge-shuffle",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "contract-shuffled",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -319,7 +326,6 @@
         "model": "json-jev",
         "key_env": "ROUTER_JEV_API_KEY",
         "timeout_seconds": 10.0,
-        "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
         "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
       },
       "jev_window": {
@@ -512,6 +518,14 @@
             "target": "gate-and",
             "target_port": "in_1",
             "condition": null
+          },
+          {
+            "id": "e-start-cond-text",
+            "source": "start",
+            "source_port": "out",
+            "target": "cond-text",
+            "target_port": "in_1",
+            "condition": null
           }
         ],
         "error_fallback": "target-b"
@@ -550,18 +564,18 @@
           "y": 360
         }
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [],
-    "behavior_sha256": "1bda6fa32c12908976bede4202e4ccc9e4188ee964d08e3a65090bc95be8bb4f"
+    "behavior_sha256": "6e14797c776c0ee763847d9085dad6e8e574a7553ad94ebe2a8733b7f8d6984a"
   },
   {
     "name": "valid-display-edits",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "contract-display",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -598,7 +612,6 @@
         "model": "json-jev",
         "key_env": "ROUTER_JEV_API_KEY",
         "timeout_seconds": 10.0,
-        "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
         "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
       },
       "jev_window": {
@@ -796,6 +809,14 @@
               "op": "lte",
               "value": 8.5
             }
+          },
+          {
+            "id": "e-start-cond-text",
+            "source": "start",
+            "source_port": "out",
+            "target": "cond-text",
+            "target_port": "in_1",
+            "condition": null
           }
         ],
         "error_fallback": "target-b"
@@ -834,18 +855,18 @@
           "y": 111
         }
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [],
-    "behavior_sha256": "1bda6fa32c12908976bede4202e4ccc9e4188ee964d08e3a65090bc95be8bb4f"
+    "behavior_sha256": "6e14797c776c0ee763847d9085dad6e8e574a7553ad94ebe2a8733b7f8d6984a"
   },
   {
     "name": "valid-integral-numbers",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "contract-integral",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -876,7 +897,6 @@
         "model": "json-jev",
         "key_env": "ROUTER_JEV_API_KEY",
         "timeout_seconds": 10.0,
-        "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
         "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
       },
       "jev_window": {
@@ -1003,18 +1023,18 @@
         ],
         "error_fallback": "target-b"
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [],
-    "behavior_sha256": "8e8158154dc2023ab45bf85faf1caee08a4abd0039d99951ef9556ba8e5f51fc"
+    "behavior_sha256": "8cacb726dc4e2fb4fc80d0d6e786dea38e081ec3d56bc319f59daf170e604fa9"
   },
   {
     "name": "invalid-empty-graph",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "contract",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -1038,7 +1058,6 @@
         "model": "json-jev",
         "key_env": "ROUTER_JEV_API_KEY",
         "timeout_seconds": 10.0,
-        "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
         "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
       },
       "jev_window": {
@@ -1053,9 +1072,9 @@
         "edges": [],
         "error_fallback": null
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [
       "fallback_missing",
@@ -1067,7 +1086,7 @@
     "name": "invalid-old-otherwise-target",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "contract",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -1104,7 +1123,6 @@
         "model": "json-jev",
         "key_env": "ROUTER_JEV_API_KEY",
         "timeout_seconds": 10.0,
-        "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
         "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
       },
       "jev_window": {
@@ -1297,6 +1315,14 @@
               "op": "lte",
               "value": 8.5
             }
+          },
+          {
+            "id": "e-start-cond-text",
+            "source": "start",
+            "source_port": "out",
+            "target": "cond-text",
+            "target_port": "in_1",
+            "condition": null
           }
         ],
         "error_fallback": "target-b",
@@ -1336,9 +1362,9 @@
           "y": 460
         }
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [
       "graph_parse_error"
@@ -1349,7 +1375,7 @@
     "name": "invalid-choice-single-option",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "contract",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -1386,7 +1412,6 @@
         "model": "json-jev",
         "key_env": "ROUTER_JEV_API_KEY",
         "timeout_seconds": 10.0,
-        "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
         "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
       },
       "jev_window": {
@@ -1560,6 +1585,14 @@
             "target": "q-noul",
             "target_port": "in_1",
             "condition": null
+          },
+          {
+            "id": "e-start-cond-text",
+            "source": "start",
+            "source_port": "out",
+            "target": "cond-text",
+            "target_port": "in_1",
+            "condition": null
           }
         ],
         "error_fallback": "target-b"
@@ -1598,9 +1631,9 @@
           "y": 460
         }
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [
       "question_incomplete"
@@ -1611,7 +1644,7 @@
     "name": "invalid-numeric-condition-missing",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "contract",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -1648,7 +1681,6 @@
         "model": "json-jev",
         "key_env": "ROUTER_JEV_API_KEY",
         "timeout_seconds": 10.0,
-        "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
         "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
       },
       "jev_window": {
@@ -1838,6 +1870,14 @@
             "target": "target-b",
             "target_port": "in_3",
             "condition": null
+          },
+          {
+            "id": "e-start-cond-text",
+            "source": "start",
+            "source_port": "out",
+            "target": "cond-text",
+            "target_port": "in_1",
+            "condition": null
           }
         ],
         "error_fallback": "target-b"
@@ -1876,9 +1916,9 @@
           "y": 460
         }
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [
       "numeric_edge_condition_missing"
@@ -1889,7 +1929,7 @@
     "name": "valid-condition-periods",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "contract-periods",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -1920,7 +1960,6 @@
         "model": "json-jev",
         "key_env": "ROUTER_JEV_API_KEY",
         "timeout_seconds": 10.0,
-        "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
         "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
       },
       "jev_window": {
@@ -1973,22 +2012,30 @@
             "target": "target-a",
             "target_port": "in_2",
             "condition": null
+          },
+          {
+            "id": "e-start-cond-period",
+            "source": "start",
+            "source_port": "out",
+            "target": "cond-period",
+            "target_port": "in_1",
+            "condition": null
           }
         ],
         "error_fallback": "target-a"
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [],
-    "behavior_sha256": "0655f03d2abad1cb00f1c36776d663ad63787a773fd367e2e6447207f702e46a"
+    "behavior_sha256": "8462e1da4dfae92c27e0dc4334e3bdd95da66ae1df5a3c5b2993c190b8900625"
   },
   {
     "name": "valid-small-float-threshold",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "contract-small-float",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -2019,7 +2066,6 @@
         "model": "json-jev",
         "key_env": "ROUTER_JEV_API_KEY",
         "timeout_seconds": 10.0,
-        "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
         "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
       },
       "jev_window": {
@@ -2081,18 +2127,18 @@
         ],
         "error_fallback": "target-a"
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [],
-    "behavior_sha256": "75963a6b63fd5f7c11c17cc5b00fc8f1acdbb6c574cde7ec6f01c33039afda6d"
+    "behavior_sha256": "5d5b26269f1e446e7c99989ead692b72685914360ff49f630f7ae2562f9cef9a"
   },
   {
     "name": "valid-envelope-variation",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "contract-envelope",
       "timezone": "Europe/Berlin",
       "sticky": {
@@ -2123,7 +2169,6 @@
         "model": "json-jev",
         "key_env": "ROUTER_JEV_API_KEY",
         "timeout_seconds": 10.0,
-        "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
         "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
       },
       "jev_window": {
@@ -2163,18 +2208,18 @@
         ],
         "error_fallback": "target-a"
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [],
-    "behavior_sha256": "3c7aac5c3c3e7f4b8c20ae0a89799219089f07b02102b3c65adf9e314b5e74ba"
+    "behavior_sha256": "d2d4be9ce50f76816acadaddb3af7d1ff606d0e5750f3e188294365f57a1ff18"
   },
   {
     "name": "valid-old-field-control",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "contract",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -2211,7 +2256,6 @@
         "model": "json-jev",
         "key_env": "ROUTER_JEV_API_KEY",
         "timeout_seconds": 10.0,
-        "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
         "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
       },
       "jev_window": {
@@ -2404,6 +2448,14 @@
               "op": "lte",
               "value": 8.5
             }
+          },
+          {
+            "id": "e-start-cond-text",
+            "source": "start",
+            "source_port": "out",
+            "target": "cond-text",
+            "target_port": "in_1",
+            "condition": null
           }
         ],
         "error_fallback": "target-b"
@@ -2442,18 +2494,18 @@
           "y": 460
         }
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [],
-    "behavior_sha256": "1bda6fa32c12908976bede4202e4ccc9e4188ee964d08e3a65090bc95be8bb4f"
+    "behavior_sha256": "6e14797c776c0ee763847d9085dad6e8e574a7553ad94ebe2a8733b7f8d6984a"
   },
   {
-    "name": "valid-unicode-departments",
+    "name": "valid-multi-token-binding",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "contract-unicode",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -2490,7 +2542,6 @@
         "model": "json-jev",
         "key_env": "ROUTER_JEV_API_KEY",
         "timeout_seconds": 10.0,
-        "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
         "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
       },
       "jev_window": {
@@ -2683,6 +2734,14 @@
               "op": "lte",
               "value": 8.5
             }
+          },
+          {
+            "id": "e-start-cond-text",
+            "source": "start",
+            "source_port": "out",
+            "target": "cond-text",
+            "target_port": "in_1",
+            "condition": null
           }
         ],
         "error_fallback": "target-b"
@@ -2721,22 +2780,18 @@
           "y": 460
         }
       },
-      "departments": [
-        "😀",
-        "Ａ",
-        "财务部"
-      ],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 7
     },
     "issue_codes": [],
-    "behavior_sha256": "ce059d30a0bee9eea552427517302d995d2e364df54675fe6ce31c0df435d4f2"
+    "behavior_sha256": "4565c5d955a558771ff116d080a28861a5ac58d6f115dd1fbe34d93b3ce15361"
   },
   {
     "name": "valid-self-contained-runtime",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "自包含契约",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -2882,18 +2937,18 @@
           "y": 260
         }
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [],
-    "behavior_sha256": "1fb2445db5b3187edbe7c9ceb166d3a0b2986ce91455339387ea221e63f04fd7"
+    "behavior_sha256": "bfc834c6c371b9b4b080130839530e82a69eebbf26233e1bcf930746c6d2d554"
   },
   {
     "name": "invalid-runtime-api-key",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "自包含契约",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -2957,9 +3012,9 @@
         ],
         "error_fallback": "fast-target"
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [
       "graph_parse_error"
@@ -2970,7 +3025,7 @@
     "name": "invalid-runtime-nested-secret",
     "document": {
       "kind": "sr-routing-graph",
-      "version": 4,
+      "version": 7,
       "name": "自包含契约",
       "timezone": "Asia/Shanghai",
       "sticky": {
@@ -3043,9 +3098,9 @@
         ],
         "error_fallback": "fast-target"
       },
-      "departments": [],
       "enabled": false,
-      "default": false
+      "default": false,
+      "root_token_id": 0
     },
     "issue_codes": [
       "graph_parse_error"

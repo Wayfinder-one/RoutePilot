@@ -1,366 +1,33 @@
-/* RoutePilot 控制台 QA · 模型目录与多 JEV 服务目录用例（catalogue 晚到、服务目录 CRUD/测试/影响确认、P0 接入模型入口）
+/* RoutePilot 控制台 QA · 模型目录与共享影响确认用例（开源界面回移）
    ------------------------------------------------------------------
    本文件只注册用例，不启动服务，也不持有页面状态：真实启动、mock、浏览器、
    管理面 API 与 teardown 全部由 ../console_qa.mjs 提供（同一进程内单页顺序执行）。
-   bootstrap 自检（目录 / 时段 / 决策服务 / 初始图）是基座用例，留在
-   ../console_qa.mjs 的基座自检块里，本模块不再持有。
+
+   9b 合并说明：开源基线（$OPEN_SOURCE）的 models.mjs 同时覆盖旧版 JEV 服务目录
+   页（#jevServiceId/#jevNew 等）与画布 boot 竞态；这两块已被企业版 jev.mjs
+   （托管 JEV 列表→详情）与 canvas.mjs 取代，故本文件只回移开源界面真正拥有的
+   部分：模型/Provider 注册表（preset/custom 接入、推理档位编辑）与共享影响确认
+   （409 预览、替代项、陈旧哈希、provider 删除不可绕过、中英本地化）以及改版
+   页面的溢出验收。JEV 服务目录用例一律不回移（避免与企业管理界面互相矛盾）。
+
+   依赖的基座状态：bootstrap 已把开源 SQLite 执行目录种子到 QA mock（provider
+   local + 示例图模型 + tierless-model），qwen3-8b/qwen3-32b/deepseek-v3 在列。
+
    入口：`npm run check:console`（全量）或 `QA_ONLY=<正则> node scripts/console_qa.mjs`；
    也可单独执行：`node scripts/console_qa/models.mjs`。
    ------------------------------------------------------------------ */
 
 import assert from 'node:assert/strict';
 import {
-  BASELINE,
   api,
-  appSnapshot,
-  assertIncludes,
   ensureBaselineTree,
   expectHttpStatusError,
-  mockBase,
   page,
   resetExpectedHttpStatusErrors,
   routerBase,
   runIfMain,
   test,
-  waitFor,
-  waitInspectorBranch
 } from '../console_qa.mjs';
-
-test('Task 11 · boot unlocks the canvas before catalogues and late catalogue data does not wipe inspector edits', async () => {
-  let release = () => {};
-  const gate = new Promise(resolve => { release = resolve; });
-  const hold = async route => { await gate; await route.continue(); };
-  await page.route('**/admin/models', hold);
-  await page.route('**/admin/time-periods', hold);
-  try {
-    await page.goto(routerBase + '/console/routing.html');
-    await page.waitForSelector('#cvStage [data-node-id]', { timeout: 20000 });
-    await waitFor(async () => {
-    const { app, store } = await import('/console/routing/app.js');
-    return (app && app.booted && app.tree);
-});
-    assert.equal(await page.evaluate(async () => {
-    const { app, store } = await import('/console/routing/app.js');
-    return (app.models.length);
-}), 0,
-      'catalogue resolved before the test released it');
-
-    /* Palette creation must work while models/periods are still pending. */
-    const before = await appSnapshot();
-    await page.locator('[data-lib-kind="logic-or"]').click();
-    await waitFor(async count => {
-    const { app, store } = await import('/console/routing/app.js');
-    return (app.graph.nodes.length === count + 1);
-}, before.nodes.length,
-      { timeout: 4000 });
-    assert.equal((await appSnapshot()).nodes.length, before.nodes.length + 1,
-      'palette creation was blocked by the pending catalogues');
-
-    /* Type, blur, then let the catalogues settle: the unsaved draft must survive. */
-    await page.evaluate(async () => {
-    const { app, store } = await import('/console/routing/app.js');
-    return (app.kit.select('node', 'capability'));
-});
-    await waitInspectorBranch('node', 'capability');
-    const draft = '目录晚到不能清掉这段未保存输入';
-    await page.locator('#cvInspectorBody [data-field="title"]').fill(draft);
-    await page.locator('#cvInspectorBody [data-field="title"]').evaluate(element => element.blur());
-    release();
-    await waitFor(async () => {
-    const { app, store } = await import('/console/routing/app.js');
-    return (app.models.length > 0 && app.periods.length > 0);
-});
-    await page.waitForTimeout(250);
-    assert.equal(await page.locator('#cvInspectorBody [data-field="title"]').inputValue(), draft,
-      'late catalogue refresh wiped an unsaved inspector edit');
-    assert.equal(await page.evaluate(async () => {
-    const { app, store } = await import('/console/routing/app.js');
-    return (app.tree.name);
-}), BASELINE.name);
-} finally {
-    release();
-    await page.unroute('**/admin/models');
-    await page.unroute('**/admin/time-periods');
-}
-});
-
-/* ── 多 JEV 目录页（jev.html）────────────────────────────────────────────
-   页面契约：列表项 [data-jev-service-id]；编辑字段 #jevServiceId/#jevBaseUrl/
-   #jevModel/#jevTimeout/#jevInstructions/#jevStateTemplate/
-   #jevInputTokens/#jevContextTokens；动作 #jevNew/#jevSave/#jevTest/#jevDelete。
-   窗口属于“当前选中的服务”：切换服务切换窗口；v7 起没有密钥输入/状态控件，
-   密钥只由内核从环境变量读取。 */
-const JEV_SERVICE_ID = 'qa-jev-model';
-
-/* 真实就绪：初始占位是 '—'（非空！），所以不能只等“非空文本”。
-   目录加载完成 = #jevStatus 已换成服务 id / “未配置”，且 #jevMode 不再是 '—'。 */
-async function waitJevReady() {
-  await page.waitForFunction(() => {
-    const status = document.getElementById('jevStatus');
-    const mode = document.getElementById('jevMode');
-    const idInput = document.getElementById('jevServiceId');
-    if (!status || !mode || !idInput) return false;
-    const label = status.textContent.trim();
-    return label !== '' && label !== '—' && mode.textContent.trim() !== '—';
-  }, null, { timeout: 20000 });
-}
-
-async function openJevDirectory() {
-  await page.goto(routerBase + '/console/jev.html');
-  await waitJevReady();
-}
-
-async function createJevService({ id, model, baseUrl, input = 1024, context = 4096, timeout = 5 }) {
-  await page.locator('#jevNew').click();
-  await page.locator('#jevServiceId').fill(id);
-  await page.locator('#jevBaseUrl').fill(baseUrl || mockBase);
-  await page.locator('#jevModel').fill(model);
-  await page.locator('#jevTimeout').fill(String(timeout));
-  await page.locator('#jevInputTokens').fill(String(input));
-  await page.locator('#jevContextTokens').fill(String(context));
-  await page.locator('#jevSave').click();
-  await page.waitForSelector('[data-jev-service-id="' + id + '"]');
-}
-
-test('P0 decision service directory creates, lists and edits a service', async () => {
-  await openJevDirectory();
-  /* 旧单服务页面的控件已彻底删除（无双轨残留）。 */
-  assert.equal(await page.locator('#saveJev, #saveWindow, #winInput, #winContext, #baseUrl, #testJev').count(), 0,
-    'legacy single-service controls are still present');
-  /* v7：JEV 目录没有密钥输入/状态控件（密钥只在核心环境里）。 */
-  assert.equal(await page.locator('#jevApiKey, #jevClearKey, #jevKeyEnv').count(), 0,
-    'removed JEV key controls are still present');
-  assert.equal(await page.locator('#saveWindow').count(), 0);
-
-  await createJevService({ id: JEV_SERVICE_ID, model: 'd1-model-a' });
-  const item = page.locator('[data-jev-service-id="' + JEV_SERVICE_ID + '"]');
-  const listText = (await item.innerText()).replace(/\s+/g, ' ');
-  assertIncludes(listText, JEV_SERVICE_ID);
-  assertIncludes(listText, 'd1-model-a');
-  assertIncludes(listText, mockBase);
-  assertIncludes(listText, '1024 / 4096');
-  assert.equal(await page.locator('#jevStatus').innerText(), JEV_SERVICE_ID);
-
-  /* 编辑当前服务：保存只写这一条目录行，列表与状态随之刷新。 */
-  await item.click();
-  await page.locator('#jevModel').fill('d1-model-b');
-  await page.locator('#jevInstructions').fill('多服务编辑后的指令');
-  await page.locator('#jevInputTokens').fill('2048');
-  await page.locator('#jevSave').click();
-  await page.waitForFunction(serviceId => [...document.querySelectorAll('[data-jev-service-id]')]
-    .some(element => element.dataset.jevServiceId === serviceId &&
-      element.textContent.includes('d1-model-b')), JEV_SERVICE_ID, { timeout: 8000 });
-  const saved = (await api('GET', '/admin/jev/' + JEV_SERVICE_ID)).service;
-  assert.equal(saved.instructions, '多服务编辑后的指令');
-  assert.equal(saved.input_tokens, 2048);
-  assert.match((await page.locator('[data-jev-service-id="' + JEV_SERVICE_ID + '"]').innerText()), /d1-model-b/);
-  /* 目录响应永远不含密钥材料或密钥派生状态。 */
-  const catalog = await (await fetch(routerBase + '/admin/jev')).text();
-  for (const removed of ['api_key', 'key_source', 'key_present']) {
-    assert.equal(catalog.includes(removed), false,
-      'GET /admin/jev still exposes removed key field ' + removed);
-  }
-});
-
-test('P0 decision service rejects an invalid window before any write', async () => {
-  await openJevDirectory();
-  await page.locator('[data-jev-service-id="' + JEV_SERVICE_ID + '"]').click();
-  const writes = [];
-  const onRequest = request => {
-    const url = new URL(request.url());
-    if (request.method() === 'PUT' && url.pathname === '/admin/jev/' + JEV_SERVICE_ID) writes.push(url.pathname);
-  };
-  page.on('request', onRequest);
-  try {
-    /* input > context：本地校验先失败，任何写请求都不许发出。 */
-    await page.locator('#jevContextTokens').fill('1024');
-    await page.locator('#jevInputTokens').fill('2048');
-    await page.locator('#jevSave').click();
-    await page.waitForFunction(() => {
-      const text = document.getElementById('jevMsg').textContent;
-      return text.includes('未保存') || text.includes('Not saved');
-    }, null, { timeout: 4000 });
-    assert.deepEqual(writes, [], 'an invalid local window still wrote the service');
-    assert.equal(await page.locator('#jevMsg').evaluate(element => element.classList.contains('bad')), true);
-  } finally {
-    page.off('request', onRequest);
-  }
-});
-
-test('P0 decision service tests the selected service connection with a friendly result', async () => {
-  await openJevDirectory();
-  await page.locator('[data-jev-service-id="' + JEV_SERVICE_ID + '"]').click();
-  await page.locator('#jevTest').click();
-  await page.waitForFunction(() => document.getElementById('jevTestResult').dataset.state === 'pass',
-    null, { timeout: 20000 });
-  assert.match(await page.locator('#jevTestResult').innerText(), /连接成功|Connection successful/);
-  /* 原始响应按需展开：默认可见但收起，不能完全藏掉。 */
-  assert.equal(await page.locator('#jevTestRawDetails').isVisible(), true);
-  assert.equal(await page.locator('#jevTestRawDetails').evaluate(element => element.open), false);
-  assert.match(await page.locator('#jevTestRaw').evaluate(element => element.textContent), /selected_key/);
-});
-
-test('P0 decision service reports a failed test and preserves the unsaved draft', async () => {
-  await openJevDirectory();
-  await page.locator('[data-jev-service-id="' + JEV_SERVICE_ID + '"]').click();
-  await page.locator('#jevInstructions').fill('测试失败也不许覆盖的草稿');
-  const matcher = '**/admin/jev/*/test';
-  await page.route(matcher, route => route.fulfill({
-    status: 502,
-    contentType: 'application/json',
-    body: JSON.stringify({ detail: 'test rejected by QA' })
-  }));
-  expectHttpStatusError({ url: new RegExp('/admin/jev/' + JEV_SERVICE_ID + '/test$'), status: /502/ });
-  try {
-    await page.locator('#jevTest').click();
-    await page.waitForFunction(() => document.getElementById('jevTestResult').dataset.state === 'fail',
-      null, { timeout: 8000 });
-    assert.match(await page.locator('#jevTestResult').innerText(), /test rejected by QA/);
-    /* 失败测试是只读操作：草稿不许被服务端值覆盖，旧的原始响应必须清空。 */
-    assert.equal(await page.locator('#jevInstructions').inputValue(), '测试失败也不许覆盖的草稿');
-    assert.equal(await page.locator('#jevTestRawDetails').isVisible(), false);
-    assert.equal(await page.locator('#jevTestRaw').evaluate(element => element.textContent), '');
-  } finally {
-    await page.unroute(matcher);
-    resetExpectedHttpStatusErrors();
-  }
-});
-
-test('P0 decision service shows the shared impact list for a referenced update and cancel writes nothing', async () => {
-  await openJevDirectory();
-  const before = (await api('GET', '/admin/jev/default')).service;
-  await page.locator('[data-jev-service-id="default"]').click();
-  const changed = 'default-canvas-conflict';
-  await page.locator('#jevModel').fill(changed);
-  const writes = [];
-  const onRequest = request => {
-    const url = new URL(request.url());
-    if (request.method() === 'PUT' && url.pathname === '/admin/jev/default') {
-      writes.push(request.postDataJSON());
-    }
-  };
-  page.on('request', onRequest);
-  expectHttpStatusError({ url: /\/admin\/jev\/default$/, status: /409/ });
-  try {
-    await page.locator('#jevSave').click();
-    /* 409 只打开共享影响清单（受影响画布），不出现第二次写请求。 */
-    await page.waitForSelector('#impactModal:not([hidden])', { timeout: 8000 });
-    const modalText = (await page.locator('#impactBody').innerText()).replace(/\s+/g, ' ');
-    assert.match(modalText, /电力优先决策组/,
-      'the impact list does not name the affected canvas: ' + modalText);
-    assert.equal(await page.locator('#impactTrees [data-tree-id]').count() > 0, true,
-      'the impact modal listed no affected canvas');
-    assert.equal(writes.length, 1, 'the 409 preview triggered a second write');
-    assert.equal('impact_confirmation' in writes[0], false,
-      'the preview request already carried a confirmation payload');
-    /* 取消：不发确认、不写服务。 */
-    await page.locator('#impactCancel').click();
-    await page.waitForFunction(() => document.getElementById('impactModal').hidden, null, { timeout: 4000 });
-    await page.waitForTimeout(250);
-    assert.equal(writes.length, 1, 'cancelling the impact dialog still wrote the service');
-    const after = (await api('GET', '/admin/jev/default')).service;
-    assert.equal(after.model, before.model, 'a 409 response still wrote the referenced service');
-    /* 取消后编辑草稿仍在（保存动作可以被重试）。 */
-    assert.equal(await page.locator('#jevModel').inputValue(), changed);
-  } finally {
-    page.off('request', onRequest);
-    resetExpectedHttpStatusErrors();
-  }
-});
-
-test('P0 decision service language switch preserves the unsaved draft', async () => {
-  await openJevDirectory();
-  await page.locator('[data-jev-service-id="' + JEV_SERVICE_ID + '"]').click();
-  await page.locator('#jevInstructions').fill('语言切换保留的草稿');
-  await page.locator('#jevInputTokens').fill('3072');
-  try {
-    await page.evaluate(async () => {
-      const { setLang } = await import('/console/i18n.js');
-      setLang('en');
-    });
-    assert.equal(await page.locator('#jevInstructions').inputValue(), '语言切换保留的草稿');
-    assert.equal(await page.locator('#jevInputTokens').inputValue(), '3072');
-    assert.equal(await page.locator('#jevContextTokens').inputValue(), '4096');
-    await page.evaluate(async () => {
-      const { setLang } = await import('/console/i18n.js');
-      setLang('zh');
-    });
-    assert.equal(await page.locator('#jevInstructions').inputValue(), '语言切换保留的草稿');
-    assert.equal(await page.locator('#jevInputTokens').inputValue(), '3072');
-  } finally {
-    await page.evaluate(async () => {
-      const { setLang } = await import('/console/i18n.js');
-      setLang('zh');
-    }).catch(() => {});
-  }
-});
-
-test('P0 decision service document title follows the language toggle', async () => {
-  await openJevDirectory();
-  assert.match(await page.title(), /决策服务/, 'the zh document title is not the page label');
-  try {
-    await page.evaluate(async () => {
-      const { setLang } = await import('/console/i18n.js');
-      setLang('en');
-    });
-    await page.waitForFunction(() => document.title.includes('Decision service'), null, { timeout: 3000 });
-    assert.doesNotMatch(await page.title(), /决策服务/,
-      'the document title kept the zh page label after switching to en');
-    assert.equal(await page.evaluate(() => document.documentElement.lang), 'en');
-  } finally {
-    await page.evaluate(async () => {
-      const { setLang } = await import('/console/i18n.js');
-      setLang('zh');
-    });
-    await page.waitForFunction(() => document.title.includes('决策服务'), null, { timeout: 3000 });
-  }
-});
-
-test('P0 decision service paints the custom test default in English on first load', async () => {
-  const EN = 'Pick one of the candidates to verify the decision service.';
-  const ZH = '请选择一个候选以验证决策服务。';
-  /* 语言必须在 i18n 模块求值前落到 localStorage：这是真实的「英文会话首屏」。 */
-  await page.goto(routerBase + '/console/logs.html');
-  await page.evaluate(() => localStorage.setItem('router_lang', 'en'));
-  try {
-    await page.goto(routerBase + '/console/jev.html');
-    await waitJevReady();
-    const first = await page.evaluate(() => ({
-      lang: document.documentElement.lang,
-      text: document.getElementById('jevTestText').value
-    }));
-    assert.equal(first.lang, 'en', 'the en preset did not reach the page');
-    assert.equal(first.text, EN,
-      'an English session rendered a non-English custom test default: ' + first.text);
-    const switched = await page.evaluate(async () => {
-      const { setLang } = await import('/console/i18n.js');
-      setLang('zh');
-      const zh = document.getElementById('jevTestText').value;
-      setLang('en');
-      return { zh, en: document.getElementById('jevTestText').value };
-    });
-    assert.equal(switched.zh, ZH, 'the custom test default did not follow the switch to zh');
-    assert.equal(switched.en, EN, 'the custom test default did not follow the switch back to en');
-  } finally {
-    await page.evaluate(async () => {
-      const { setLang } = await import('/console/i18n.js');
-      setLang('zh');
-    }).catch(() => {});
-  }
-});
-
-test('P0 decision service deletes an unreferenced service with one click', async () => {
-  await openJevDirectory();
-  const id = 'qa-jev-delete';
-  await createJevService({ id, model: 'd1-delete' });
-  await page.locator('[data-jev-service-id="' + id + '"]').click();
-  /* 共享影响确认是唯一确认机制：没有画布引用的服务单击即删，不存在本地二次门。 */
-  await page.locator('#jevDelete').click();
-  await page.waitForFunction(serviceId =>
-    document.querySelectorAll('[data-jev-service-id="' + serviceId + '"]').length === 0,
-    id, { timeout: 8000 });
-  await assert.rejects(() => api('GET', '/admin/jev/' + id), /HTTP 404/);
-});
 
 test('P0 preset connection hides model ids by default and uses one save action', async () => {
   await page.goto(routerBase + '/console/models.html');
@@ -401,8 +68,6 @@ test('P0 preset connection hides model ids by default and uses one save action',
     await api('DELETE', '/admin/providers/openai').catch(() => {});
   }
 });
-
-
 test('P0 custom connection generates a blank model id from upstream', async () => {
   await page.goto(routerBase + '/console/models.html');
   await page.waitForSelector('#modelTable tr[data-mrow]');
@@ -444,7 +109,6 @@ test('P0 custom connection generates a blank model id from upstream', async () =
     await api('DELETE', '/admin/models/vendor-custom-alpha').catch(() => {});
   }
 });
-
 /* ── 共享影响确认（Task 10）────────────────────────────────────────────
    这些用例用真实页面 + 路由拦截断言**请求/响应语义**（不是只看 UI 文案）：
    409 预览只出现一次、取消不发第二次写、确认请求体携带精确哈希与正确的
@@ -480,7 +144,6 @@ function jsonRoute(handler) {
     return handler(route, request);
   };
 }
-
 test('P0 model edit shows the shared impact list once and cancel sends no confirmation', async () => {
   await page.goto(routerBase + '/console/models.html');
   await page.waitForSelector('#modelTable tr[data-mrow="qwen3-8b"]');
@@ -536,7 +199,6 @@ test('P0 model edit shows the shared impact list once and cancel sends no confir
     await page.locator('[data-close="modelModal"]').click().catch(() => {});
   }
 });
-
 test('P0 model delete needs a replacement and sends exact hashes plus replacement_model_id', async () => {
   await page.goto(routerBase + '/console/models.html');
   await page.waitForSelector('#modelTable tr[data-mrow="qwen3-32b"]');
@@ -616,7 +278,6 @@ test('P0 model delete needs a replacement and sends exact hashes plus replacemen
     resetExpectedHttpStatusErrors();
   }
 });
-
 test('P0 a stale impact confirmation asks for a reload and never retries blindly', async () => {
   await page.goto(routerBase + '/console/models.html');
   await page.waitForSelector('#modelTable tr[data-mrow="deepseek-v3"]');
@@ -669,7 +330,6 @@ test('P0 a stale impact confirmation asks for a reload and never retries blindly
     resetExpectedHttpStatusErrors();
   }
 });
-
 test('P0 provider delete shows the non-bypassable reference list and cannot be confirmed', async () => {
   await page.goto(routerBase + '/console/models.html');
   await page.waitForSelector('[data-delprov="local"]');
@@ -714,7 +374,6 @@ test('P0 provider delete shows the non-bypassable reference list and cannot be c
     resetExpectedHttpStatusErrors();
   }
 });
-
 test('P0 provider save shows the shared impact list and cancel writes nothing', async () => {
   await page.goto(routerBase + '/console/models.html');
   await page.waitForSelector('[data-editprov="local"]');
@@ -799,7 +458,6 @@ test('P0 a double-click on model delete opens only one impact dialog and sends o
     resetExpectedHttpStatusErrors();
   }
 });
-
 test('P0 impact dialog is localized in English and shows the stale-hash error in English', async () => {
   await page.goto(routerBase + '/console/models.html');
   await page.waitForSelector('#modelTable tr[data-mrow="qwen3-32b"]');
@@ -878,13 +536,12 @@ test('P0 impact dialog is localized in English and shows the stale-hash error in
       .catch(() => {});
   }
 });
-
 test('P0 acceptance · changed console pages do not overflow at 1440×960 or 1280×800 in either language', async () => {
   await ensureBaselineTree();
   const targets = [
     { path: '/console/routing.html', ready: '#cvStage [data-node-id]' },
     { path: '/console/models.html', ready: '#modelTable tr[data-mrow]' },
-    { path: '/console/jev.html', ready: '#jevStatus' },
+    { path: '/console/jev.html', ready: '#jevRows tr, #jevEmpty:not([hidden])' },
     { path: '/console/logs.html', ready: '#refresh' }
   ];
   const viewports = [
@@ -903,7 +560,6 @@ test('P0 acceptance · changed console pages do not overflow at 1440×960 or 128
         for (const target of targets) {
           await page.goto(routerBase + target.path);
           await page.waitForSelector(target.ready, { timeout: 20000 });
-          if (target.path.endsWith('/jev.html')) await waitJevReady();
           const size = await page.evaluate(() => ({
             scroll: document.documentElement.scrollWidth,
             client: document.documentElement.clientWidth,

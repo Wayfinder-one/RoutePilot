@@ -16,14 +16,12 @@ from router.config import (
     MIN_ADMIN_PASSWORD_LENGTH,
     Settings,
 )
-from router.jev.service import JevService
 from router.routing.document import graph_document_bytes, parse_graph_document
 from router.routing.graph.model import TargetNode
 from router.routing.graph.validate import validate_graph_for_enable, validate_graph_structure
 from router.control.runtime import enable_context_for_runtime
 from router.routing.tree import tree_from_dict
 from router.store.db import connect, migrate
-from router.store.jev_services import JevServiceRepo
 from router.store.repositories import (
     SessionRepo,
     SettingsRepo,
@@ -34,6 +32,7 @@ from router.store.routing_trees import RoutingTreeRepo
 from router.upstream.runtime_keys import runtime_model_key, tree_scope
 from tests.routing_fixtures import (
     DEFAULT_PROVIDER_BASE_URL,
+    admin_session,
     core_app,
     graph_dict,
     kernel_state,
@@ -45,7 +44,6 @@ from tests.routing_fixtures import (
 from tests.test_db import build_v6_database, create_v6_jev_service
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-JEV_ENV = {"jev_url": "http://jev.test", "jev_model": "NeoHorse-Jev-4B"}
 
 
 def direct_graph(models=("qwen3-8b",)):
@@ -69,10 +67,12 @@ def test_health_console_and_empty_tree_boot(tmp_path):
     # 外围 + 进程内内核：图管理经代理读取内核的空调度集。
     app = split_app_for(tmp_path)
     client = TestClient(app)
+    # 合并后的外围保留开源账号门（spec §4.3.4/§8）：/admin 需要会话。
+    admin_session(client)
     assert client.get("/healthz").json() == {"ok": True}
     assert client.get("/console/index.html").status_code == 200
-    assert kernel_state(app).snapshot_set.snapshots == {}
-    assert kernel_state(app).snapshot_set.default_snapshot is None
+    assert kernel_state(app).publisher.current.snapshots == {}
+    assert kernel_state(app).publisher.current.default_snapshot is None
     assert client.get("/admin/trees").json()["trees"] == []
     response = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hello"}]})
     assert response.status_code == 503
@@ -102,8 +102,9 @@ def test_missing_snapshot_is_not_ready_and_disabled_snapshot_is_ready(tmp_path):
     app = core_app(graph_dir=settings.graph_dir)
     client = TestClient(app)
     assert client.get("/readyz").status_code == 503
+    # v7 决策 DTO：只有 text/requested_model/request_facts；messages 是 400。
     assert client.post("/internal/v1/route-decision", json={
-        "messages": [{"role": "user", "content": "hello"}],
+        "text": "hello", "request_facts": {"has_tool_history": False},
     }).status_code == 503
     path.write_bytes(graph_document_bytes(tree_from_dict(tree_dict())))
     asyncio.run(app.state.graph_reloader.poll_once())
@@ -111,10 +112,12 @@ def test_missing_snapshot_is_not_ready_and_disabled_snapshot_is_ready(tmp_path):
 
 
 def test_startup_accepts_valid_direct_target(tmp_path):
-    settings = prepare_active_tree(tmp_path, tree_dict(root=direct_graph()))
+    # v7：启用图必须绑定正整数主 KEY（root_token_id_required），否则路由集非法。
+    settings = prepare_active_tree(
+        tmp_path, tree_dict(root=direct_graph(), root_token_id=5))
     app = core_app(graph_dir=settings.graph_dir)
-    assert app.state.snapshot_set.default_snapshot.tree_id == "main"
-    targets = [node for node in app.state.snapshot_set.default_snapshot.tree.root.nodes if isinstance(node, TargetNode)]
+    assert app.state.publisher.current.default_snapshot.tree_id == "main"
+    targets = [node for node in app.state.publisher.current.default_snapshot.tree.root.nodes if isinstance(node, TargetNode)]
     assert [(node.id, [item.model for item in node.models]) for node in targets] == [
         ("direct", ["qwen3-8b"]),
     ]
@@ -127,7 +130,9 @@ def test_startup_with_invalid_active_tree_is_not_ready(tmp_path):
     app = core_app(graph_dir=settings.graph_dir)
     with TestClient(app) as client:
         assert client.get("/readyz").status_code == 503
-        response = client.post("/internal/v1/route-decision", json={"messages": [{"role": "user", "content": "hello"}]})
+        # v7 决策 DTO：messages 会被 400 拒绝；用合法 DTO 才能测到快照不可用。
+        response = client.post("/internal/v1/route-decision", json={
+            "text": "hello", "request_facts": {"has_tool_history": False}})
         assert response.status_code == 503
         assert response.json()["error"]["message"] == "no_valid_snapshot"
 
@@ -142,123 +147,6 @@ def test_graph_tree_with_questions_without_service_config_is_not_ready(tmp_path)
         ready = client.get("/readyz")
         assert ready.status_code == 503
         assert "decision_service_unavailable" in ready.json()["last_load_error"]
-
-
-def test_environment_jev_service_is_seeded_once(tmp_path):
-    """空目录首次启动：环境 URL/model/api_key 创建 ``default`` 服务。"""
-    settings = test_settings(tmp_path, jev_url="http://jev.test", jev_model="NeoHorse-Jev-4B")
-    app = split_app_for(settings=settings)
-    # 无启用图：内核路由集为空；种子只写外围数据库目录，不进入运行快照。
-    assert kernel_state(app).snapshot_set.snapshots == {}
-    assert kernel_state(app).snapshot_set.default_snapshot is None
-    conn = connect(settings.db_path)
-    try:
-        services = JevServiceRepo(conn).list()
-        assert [(service.id, service.model) for service in services] == [
-            ("default", "NeoHorse-Jev-4B")]
-        # v7：目录不再保存 JEV Key；种子只写非密钥字段，key_env 固定内核变量名。
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(jev_services)")}
-        assert "api_key" not in columns
-        assert services[0].snapshot_dict()["key_env"] == "ROUTER_JEV_API_KEY"
-    finally:
-        conn.close()
-
-    # 第二次启动不重复种子/不覆盖管理结果。
-    create_app(settings)
-    conn = connect(settings.db_path)
-    try:
-        assert len(JevServiceRepo(conn).list()) == 1
-    finally:
-        conn.close()
-
-
-def test_first_boot_without_environment_seeds_when_environment_arrives_later(tmp_path):
-    """首启无环境：不写标记；之后带环境启动仍会播种一次。"""
-    settings = test_settings(tmp_path)
-    create_app(settings)
-    conn = connect(settings.db_path)
-    try:
-        assert JevServiceRepo(conn).list() == []
-        assert SettingsRepo(conn).get("jev_catalog_seeded") is None
-    finally:
-        conn.close()
-
-    create_app(replace(settings, **JEV_ENV))
-
-    conn = connect(settings.db_path)
-    try:
-        assert [service.id for service in JevServiceRepo(conn).list()] == ["default"]
-        assert SettingsRepo(conn).get("jev_catalog_seeded") == "1"
-    finally:
-        conn.close()
-
-
-def test_deleting_all_jev_services_never_resurrects_the_environment_seed(tmp_path):
-    """环境种子只发生一次：全部删除后重启也不会把 ``default`` 复活。"""
-    settings = test_settings(tmp_path, **JEV_ENV)
-    create_app(settings)
-    conn = connect(settings.db_path)
-    try:
-        assert [service.id for service in JevServiceRepo(conn).list()] == ["default"]
-        assert JevServiceRepo(conn).delete("default") is True
-        assert JevServiceRepo(conn).list() == []
-    finally:
-        conn.close()
-
-    create_app(settings)  # 目录为空但标记仍在 → 不再播种
-
-    conn = connect(settings.db_path)
-    try:
-        assert JevServiceRepo(conn).list() == []
-    finally:
-        conn.close()
-
-
-def test_partial_environment_jev_is_a_configuration_error(tmp_path):
-    """URL/model 只配一半仍是启动配置错误（保持原语义）。"""
-    with pytest.raises(RuntimeError, match="configured together"):
-        create_app(test_settings(tmp_path, jev_url="http://jev.test"))
-
-
-def test_environment_seed_never_overwrites_an_existing_catalog(tmp_path):
-    settings = test_settings(tmp_path, **JEV_ENV)
-    conn = connect(settings.db_path)
-    migrate(conn)
-    JevServiceRepo(conn).save(JevService("custom", "http://custom.test", "custom-model"))
-    conn.close()
-
-    app = split_app_for(settings=settings)
-
-    conn = connect(settings.db_path)
-    try:
-        assert [service.id for service in JevServiceRepo(conn).list()] == ["custom"]
-    finally:
-        conn.close()
-    # 目录没有被环境种子覆盖；内核空路由集不读取外围目录。
-    assert kernel_state(app).snapshot_set.snapshots == {}
-
-
-def test_embedded_runtime_jev_wins_over_environment_seed(tmp_path):
-    """环境种子只写目录；活动图内嵌 JEV 仍是运行时事实源。"""
-    settings = test_settings(tmp_path, **JEV_ENV)
-    repo = RoutingTreeRepo(settings.graph_dir)
-    repo.initialize()
-    document = portable_tree_dict("main")
-    repo.create(tree_from_dict({**document, "enabled": True, "default": True}))
-
-    app = split_app_for(settings=settings)
-
-    assert kernel_state(app).snapshot_set.default_snapshot.jev.base_url == "http://jev-json.test"
-    assert kernel_state(app).snapshot_set.default_snapshot.jev.model == "json-jev"
-    conn = connect(settings.db_path)
-    try:
-        services = JevServiceRepo(conn).list()
-        assert [(service.id, service.model) for service in services] == [
-            ("default", "NeoHorse-Jev-4B")]
-    finally:
-        conn.close()
-    stored = kernel_state(app).graph_repo.get("main")
-    assert stored.runtime.jev.model == "json-jev"
 
 
 def shipped_document(name):
@@ -313,9 +201,13 @@ def question_graph(model="qwen3-8b"):
 def composed_try_app(tmp_path, handler):
     """真实组合根：外围代理 + 进程内内核（JEV/上游都由 mock handler 承接）。"""
     settings = replace(
-        prepare_active_tree(tmp_path, tree_dict(root=question_graph())), **JEV_ENV)
+        # v7：启用图必须绑定正整数主 KEY；图目录与 settings.graph_dir 一致，
+        # 内核才能读到 prepare_active_tree 写好的画布。
+        prepare_active_tree(
+            tmp_path, tree_dict(root=question_graph(), root_token_id=5)))
     app = split_app_for(
-        settings=settings, transport=httpx.MockTransport(handler),
+        settings=settings, graph_dir=settings.graph_dir,
+        transport=httpx.MockTransport(handler),
         kernel_transport=httpx.MockTransport(handler))
     # 拆分后 Auto 执行目录属于外围：把种子 provider 指到画布声明的 mock 上游。
     conn = connect(settings.db_path)
@@ -333,7 +225,11 @@ def test_try_through_app_composition_routes_graph(tmp_path):
     handler = TryHandler()
     app = composed_try_app(tmp_path, handler)
     with TestClient(app) as client:
-        response = client.post("/admin/try", json={"tree_id": "main", "text": "你好"})
+        # 合并后的外围保留开源账号门（spec §4.3.4/§8）：/admin/try 需要会话。
+        admin_session(client)
+        response = client.post("/admin/try", json={
+            "tree_id": "main", "text": "你好",
+            "request_facts": {"has_tool_history": False}})
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["draft"] is False
@@ -345,19 +241,31 @@ def test_try_through_app_composition_routes_graph(tmp_path):
     assert body["answers"]["q"]["ranking"] == ["easy", "strong"]
 
 
-def test_try_through_app_composition_target_without_backend_is_503(tmp_path):
+def test_admin_try_is_a_non_executing_dry_run(tmp_path):
+    """v7：``/admin/try`` 是内核 dry-run，不执行模型、也不查询执行熔断。
+
+    执行熔断只属于外围数据面（``app.state.breaker``，键带图作用域）；内核 Core
+    不持有熔断（架构守卫钉住）。因此即使外围数据面熔断已打开，``/admin/try``
+    仍正常返回内核试算结果——熔断对执行的影响在 ``/v1`` 数据面（其覆盖在
+    test_v1 / test_peripheral_data_plane 的有界重决策用例）。
+    """
     handler = TryHandler()
     app = composed_try_app(tmp_path, handler)
-    # /admin/try 是 Auto 图路径：熔断键必须带 try 快照的图作用域。
+    # 熔断器挂在Peripheral数据面，内核不持有；键必须带图作用域。
+    assert hasattr(app.state, "breaker")
+    assert not hasattr(kernel_state(app), "breaker")
     key = runtime_model_key(tree_scope("main"), "qwen3-8b")
-    for _ in range(kernel_state(app).breaker.threshold):
-        kernel_state(app).breaker.failure(key)
-    assert kernel_state(app).breaker.is_open("qwen3-8b") is False
-    with TestClient(app) as client:
-        response = client.post("/admin/try", json={"tree_id": "main", "text": "你好"})
-    assert response.status_code == 503, response.text
-    assert response.json()["detail"] == "target 'safe' has no available backend"
-    assert handler.jev_paths == ["/v1/systemone"]
+    assert key != runtime_model_key("", "qwen3-8b")
+    for _ in range(app.state.breaker.threshold):
+        app.state.breaker.failure(key)
+    assert app.state.breaker.is_open(key)
+    client = TestClient(app)
+    admin_session(client)
+    response = client.post("/admin/try", json={
+            "tree_id": "main", "text": "你好",
+            "request_facts": {"has_tool_history": False}})
+    # dry-run 不执行：数据面熔断打开也不影响试算结果。
+    assert response.status_code == 200, response.text
 
 
 # ---------------------------------------------------------------------------
@@ -776,7 +684,7 @@ def test_refused_stale_admin_leaves_a_v6_database_untouched(tmp_path):
 
 
 def test_authorized_force_reset_still_migrates_a_v6_database(tmp_path):
-    """Important 1 正向对照：显式授权后 v6→v7 照常完成并重置旧默认口令。"""
+    """Important 1 正向对照：显式授权后 v6→v8 照常完成并重置旧默认口令。"""
     db_path = _build_v6_with_stale_admin(
         tmp_path, DEFAULT_ADMIN_PASSWORD, name="v6-reset.db")
     settings = test_settings(
@@ -787,14 +695,14 @@ def test_authorized_force_reset_still_migrates_a_v6_database(tmp_path):
     conn = sqlite3.connect(db_path)
     try:
         assert conn.execute(
-            "SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 7
+            "SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 8
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         assert not ({"request_logs", "graph_snapshots",
                      "request_snapshots"} & tables)
-        columns = {row[1] for row in conn.execute(
-            "PRAGMA table_info(jev_services)")}
-        assert "api_key" not in columns
+        # v8：JEV 目录与持久 breaker 整表退役（不再保留无 api_key 的中间态）。
+        assert "jev_services" not in tables
+        assert "breaker" not in tables
         # Residual 1b：preflight 不能写（迁移前只读），迁移后的可写连接负责把
         # 重置后的 clean 结论落进 settings 缓存。
         cached = conn.execute(

@@ -8,9 +8,9 @@ from router.routing.runtime import RUNTIME_FIELDS, runtime_to_dict
 from router.routing.tree import RoutingTree, tree_from_dict, tree_revision_of
 
 KIND = "sr-routing-graph"
-VERSION = 4
+VERSION = 7
 FIELDS = {
-    "kind", "version", "name", "departments", "enabled", "default",
+    "kind", "version", "name", "description", "root_token_id", "enabled", "default",
     "timezone", "sticky", "root", "canvas", *RUNTIME_FIELDS,
 }
 
@@ -20,7 +20,8 @@ def graph_document(tree: RoutingTree) -> dict:
         "kind": KIND,
         "version": VERSION,
         "name": tree.name,
-        "departments": list(tree.departments),
+        "description": tree.description,
+        "root_token_id": tree.root_token_id,
         "enabled": tree.enabled,
         "default": tree.default,
         "timezone": tree.timezone,
@@ -50,8 +51,9 @@ def parse_graph_document(content: bytes, *, tree_id: str,
     if not isinstance(raw, dict):
         raise ValueError("graph document must be an object")
     if raw.get("kind") != KIND or isinstance(raw.get("version"), bool) or raw.get("version") != VERSION:
-        raise ValueError("only sr-routing-graph v4 is accepted")
-    missing = sorted(FIELDS - set(raw) - {"canvas", *RUNTIME_FIELDS})
+        raise ValueError("only sr-routing-graph v7 is accepted")
+    # description 是后加的可选展示元数据：旧文档缺失时按 "" 读入，其余字段仍严格必填。
+    missing = sorted(FIELDS - set(raw) - {"canvas", "description", *RUNTIME_FIELDS})
     if missing:
         raise ValueError(f"missing graph document fields: {', '.join(missing)}")
     runtime_fields = set(raw) & RUNTIME_FIELDS
@@ -63,9 +65,10 @@ def parse_graph_document(content: bytes, *, tree_id: str,
     payload = {
         "id": tree_id,
         "name": raw["name"],
+        "description": raw.get("description", ""),
         "enabled": raw["enabled"],
         "default": raw["default"],
-        "departments": raw["departments"],
+        "root_token_id": raw["root_token_id"],
         "timezone": raw["timezone"],
         "sticky": raw["sticky"],
         "root": raw["root"],

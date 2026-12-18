@@ -1,0 +1,547 @@
+{
+  "kind": "sr-routing-graph",
+  "version": 5,
+  "name": "案例 · 默认全链路",
+  "enabled": true,
+  "default": true,
+  "timezone": "Asia/Shanghai",
+  "sticky": {
+    "enabled": true,
+    "ttl_seconds": 1800
+  },
+  "root": {
+    "id": "root",
+    "type": "graph",
+    "nodes": [
+      {
+        "id": "start",
+        "type": "start",
+        "title": "开始"
+      },
+      {
+        "id": "c-night",
+        "type": "condition",
+        "source": "periods",
+        "periods": [
+          "夜间"
+        ],
+        "title": "条件 · 夜间"
+      },
+      {
+        "id": "c-power",
+        "type": "condition",
+        "source": "text",
+        "contains_any": [
+          "国网",
+          "变电站",
+          "电网",
+          "抢修",
+          "线路",
+          "配网"
+        ],
+        "title": "条件 · 国网业务"
+      },
+      {
+        "id": "q-domain",
+        "type": "question",
+        "question_type": "choice",
+        "instructions": "判断这条用户请求所属的领域，只需要选一个最贴近的领域。",
+        "options": [
+          {
+            "key": "general",
+            "label": "通用",
+            "capability": "通用对话：日常闲聊、写作、翻译、代码、常识问答。"
+          },
+          {
+            "key": "power",
+            "label": "国网电力",
+            "capability": "国家电网业务：调度、营销、安规、设备缺陷、抢修、电价电费、计量采集、继电保护。"
+          },
+          {
+            "key": "engineering",
+            "label": "工程建设",
+            "capability": "土建施工、电缆铺设、施工方案、验收监理、工程造价。"
+          },
+          {
+            "key": "weather",
+            "label": "气象",
+            "capability": "天气、气候、气象预警、防汛防台、降水降雪、空气质量。"
+          }
+        ],
+        "title": "问题 · 领域判定"
+      },
+      {
+        "id": "q-complexity",
+        "type": "question",
+        "question_type": "score",
+        "instructions": "给这条用户请求的推理复杂度打分：0 表示一问一答即可，1 表示需要多步推理与长文组织。",
+        "criteria": [
+          0.3,
+          0.6
+        ],
+        "title": "问题 · 复杂度评分"
+      },
+      {
+        "id": "q-urgent",
+        "type": "question",
+        "question_type": "noul",
+        "instructions": "这条用户请求是否紧急，需要立即处置？",
+        "title": "问题 · 是否紧急"
+      },
+      {
+        "id": "q-detail",
+        "type": "question",
+        "question_type": "score",
+        "instructions": "这条国网业务请求需要多深的分析？0 表示简单查询，1 表示需要多步推理与方案设计。",
+        "criteria": [
+          0.3,
+          0.6
+        ],
+        "title": "问题 · 国网问题深度（第二波）"
+      },
+      {
+        "id": "g-and-power",
+        "type": "logic",
+        "operator": "and",
+        "title": "与门 · 国网关键词且领域=电力"
+      },
+      {
+        "id": "g-and-mid",
+        "type": "logic",
+        "operator": "and",
+        "title": "与门 · 中等复杂度"
+      },
+      {
+        "id": "t-power-detail",
+        "type": "target",
+        "models": [
+          {
+            "model": "deepseek-v4.1-flash"
+          }
+        ],
+        "priority": 120,
+        "title": "deepseek-v4.1-flash"
+      },
+      {
+        "id": "t-night",
+        "type": "target",
+        "models": [
+          {
+            "model": "qwen3.8-27b"
+          }
+        ],
+        "priority": 80,
+        "title": "qwen3.8-27b"
+      },
+      {
+        "id": "g-power-detail",
+        "type": "logic",
+        "operator": "and",
+        "title": "与门 · 国网深度且国网关键词"
+      },
+      {
+        "id": "g-urgent",
+        "type": "logic",
+        "operator": "and",
+        "title": "与门 · 紧急且非国网关键词"
+      }
+    ],
+    "edges": [
+      {
+        "id": "e-start-domain",
+        "source": "start",
+        "source_port": "out",
+        "target": "q-domain",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-start-complexity",
+        "source": "start",
+        "source_port": "out",
+        "target": "q-complexity",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-start-urgent",
+        "source": "start",
+        "source_port": "out",
+        "target": "q-urgent",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-domain-detail",
+        "source": "q-domain",
+        "source_port": "selected.power",
+        "target": "q-detail",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-domain-power",
+        "source": "q-domain",
+        "source_port": "selected.power",
+        "target": "g-and-power",
+        "target_port": "in_2",
+        "condition": null
+      },
+      {
+        "id": "e-power-kw",
+        "source": "c-power",
+        "source_port": "out",
+        "target": "g-and-power",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-complexity-mid-gt",
+        "source": "q-complexity",
+        "source_port": "value",
+        "target": "g-and-mid",
+        "target_port": "in_1",
+        "condition": {
+          "op": "gt",
+          "value": 0.3
+        }
+      },
+      {
+        "id": "e-complexity-mid-lt",
+        "source": "q-complexity",
+        "source_port": "value",
+        "target": "g-and-mid",
+        "target_port": "in_2",
+        "condition": {
+          "op": "lt",
+          "value": 0.6
+        }
+      },
+      {
+        "id": "e-detail-kw",
+        "source": "q-detail",
+        "source_port": "value",
+        "target": "g-power-detail",
+        "target_port": "in_1",
+        "condition": {
+          "op": "gte",
+          "value": 0.6
+        }
+      },
+      {
+        "id": "e-power-kw-detail",
+        "source": "c-power",
+        "source_port": "out",
+        "target": "g-power-detail",
+        "target_port": "in_2",
+        "condition": null
+      },
+      {
+        "id": "e-power-detail-target",
+        "source": "g-power-detail",
+        "source_port": "out",
+        "target": "t-power-detail",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-urgent-yes",
+        "source": "q-urgent",
+        "source_port": "yes",
+        "target": "g-urgent",
+        "target_port": "in_1",
+        "condition": {
+          "op": "gte",
+          "value": 0.5
+        }
+      },
+      {
+        "id": "e-urgent-nonpower",
+        "source": "c-power",
+        "source_port": "out",
+        "target": "g-urgent",
+        "target_port": "in_2",
+        "condition": {
+          "op": "is",
+          "value": false
+        }
+      },
+      {
+        "id": "e-auto-start-c-night",
+        "source": "start",
+        "source_port": "out",
+        "target": "c-night",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-auto-start-c-power",
+        "source": "start",
+        "source_port": "out",
+        "target": "c-power",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-g-and-power-out-t-power-detail-in_2",
+        "source": "g-and-power",
+        "source_port": "out",
+        "target": "t-power-detail",
+        "target_port": "in_2",
+        "condition": null
+      },
+      {
+        "id": "e-q-complexity-value-t-power-detail-in_3",
+        "source": "q-complexity",
+        "source_port": "value",
+        "target": "t-power-detail",
+        "target_port": "in_3",
+        "condition": {
+          "op": "gt",
+          "value": 0.6
+        }
+      },
+      {
+        "id": "e-g-urgent-out-t-power-detail-in_4",
+        "source": "g-urgent",
+        "source_port": "out",
+        "target": "t-power-detail",
+        "target_port": "in_4",
+        "condition": null
+      },
+      {
+        "id": "e-g-and-mid-out-t-night-in_2",
+        "source": "g-and-mid",
+        "source_port": "out",
+        "target": "t-night",
+        "target_port": "in_2",
+        "condition": null
+      },
+      {
+        "id": "e-night-target",
+        "source": "c-night",
+        "source_port": "out",
+        "target": "t-night",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-domain-general-night",
+        "source": "q-domain",
+        "source_port": "selected.general",
+        "target": "t-night",
+        "target_port": "in_3",
+        "condition": null
+      },
+      {
+        "id": "e-domain-engineering-night",
+        "source": "q-domain",
+        "source_port": "selected.engineering",
+        "target": "t-night",
+        "target_port": "in_4",
+        "condition": null
+      },
+      {
+        "id": "e-domain-weather-night",
+        "source": "q-domain",
+        "source_port": "selected.weather",
+        "target": "t-night",
+        "target_port": "in_5",
+        "condition": null
+      },
+      {
+        "id": "e-urgent-no-night",
+        "source": "q-urgent",
+        "source_port": "no",
+        "target": "t-night",
+        "target_port": "in_6",
+        "condition": {
+          "op": "gte",
+          "value": 0.5
+        }
+      },
+      {
+        "id": "e-detail-shallow-night",
+        "source": "q-detail",
+        "source_port": "value",
+        "target": "t-night",
+        "target_port": "in_7",
+        "condition": {
+          "op": "lt",
+          "value": 0.6
+        }
+      },
+      {
+        "id": "e-complexity-low-night",
+        "source": "q-complexity",
+        "source_port": "value",
+        "target": "t-night",
+        "target_port": "in_8",
+        "condition": {
+          "op": "lt",
+          "value": 0.3
+        }
+      }
+    ],
+    "error_fallback": "t-night"
+  },
+  "canvas": {
+    "start": {
+      "x": 40.0,
+      "y": 420.0
+    },
+    "c-night": {
+      "x": 414.09420882075716,
+      "y": 117.00479990189226
+    },
+    "c-power": {
+      "x": 465.61472495340075,
+      "y": 923.8155127986837
+    },
+    "q-domain": {
+      "x": 499.5827906610013,
+      "y": 333.87988507773764
+    },
+    "q-complexity": {
+      "x": 510.81341983447106,
+      "y": 570.9307917078605
+    },
+    "q-urgent": {
+      "x": 514.4312468940839,
+      "y": 711.3247203064499
+    },
+    "q-detail": {
+      "x": 791.0023166670962,
+      "y": 227.32876952658245
+    },
+    "g-and-power": {
+      "x": 1040.0,
+      "y": 360.0
+    },
+    "g-and-mid": {
+      "x": 1040.0,
+      "y": 540.0
+    },
+    "t-power-detail": {
+      "x": 1667.7688033642282,
+      "y": 231.87112675781108
+    },
+    "t-night": {
+      "x": 1711.24432083137,
+      "y": 592.1439334891962
+    },
+    "g-power-detail": {
+      "x": 1040.0,
+      "y": 700.0
+    },
+    "g-urgent": {
+      "x": 1040.0,
+      "y": 780.0
+    }
+  },
+  "backends": {
+    "providers": [
+      {
+        "name": "gateway",
+        "base_url": "http://sandlake-token-factory.sandlake.svc.cluster.local:8881/v1",
+        "key_env": "",
+        "reasoning_format": "openai"
+      }
+    ],
+    "models": [
+      {
+        "id": "qwen3.8-27b",
+        "upstream": "qwen3.8-27b",
+        "provider": "gateway",
+        "profile": {
+          "domains": [],
+          "tier": "large",
+          "capability": "通用对话模型：适合日常问答、写作、总结、翻译与代码。",
+          "reasoning": {
+            "efforts": {
+              "low": "low",
+              "medium": "medium",
+              "high": "high"
+            },
+            "format": "openai",
+            "default": "low"
+          }
+        }
+      },
+      {
+        "id": "deepseek-v4.1-flash",
+        "upstream": "deepseek-v4.1-flash",
+        "provider": "gateway",
+        "profile": {
+          "domains": [],
+          "tier": "large",
+          "capability": "增强推理模型：承接国网业务、深度推理与高复杂度请求。",
+          "reasoning": {
+            "efforts": {
+              "low": "low",
+              "medium": "medium",
+              "high": "high"
+            },
+            "format": "openai",
+            "default": "medium"
+          }
+        }
+      },
+      {
+        "id": "qwen-image-3.0",
+        "upstream": "qwen-image-3.0",
+        "provider": "gateway",
+        "profile": {
+          "domains": [],
+          "tier": "image",
+          "capability": "文生图模型：根据文字描述生成图片。"
+        }
+      }
+    ]
+  },
+  "jev": {
+    "id": "demo-jev",
+    "base_url": "http://sandlake-token-factory.sandlake.svc.cluster.local:8881",
+    "model": "d1-2b",
+    "key_env": "",
+    "timeout_seconds": 10.0,
+    "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
+  },
+  "jev_window": {
+    "input_tokens": 2048,
+    "context_tokens": 8192
+  },
+  "time_periods": [
+    {
+      "name": "夜间",
+      "days": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "start": "22:00",
+      "end": "06:00"
+    },
+    {
+      "name": "白天",
+      "days": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "start": "09:00",
+      "end": "18:00"
+    }
+  ],
+  "token_ids": [
+    5
+  ]
+}

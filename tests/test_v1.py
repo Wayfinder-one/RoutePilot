@@ -2,25 +2,29 @@
 
 覆盖 M1 验收矩阵（spec §7.2）：selected 直连、数值 AND、两波追问、统一兜底模型、
 决策失败（缺答案 key / 非法概率 / timeout）、同波合并一次调用、粘性二次请求
-仍然执行被激活的问题再 preferred 调度、移动节点不改变 revision、首选 target 熔断
-返回 503 且不调用次优上游、流式/非流式/取消的 lease 释放、SQLite waves 与内存
-answers 的边界，以及 `x-sr-selection` 取值集合。
+仍然执行被激活的问题再 preferred 调度、移动节点不改变 revision、首选 target
+被 Console 执行熔断排除后返回 503 且不调用次优上游、流式/非流式/取消的 lease
+释放、SQLite waves 与内存 answers 的边界，以及 `x-sr-selection` 取值集合。
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import copy
 import json
+import time
 from dataclasses import replace
+from pathlib import Path
 from urllib.parse import quote
 
 import httpx
 import pytest
 
 from router.api.request_presenter import present_record
-from router.api.routes_v1 import decode_department
+from router.api.routes_decision import decode_token_id, decode_token_name
 from router.decision_events import replay_payload, summary_payload
-from router.jev.config import DEFAULT_INSTRUCTIONS, DEFAULT_STATE_TEMPLATE, JevSettings
+from router.jev.config import DEFAULT_STATE_TEMPLATE, JevSettings
+from router.jev.window import apply_window
 from router.routing.conditions import TimePeriod
 from router.routing.graph.compiled import compile_graph
 from router.routing.graph.evaluator import GraphEvaluator
@@ -29,12 +33,17 @@ from router.routing.scheduler import LoadBalancer
 from router.routing.scheduling import ModelScheduler
 from router.routing.service import RoutingService
 from router.routing.snapshot import assemble_snapshot_set, build_snapshot
-from router.store.db import connect, migrate
 from router.upstream.breaker import CircuitBreaker
 from router.upstream.catalog import Backend
 from router.upstream.runtime_keys import runtime_model_key, tree_scope
+from router.store.db import connect
+from tests.decision_fixtures import decision_payload
 from tests.routing_fixtures import (
+    DEFAULT_PROVIDER_BASE_URL,
+    core_app_for,
+    default_graph_dir,
     deliver_decision_events,
+    install_graph,
     kernel_state,
     recording_core_app,
     seed_execution_catalog,
@@ -46,27 +55,25 @@ from tests.routing_fixtures import (
 
 JEV_SETTINGS = JevSettings(
     "http://jev.test", "NeoHorse-Jev-4B", "secret", 5,
-    DEFAULT_INSTRUCTIONS, DEFAULT_STATE_TEMPLATE,
+    DEFAULT_STATE_TEMPLATE,
 )
 SELECTION_VALUES = {"target", "sticky", "otherwise", "error_fallback"}
-MODELS = ("fast", "strong", "power", "strong-a", "strong-b", "safe")
+MODELS = ("fast", "strong", "power", "strong-a", "safe")
 CAPABILITIES = {model: f"{model} 能力" for model in MODELS}
 #: ``make_app`` 默认图 tree.id = "main"；Auto 调度的作用域必须与之一致。
 MAIN_SCOPE = tree_scope("main")
 
 
 class RecordingBalancer(LoadBalancer):
-    """记录 acquire 的 preferred，其余调度语义复用真实 LoadBalancer。"""
-
-    def __init__(self, breaker=None):
-        super().__init__(breaker)
+    def __init__(self):
+        super().__init__()
         self.calls = []
 
-    def acquire(self, models, *, preferred=None, dry_run=False, scope=''):
-        self.calls.append({"models": list(models), "preferred": preferred,
-                           "dry_run": dry_run, "scope": scope})
-        return super().acquire(
-            models, preferred=preferred, dry_run=dry_run, scope=scope)
+    def acquire(self, models, *, dry_run=False, scope=''):
+        self.calls.append({
+            "models": list(models), "dry_run": dry_run, "scope": scope,
+        })
+        return super().acquire(models, dry_run=dry_run, scope=scope)
 
 
 class BlockingTransport(httpx.AsyncBaseTransport):
@@ -79,6 +86,22 @@ class BlockingTransport(httpx.AsyncBaseTransport):
         self.started.set()
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
+
+
+class DecisionDtoRecorder(httpx.AsyncBaseTransport):
+    """记录 Console → Core 的真实决策 DTO，再把请求交给进程内内核 ASGI app。"""
+
+    def __init__(self, kernel, decisions):
+        self.decisions = decisions
+        self._inner = core_app_for(app=kernel)
+
+    async def handle_async_request(self, request):
+        if request.url.path == "/internal/v1/route-decision":
+            self.decisions.append(json.loads(request.content))
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self):
+        await self._inner.aclose()
 
 
 # ── graph fixtures ──────────────────────────────────────────────────────
@@ -115,7 +138,7 @@ def switch_graph():
                  {"key": "strong", "label": "增强模型", "capability": "复杂请求"},
              ]},
             _target("fast-target", 1, ("fast",)),
-            _target("strong-target", 2, ("strong-a", "strong-b")),
+            _target("strong-target", 2, ("strong-a",)),
             _target("safe", 3, ("safe",)),
         ],
         [
@@ -156,6 +179,7 @@ def period_condition_graph():
         ],
         [
             _edge("e-start-direct", "start", "out", "direct", "in_1"),
+            _edge("e-start-cond-peak", "start", "out", "cond-peak", "in_1"),
             _edge("e-cond-direct", "cond-peak", "out", "direct", "in_2"),
         ],
         error="direct",
@@ -182,7 +206,7 @@ def two_question_graph():
              "instructions": "是否需要电力业务知识？"},
             {"id": "and-power", "type": "logic", "operator": "and"},
             _target("power-target", 4, ("power",)),
-            _target("strong-target", 2, ("strong-a", "strong-b")),
+            _target("strong-target", 2, ("strong-a",)),
             _target("fast-target", 2, ("fast",)),
             _target("safe", 1, ("safe",)),
         ],
@@ -213,7 +237,7 @@ def two_wave_graph():
              ]},
             {"id": "q-clarify", "type": "question", "question_type": "noul",
              "instructions": "是否需要更深入处理？"},
-            _target("strong-target", 1, ("strong-a", "strong-b")),
+            _target("strong-target", 1, ("strong-a",)),
             _target("fast-target", 2, ("fast",)),
             _target("safe", 3, ("safe",)),
         ],
@@ -258,7 +282,7 @@ def priority_graph():
 
 
 def make_app(tmp_path, handler, *, root=None, active=True, sticky=None, transport=None,
-             time_periods=None):
+             time_periods=None, settings=None, core_transport_factory=None):
     """Peripheral app + in-process kernel running the real routing service.
 
     The kernel owns the route set and executes the decision; the peripheral only
@@ -268,25 +292,27 @@ def make_app(tmp_path, handler, *, root=None, active=True, sticky=None, transpor
     covered by the kernel tests.  ``app.test_kernel`` / ``app.test_sink`` expose
     the kernel state and the captured decisions.
     """
-    settings = test_settings(tmp_path)
-    conn = connect(settings.db_path)
-    migrate(conn)
-    # 外围执行目录：Auto 执行按内核决策的逻辑模型解析 Provider Key 与上游 URL。
-    seed_execution_catalog(
-        conn, key="peripheral-secret",
-        models=[(model, model, "{}") for model in MODELS])
-    conn.close()
+    settings = settings if settings is not None else test_settings(tmp_path)
+    # 外围执行目录只剩全局 JSON（core.json providers 段）：测试画布运行配置
+    # 声明的 provider ``local`` 与该段一致；Key 由环境变量注入（本文件不断言）。
+    config_path = tmp_path / "core.json"
+    config_path.write_text(json.dumps({"providers": [{
+        "name": "local", "base_url": DEFAULT_PROVIDER_BASE_URL,
+        "key_env": "", "reasoning_format": "openai",
+    }]}), encoding="utf-8")
+    settings = replace(settings, config_path=str(config_path))
+    graph_dir = default_graph_dir(tmp_path)
 
     def kernel_only_handler(request):
         raise AssertionError(
             f"kernel made an external request: {request.method} {request.url}")
 
     kernel, sink = recording_core_app(
-        graph_dir=settings.graph_dir,
+        graph_dir=graph_dir,
         transport=(httpx.MockTransport(handler) if handler is not None
                    else httpx.MockTransport(kernel_only_handler)),
     )
-    kernel.state.balancer = RecordingBalancer(kernel.state.breaker)
+    kernel.state.balancer = RecordingBalancer()
     kernel.state.routing_service = RoutingService(
         GraphEvaluator(kernel.state.jev_client),
         ModelScheduler(kernel.state.affinity, kernel.state.balancer),
@@ -303,7 +329,7 @@ def make_app(tmp_path, handler, *, root=None, active=True, sticky=None, transpor
             "main",
             root=root or switch_graph(),
             sticky=sticky or {"enabled": False, "ttl_seconds": 1800},
-            enabled=True, default=True,
+            enabled=True, default=True, root_token_id=5,
         ))
         snapshot = build_snapshot(
             tree=tree, backends=backends,
@@ -311,15 +337,32 @@ def make_app(tmp_path, handler, *, root=None, active=True, sticky=None, transpor
             jev=JEV_SETTINGS, capabilities=CAPABILITIES,
             compiled=compile_graph(tree.root),
         )
-        kernel.state.snapshot_set = assemble_snapshot_set(
+        kernel.state.publisher.current = assemble_snapshot_set(
             [snapshot], fingerprint="test")
     else:
-        kernel.state.snapshot_set = assemble_snapshot_set(
+        kernel.state.publisher.current = assemble_snapshot_set(
             [], fingerprint="empty")
     if transport is None:
         transport = httpx.MockTransport(handler)
-    app = split_app(settings=settings, kernel=kernel, transport=transport)
+    # ``core_transport_factory`` 让用例在真实内核 ASGI 边界上观察 Console 发出的
+    # 决策 DTO（默认仍由 split_app 用同一个内核 app 构造传输层）。
+    app = split_app(
+        settings=settings, kernel=kernel, transport=transport, graph_dir=graph_dir,
+        core_transport=(core_transport_factory(kernel)
+                        if core_transport_factory is not None else None),
+        # 本文件的 handler 就是自己的假 token-factory：不要再包一层托管目录 mock。
+        wrap_token_factory=False)
     app.test_sink = sink
+    # 开源保留（spec §4.3.2）：公开 /v1 的执行目录是外围 SQLite。把画布运行配置
+    # 声明的 provider/base_url 与逻辑模型种进去，公开入口的
+    # sqlite_backend_for_decision 才能解析出 Backend（内部入口仍读 core.json）。
+    conn = connect(settings.db_path)
+    try:
+        seed_execution_catalog(
+            conn, base_url=DEFAULT_PROVIDER_BASE_URL,
+            models=[(model, model, "{}") for model in MODELS])
+    finally:
+        conn.close()
     return app
 
 
@@ -352,6 +395,8 @@ class Harness:
         self.jev_failure = jev_failure
         self.jev_requests = []
         self.upstream_models = []
+        #: 完整上游报文：验收「完整历史逐字段到达最终模型」用真实请求体。
+        self.upstream_bodies = []
 
     def __call__(self, request):
         if request.url.host == "jev.test":
@@ -359,7 +404,9 @@ class Harness:
             if self.jev_failure is not None:
                 raise self.jev_failure
             return httpx.Response(200, json={"answers": self.answers, "usage": {"input_tokens": 10}})
-        self.upstream_models.append(json.loads(request.content)["model"])
+        body = json.loads(request.content)
+        self.upstream_models.append(body["model"])
+        self.upstream_bodies.append(body)
         return upstream_ok(request)
 
 
@@ -464,7 +511,7 @@ def test_two_wave_clarify_calls_systemone_once_per_wave_and_logs_wave_count(tmp_
         assert response.headers["x-sr-selection"] == "target"
         # strong-target 有两个模型：选择是随机的，只断言落在该目标内。
         model = response.headers["x-sr-model"]
-        assert model in ("strong-a", "strong-b")
+        assert model == "strong-a"
         assert [list(request["questions"]) for request in har.jev_requests] == [
             ["q-cap"], ["q-clarify"],
         ]
@@ -556,7 +603,7 @@ def test_timeout_uses_error_fallback(tmp_path):
 # ── sticky / revision / circuit breaker ────────────────────────────────
 
 
-def test_sticky_second_request_reruns_question_then_prefers_model(tmp_path):
+def test_sticky_second_request_short_circuits_across_targets(tmp_path):
     async def scenario():
         har = Harness({"q": choice(fast=0.1, strong=0.9)})
         app = make_app(
@@ -566,14 +613,11 @@ def test_sticky_second_request_reruns_question_then_prefers_model(tmp_path):
         headers = {"x-sr-session-id": "session-1"}
         first = await post(app, headers=headers)
         assert first.status_code == 200
-        model = first.headers["x-sr-model"]
-        assert model in ("strong-a", "strong-b")
+        assert first.headers["x-sr-model"] == "strong-a"
         assert first.headers["x-sr-selection"] == "target"
-        assert kernel_state(app).balancer.calls[-1]["preferred"] is None
-        assert kernel_state(app).balancer.inflight(model, scope=MAIN_SCOPE) == 0
-        first_revision = kernel_state(app).snapshot_set.default_snapshot.tree_revision
+        assert kernel_state(app).balancer.inflight("strong-a", scope=MAIN_SCOPE) == 0
+        first_revision = kernel_state(app).publisher.current.default_snapshot.tree_revision
 
-        # 仅移动节点（canvas 属于纯布局字段）：behavior revision 不变。
         moved = copy.deepcopy(switch_graph())
         moved_canvas = {
             node["id"]: {"x": 40 + index * 100, "y": 60 + index * 80}
@@ -582,47 +626,56 @@ def test_sticky_second_request_reruns_question_then_prefers_model(tmp_path):
         moved_tree = tree_from_dict(tree_dict(
             "main", root=moved, canvas=moved_canvas,
             sticky={"enabled": True, "ttl_seconds": 1800},
-            enabled=True, default=True,
+            enabled=True, default=True, root_token_id=5,
         ))
         moved_snapshot = build_snapshot(
             tree=moved_tree,
-            backends=kernel_state(app).snapshot_set.default_snapshot.backends, time_periods=[],
-            jev=JEV_SETTINGS, capabilities=CAPABILITIES,
+            backends=kernel_state(app).publisher.current.default_snapshot.backends,
+            time_periods=[], jev=JEV_SETTINGS, capabilities=CAPABILITIES,
             compiled=compile_graph(moved_tree.root),
         )
         assert moved_snapshot.tree_revision == first_revision
-        kernel_state(app).snapshot_set = assemble_snapshot_set(
+        kernel_state(app).publisher.current = assemble_snapshot_set(
             [moved_snapshot], fingerprint="moved")
 
+        # 若重新跑图，这次应选 fast；真正会话粘性必须仍走 strong-a，且不再问 JEV。
+        har.answers = {"q": choice(fast=0.9, strong=0.1)}
         second = await post(app, headers=headers)
         assert second.status_code == 200
-        assert second.headers["x-sr-model"] == model
+        assert second.headers["x-sr-model"] == "strong-a"
         assert second.headers["x-sr-selection"] == "sticky"
-        # 第二次请求仍先执行被激活的问题，再做 preferred 调度。
-        assert [list(request["questions"]) for request in har.jev_requests] == [["q"], ["q"]]
-        assert kernel_state(app).balancer.calls[-1]["preferred"] == model
-        assert har.upstream_models == [model, model]
+        assert [list(request["questions"]) for request in har.jev_requests] == [["q"]]
+        assert har.upstream_models == ["strong-a", "strong-a"]
         record = recent(app)
         assert record["sticky_hit"] == 1
         assert record["selection_reason"] == "sticky"
-        assert record["answers"]["q"]["ranking"][0] == "strong"
+        assert record["target_id"] == "strong-target"
+        assert record["answers"] == {}
+        assert record["waves"] == 0
+        assert record["jev_model"] is None
+        assert record["fallback_reason"] is None
+        assert [event["event"] for event in record["trace"][-4:]] == [
+            "final", "sticky_hit", "schedule", "scheduled",
+        ]
+        assert record["trace"][-4]["kind"] == "sticky"
 
     asyncio.run(scenario())
 
-
-def test_preferred_target_circuit_open_returns_503_without_calling_next_upstream(tmp_path):
+def test_execution_breaker_excludes_target_without_calling_next_upstream(tmp_path):
     async def scenario():
         har = Harness({"q": choice(fast=0.1, strong=0.9)})
         app = make_app(tmp_path, har, root=priority_graph())
-        for _ in range(kernel_state(app).breaker.threshold):
-            kernel_state(app).breaker.failure(runtime_model_key(MAIN_SCOPE, "power"))
-        assert kernel_state(app).breaker.is_open(
-            runtime_model_key(MAIN_SCOPE, "power")) is True
-        assert kernel_state(app).breaker.is_open("power") is False
+        # 执行熔断只属于 Console：打开 power 的运行键后，Console 带排除集合重决策；
+        # 内核在最终 target 内没有其它候选，直接 503。
+        key = runtime_model_key(MAIN_SCOPE, "power")
+        for _ in range(app.state.breaker.threshold):
+            app.state.breaker.failure(key)
+        assert app.state.breaker.is_open(key) is True
+        assert app.state.breaker.is_open("power") is False
         response = await post(app)
         assert response.status_code == 503
         assert response.json()["error"]["message"] == "no_available_backend"
-        # p1 power-target 熔断后直接 503，不静默改选 p2 strong-target 上游。
+        # p1 power-target 被排除后直接 503，不静默改选 p2 strong-target 上游。
         assert har.upstream_models == []
         assert kernel_state(app).balancer.inflight("power", scope=MAIN_SCOPE) == 0
         assert kernel_state(app).balancer.inflight("strong-a", scope=MAIN_SCOPE) == 0
@@ -632,7 +685,7 @@ def test_preferred_target_circuit_open_returns_503_without_calling_next_upstream
         assert record["outcome_state"] == "routing_error"
         assert [item["event"] for item in event["trace"][-2:]] == [
             "schedule", "routing_error"]
-        assert event["trace"][-2]["unavailable"] == {"power": "breaker_open"}
+        assert event["trace"][-2]["unavailable"] == {"power": "breaker_excluded"}
         assert event["trace"][-1]["stage"] == "schedule"
         assert event["trace"][-1]["error_class"] == "no_available_backend"
         assert record["routing_ms"] > 0
@@ -672,7 +725,7 @@ def test_no_active_tree_is_rejected_before_any_replayable_event(tmp_path):
         assert response.json()["error"]["message"] == "no_active_tree"
         # 内核在选图之前拒绝：不产生可回放事件，外围内存日志保持为空（设计 §7.1）。
         assert app.test_sink.events == []
-        assert app.state.decision_logs.recent(20) == []
+        assert list((await app.state.decision_logs.snapshot()).events) == []
 
     asyncio.run(scenario())
 
@@ -689,7 +742,7 @@ def test_invalid_json_does_not_create_a_calculation_log(tmp_path):
             )
         assert response.status_code == 400
         assert app.test_sink.events == []
-        assert app.state.decision_logs.recent(20) == []
+        assert list((await app.state.decision_logs.snapshot()).events) == []
 
     asyncio.run(scenario())
 
@@ -719,10 +772,11 @@ def test_no_candidate_schedule_failure_preserves_fallback_target(tmp_path):
     async def scenario():
         har = Harness({"q": choice(fast=0.1, strong=0.9)})
         app = make_app(tmp_path, har, root=no_target_graph())
-        for _ in range(kernel_state(app).breaker.threshold):
-            kernel_state(app).breaker.failure(runtime_model_key(MAIN_SCOPE, "safe"))
+        # Console 的执行熔断打开 safe 的运行键；内核按排除集合重决策后没有候选。
+        for _ in range(app.state.breaker.threshold):
+            app.state.breaker.failure(runtime_model_key(MAIN_SCOPE, "safe"))
         # 熔断只作用于 Auto 图的运行键；裸键属于固定模型直连，必须保持关闭。
-        assert kernel_state(app).breaker.is_open("safe") is False
+        assert app.state.breaker.is_open("safe") is False
 
         response = await post(app)
 
@@ -774,7 +828,7 @@ def test_unknown_routing_failure_uses_a_safe_console_message(tmp_path):
 def test_missing_snapshot_creates_a_snapshot_stage_failure(tmp_path):
     async def scenario():
         app = make_app(tmp_path, lambda request: httpx.Response(500), root=direct_graph())
-        kernel_state(app).snapshot_set = None
+        kernel_state(app).publisher.current = None
         response = await post(app)
 
         assert response.status_code == 503
@@ -848,7 +902,7 @@ def test_no_active_tree_fails_before_any_http_call(tmp_path):
     asyncio.run(scenario())
 
 
-def test_stream_completion_releases_lease_and_records_usage(tmp_path):
+def test_stream_completion_relays_sse_without_execution_record(tmp_path):
     async def scenario():
         jev_calls = []
 
@@ -880,7 +934,7 @@ def test_stream_completion_releases_lease_and_records_usage(tmp_path):
     asyncio.run(scenario())
 
 
-def test_stream_upstream_error_closes_response_and_releases_lease_once(tmp_path):
+def test_stream_upstream_error_closes_response_once(tmp_path):
     """stream=true + 上游 5xx：JSON 502 返回、上游响应关闭一次、内核租约已释放。"""
     closes = []
 
@@ -987,12 +1041,19 @@ def test_stream_body_iterates_after_the_kernel_decision_returns(tmp_path):
                 elif message["type"] == "http.response.body" and message.get("body"):
                     first = message["body"]
                     break
-            # 第一个 SSE 分片已发出，第二个仍被上游 gate 挡住：内核决策租约早已
-            # 释放（决策与执行分离），上游响应由外围 relay 持有。
-            assert first == b"data: first\n\n"
+            # 正文首帧是决策元数据 chunk（design §10.3.2）：它不是上游内容，
+            # 因此先校验形状，再读第一个真正的上游分片。
+            assert first.startswith(b"data: ")
+            assert b'"system_fingerprint":"routepilot.v1.' in first
+            assert kernel_state(app).balancer.inflight("safe", scope=MAIN_SCOPE) == 0
+            # 第一个 SSE 分片随后原样到达，第二个仍被上游 gate 挡住：内核决策
+            # 租约早已释放（决策与执行分离），上游响应由外围 relay 持有。
+            relayed = await asyncio.wait_for(messages.get(), 2)
+            assert relayed["type"] == "http.response.body"
+            assert relayed["body"] == b"data: first\n\n"
             assert kernel_state(app).balancer.inflight("safe", scope=MAIN_SCOPE) == 0
             gate.set()
-            chunks = [first]
+            chunks = [relayed["body"]]
             while True:
                 message = await asyncio.wait_for(messages.get(), 2)
                 if message["type"] == "http.response.body":
@@ -1030,7 +1091,7 @@ def test_upstream_5xx_maps_to_502_and_releases_lease(tmp_path):
     asyncio.run(scenario())
 
 
-def test_cancellation_during_upstream_records_terminal_state_and_releases(tmp_path):
+def test_cancellation_during_upstream_keeps_the_decision_and_kernel_lease(tmp_path):
     async def scenario():
         transport = BlockingTransport()
         app = make_app(tmp_path, None, root=direct_graph(), transport=transport)
@@ -1078,25 +1139,14 @@ def test_stream_disconnect_does_not_count_as_upstream_failure(tmp_path):
         def success(self, model):
             self.successes.append(model)
 
-    class Outcome:
-        def finish(self, **kwargs):
-            self.kwargs = kwargs
-
     async def scenario():
         response = Response()
-        outcome = Outcome()
-        released = []
-        backend = Backend(url="", headers={}, upstream_name="safe")
         proxy = UpstreamProxy(client=None, breaker=Breaker())
         generator = proxy._relay(
-            response, model="safe", breaker_key="safe", outcome=outcome,
-            is_disconnected=None, backend=backend, upstream_started=0.0,
-            upstream_ms=1.0, release=lambda: released.append(True))
+            response, breaker_key="safe", is_disconnected=None)
         assert await generator.__anext__() == b"data: first\n\n"
         await generator.aclose()
         assert response.closed is True
-        assert released == [True]
-        assert outcome.kwargs["outcome_state"] == "client_disconnected"
         assert proxy.breaker.failures == []  # client disconnect is not an upstream fault
 
     asyncio.run(scenario())
@@ -1118,32 +1168,21 @@ def test_mid_stream_upstream_error_counts_in_breaker(tmp_path):
         async def aclose(self):
             self.closes += 1
 
-    class Outcome:
-        def finish(self, **kwargs):
-            self.kwargs = kwargs
-
     async def scenario():
         response = Response()
-        outcome = Outcome()
-        released = []
-        backend = Backend(url="", headers={}, upstream_name="safe")
         proxy = UpstreamProxy(client=None, breaker=CircuitBreaker(threshold=1))
         generator = proxy._relay(
-            response, model="safe", breaker_key="safe", outcome=outcome,
-            is_disconnected=None, backend=backend, upstream_started=0.0,
-            upstream_ms=1.0, release=lambda: released.append(True))
+            response, breaker_key="safe", is_disconnected=None)
         assert await generator.__anext__() == b"data: first\n\n"
         with pytest.raises(httpx.ReadError):
             await generator.__anext__()
         assert proxy.breaker.is_open("safe") is True
-        assert outcome.kwargs["outcome_state"] == "upstream_error"
         assert response.closes == 1
-        assert released == [True]
 
     asyncio.run(scenario())
 
 
-def test_stream_generator_closes_response_and_releases_lease_once(tmp_path):
+def test_stream_generator_closes_response_once(tmp_path):
     from router.upstream.proxy import UpstreamProxy
 
     class Response:
@@ -1163,25 +1202,14 @@ def test_stream_generator_closes_response_and_releases_lease_once(tmp_path):
         def failure(self, model):
             raise AssertionError("a clean stream must not trip the breaker")
 
-    class Outcome:
-        def finish(self, **kwargs):
-            self.kwargs = kwargs
-
     async def scenario():
         response = Response()
-        outcome = Outcome()
-        released = []
-        backend = Backend(url="", headers={}, upstream_name="safe")
         proxy = UpstreamProxy(client=None, breaker=Breaker())
         generator = proxy._relay(
-            response, model="safe", breaker_key="safe", outcome=outcome,
-            is_disconnected=None, backend=backend, upstream_started=0.0,
-            upstream_ms=1.0, release=lambda: released.append(True))
+            response, breaker_key="safe", is_disconnected=None)
         chunks = [chunk async for chunk in generator]
         assert chunks == [b"data: a\n\n", b"data: b\n\n"]
         assert response.closes == 1
-        assert released == [True]
-        assert outcome.kwargs["outcome_state"] == "completed"
 
     asyncio.run(scenario())
 
@@ -1218,296 +1246,483 @@ def test_real_request_produces_a_self_contained_decision_event(tmp_path):
         replay = replay_payload(event)
         assert replay["tree"]["root"]["type"] == "graph"
         assert replay["trace"] == event["trace"]
-        assert event["request"]["text"] == "请求"
+        assert event["request"]["analysis_input"] == "请求"
         assert "graph_snapshot_id" not in event
         assert "snapshot_revision" not in event["request"]
 
         # 内存日志接收口：投递后可回放，且回放与当前图无关。
         deliver_decision_events(app, app.test_sink)
-        assert app.state.decision_logs.get(event["id"]) is not None
-        assert app.state.decision_logs.recent(1)[0]["graph"] == event["graph"]
+        assert await app.state.decision_logs.get(event["id"]) is not None
+        assert (await app.state.decision_logs.snapshot()).events[0]["graph"] == event["graph"]
 
     asyncio.run(scenario())
 
 
-# ── standalone data plane: default graph + department header ───────────
+def test_only_the_latest_text_crosses_to_the_kernel_while_upstream_keeps_history(
+        tmp_path):
+    """边界对照：Console → Core 的 DTO 只有最新文本；最终上游仍收完整历史。
+
+    同一请求同时验证两侧：内核 DTO 逐键相等且没有 ``messages``，上游报文
+    ``messages`` 逐字段相等，决策事件只保留窗口后的 ``analysis_input``。
+    """
+    async def scenario():
+        har = Harness({"q": choice(fast=0.9, strong=0.1)})
+        decisions = []
+        app = make_app(
+            tmp_path, har, root=direct_graph(),
+            core_transport_factory=lambda kernel: DecisionDtoRecorder(kernel, decisions))
+
+        old_user = {"role": "user", "content": "旧对话不能进入内核日志"}
+        latest = "开头背景" + "中间不应完整落盘" * 300 + "结尾诉求"
+        messages = [old_user, {"role": "assistant", "content": "旧回答"},
+                    {"role": "user", "content": latest}]
+
+        response = await post(
+            app, {"model": "auto", "messages": messages, "stream": False})
+
+        assert response.status_code == 200, response.text
+        # 1. 内核 DTO：只有最新用户文本、requested_model 与完整严格事实对象。
+        assert decisions == [{
+            "text": latest, "requested_model": "auto",
+            "request_facts": {"has_tool_history": False},
+        }]
+        assert "messages" not in decisions[0]
+        # 2. 上游执行报文逐字段相等（模型名被改写，历史原样保留）。
+        assert har.upstream_bodies[-1] == {
+            "model": "safe", "messages": messages, "stream": False}
+        # 3. 决策事件只保存窗口后的分析输入。
+        window = apply_window(
+            latest, kernel_state(app).publisher.current.default_snapshot.jev_input_tokens)
+        assert window.truncated
+        event = last_event(app)
+        assert event["request"]["analysis_input"] == window.text
+        serialized = json.dumps(event, ensure_ascii=False)
+        assert old_user["content"] not in serialized
+        assert latest not in serialized
+
+    asyncio.run(scenario())
 
 
-def encode_department(value):
+#: S0231 的真实形状：系统提示 + 工具调用 + 工具结果 + 用户继续追问。
+#: 四种敏感标记故意分别落在工具名、参数、工具结果与系统提示里。
+S0231_MESSAGES = [
+    {"role": "system", "content": "You are PI-Desktop, a coding agent"},
+    {"role": "assistant", "content": None, "tool_calls": [
+        {"type": "function",
+         "function": {"name": "Read", "arguments": "{\"file_path\": \"iscpUtils.js\"}"}},
+    ]},
+    {"role": "tool", "content": "common/igw/iscpUtils.js fileBytes=BAh7"},
+    {"role": "user", "content": "继续当前任务\n---\n所以现在这个需求跑完了么"},
+]
+
+
+def test_s0231_tool_history_fact_crosses_without_tool_payloads(tmp_path):
+    """S0231：只把 ``has_tool_history=true`` 交给内核，上游仍收完整历史。
+
+    直接 target 图隔离提取：决策 DTO 逐键相等且只有事实布尔；最终上游报文
+    ``messages`` 逐字段相等（工具历史不被裁剪、也不新增 ``[TOOLS]`` 文本）；
+    序列化后的决策 DTO 不含任何工具名/参数/结果/系统提示片段。
+    """
+    async def scenario():
+        har = Harness({})
+        decisions = []
+        app = make_app(
+            tmp_path, har, root=direct_graph(),
+            core_transport_factory=lambda kernel: DecisionDtoRecorder(kernel, decisions))
+        messages = S0231_MESSAGES
+
+        response = await post(
+            app, {"model": "auto", "messages": messages, "stream": False})
+
+        assert response.status_code == 200, response.text
+        assert decisions == [{
+            "text": "继续当前任务\n---\n所以现在这个需求跑完了么",
+            "requested_model": "auto",
+            "request_facts": {"has_tool_history": True},
+        }]
+        # 上游执行报文保留完整工具历史：事实只跨决策边界，正文不裁剪。
+        assert har.upstream_bodies[-1]["messages"] == messages
+        serialized = json.dumps(decisions)
+        for forbidden in ("Read", "iscpUtils.js", "PI-Desktop", "fileBytes"):
+            assert forbidden not in serialized
+
+    asyncio.run(scenario())
+
+
+def test_breaker_redecision_reuses_the_same_request_facts(tmp_path):
+    """熔断重决策复用同一个事实 dict（只提取一次，不重扫消息体）。"""
+    async def scenario():
+        har = Harness({})
+        app = make_app(tmp_path, har, root=direct_graph())
+        seen = []
+        payloads = [
+            decision_payload(model="real-fast", logical_model="fast"),
+            decision_payload(model="real-strong", logical_model="strong"),
+        ]
+
+        async def decide(text, requested_model, *, request_facts,
+                         exclude_models=None, **kwargs):
+            seen.append((list(exclude_models or []), request_facts))
+            return payloads[len(seen) - 1]
+
+        app.state.core.decide = decide
+        key = runtime_model_key(MAIN_SCOPE, "real-fast")
+        for _ in range(app.state.breaker.threshold):
+            app.state.breaker.failure(key)
+
+        messages = [
+            {"role": "user", "content": "继续"},
+            {"role": "tool", "content": "工具结果不能离开外围"},
+            {"role": "user", "content": "继续当前任务"},
+        ]
+        response = await post(app, {"model": "auto", "messages": messages})
+
+        assert response.status_code == 200, response.text
+        assert [item[0] for item in seen] == [[], ["fast"]]
+        # 每次重决策都携带同一个事实 dict（身份相同），且从未把消息体发出去。
+        assert seen[0][1] == {"has_tool_history": True}
+        assert seen[0][1] is seen[1][1]
+
+    asyncio.run(scenario())
+
+
+# ── standalone data plane: default graph + trusted token header ────────
+
+
+def encode_token_name(value):
     return quote(value, safe='')
 
 
-def add_department_graph(app, *, department='财务部', tree_id='finance'):
-    """把带部门的启用图装配进 app 的路由集（默认图保持 main）。"""
-    base = kernel_state(app).snapshot_set.default_snapshot
-    tree = tree_from_dict(tree_dict(
-        tree_id, root=switch_graph(), departments=[department],
-        enabled=True, default=False,
-        sticky={'enabled': False, 'ttl_seconds': 1800},
-    ))
-    snapshot = build_snapshot(
-        tree=tree, backends=base.backends, time_periods=[],
-        jev=JEV_SETTINGS, capabilities=CAPABILITIES,
-        compiled=compile_graph(tree.root),
+# ── 数据面凭据与身份：X-RoutePilot-Authorization（design §3.2 / §3.4） ──
+#
+# token-factory auto 渠道把用户原 Authorization 写进专用头
+# ``X-RoutePilot-Authorization``，渠道自己的 Authorization 保持不变。Console
+# 内部入口**只**读这个头，绝不回退到渠道 Authorization。选图头
+# （``X-SR-Token-*``）在公开与内部两个入口都被拒绝：root 只能来自身份解析。
+
+ROOT_TOKEN_ID = 2
+CHILD_TOKEN_ID = 7
+ROOT_KEY_VALUE = "user-key-root-2"
+CHILD_KEY_VALUE = "user-key-child-7"
+ROOT_AUTHORIZATION = f"Bearer {ROOT_KEY_VALUE}"
+CHILD_AUTHORIZATION = f"Bearer {CHILD_KEY_VALUE}"
+UNBOUND_AUTHORIZATION = "Bearer user-key-unbound"
+CHANNEL_AUTHORIZATION = "Bearer channel-own-key"
+TRUSTED_CHAT_PATH = "/internal/v1/chat/completions"
+SELECTION_HEADERS = ("x-sr-token-id", "x-sr-parent-token-id", "x-sr-token-name")
+
+
+def _catalog_tokens():
+    """token-factory 目录：顶层 root(2) + 它的子 KEY(7)。"""
+    return [{
+        "id": ROOT_TOKEN_ID, "name": "routepilot-jev", "status": 1,
+        "expired_time": -1, "parent_id": 0, "token_type": 0,
+        "sub_tokens": [{
+            "id": CHILD_TOKEN_ID, "name": "child-key", "status": 1,
+            "expired_time": -1, "parent_id": ROOT_TOKEN_ID, "token_type": 4,
+        }],
+    }]
+
+
+class IdentityHarness(Harness):
+    """Harness + 假 token-factory（目录 + 按 ID 取 key）。"""
+
+    def __init__(self, answers, *, tokens=None, key_map=None):
+        super().__init__(answers)
+        self.tokens = _catalog_tokens() if tokens is None else tokens
+        self.key_map = ({ROOT_TOKEN_ID: ROOT_KEY_VALUE,
+                         CHILD_TOKEN_ID: CHILD_KEY_VALUE}
+                        if key_map is None else key_map)
+        self.catalog_requests = 0
+        self.key_requests = []
+
+    def __call__(self, request):
+        if request.url.host == "tf.test":
+            path = request.url.path
+            if path.rstrip("/").endswith("/api/v1/api-gateway/token"):
+                self.catalog_requests += 1
+                return httpx.Response(200, json={"data": {
+                    "items": self.tokens, "total": len(self.tokens)}})
+            if path.endswith("/key"):
+                token_id = int(path.split("/")[-2])
+                self.key_requests.append(token_id)
+                return httpx.Response(200, json={
+                    "data": {"key": self.key_map.get(token_id, "")}})
+            return httpx.Response(404, json={"message": "not found"})
+        return super().__call__(request)
+
+
+def identity_settings(tmp_path):
+    return test_settings(
+        tmp_path,
+        token_factory_base_url="http://tf.test",
+        token_factory_admin_token="admin-secret",
     )
-    kernel_state(app).snapshot_set = assemble_snapshot_set(
-        [base, snapshot], fingerprint='departments')
+
+
+def make_identity_app(tmp_path, handler, *, root=None):
+    """内部入口 app：真实组合根 + 假 token-factory + 两张已启用绑定图。
+
+    内核的 ``GET /trees`` 读的是图仓储，因此这里把主图（root 5）与 finance 图
+    （root 2）真实写入仓储并发布，身份解析才能看到「已启用且绑定 root」的集合。
+    """
+    app = make_app(tmp_path, handler, root=root,
+                   settings=identity_settings(tmp_path))
+    sticky = {"enabled": False, "ttl_seconds": 1800}
+    install_graph(app.test_kernel, tree_dict(
+        "main", root=(root or switch_graph()), enabled=True, default=True,
+        root_token_id=5, sticky=sticky))
+    install_graph(app.test_kernel, tree_dict(
+        "finance", root=switch_graph(), enabled=True, default=False,
+        root_token_id=ROOT_TOKEN_ID, sticky=sticky))
     return app
 
 
-def make_admin_chat_app(tmp_path, handler, *, root=None):
-    """真实组合根：``/admin/test/chat/completions`` 由 create_app 挂载。
-
-    管理端测试对话与 ``/v1`` 共用同一外围执行器：Auto 走内核决策、固定模型只查
-    外围 SQLite 目录（拆分后不再需要额外路由）。
-    """
-    return make_app(tmp_path, handler, root=root)
+async def post_internal(app, body=None, *, headers=None):
+    return await post(app, body, headers=dict(headers or {}),
+                      path=TRUSTED_CHAT_PATH)
 
 
-def test_public_v1_rejects_client_department_header(tmp_path):
+@pytest.mark.parametrize("header", SELECTION_HEADERS)
+def test_public_v1_rejects_client_selection_headers(tmp_path, header):
+    """公开 /v1 永远不接受客户端选图头。"""
     async def scenario():
         app = make_app(tmp_path, lambda request: httpx.Response(500),
                        root=direct_graph())
         response = await post(
-            app,
-            {'model': 'auto', 'messages': [{'role': 'user', 'content': '你好'}]},
-            headers={'x-sr-department': encode_department('财务部')},
+            app, payload(), headers={header: "2" if header != "x-sr-token-name" else "x"}
         )
-
         assert response.status_code == 400
-        assert response.json() == {'error': {'message': 'department_header_not_allowed'}}
+        assert response.json() == {'error': {'message': 'token_header_not_allowed'}}
 
     asyncio.run(scenario())
 
 
-def test_public_v1_rejects_empty_department_header_even_for_a_named_model(tmp_path):
+def test_public_v1_rejects_retired_department_header(tmp_path):
     async def scenario():
         app = make_app(tmp_path, lambda request: httpx.Response(500),
                        root=direct_graph())
         response = await post(
             app,
             {'model': 'fast', 'messages': [{'role': 'user', 'content': '你好'}]},
-            headers={'x-sr-department': ''},
+            headers={'x-sr-department': encode_token_name('财务部')},
         )
 
-        # 公开数据面不读取请求模型：只要出现 Header 就拒绝，与 model 无关。
+        # 部门不再是选图键：明确拒绝，绝不静默降级到默认图。
         assert response.status_code == 400
-        assert response.json() == {'error': {'message': 'department_header_not_allowed'}}
+        assert response.json() == {'error': {'message': 'department_removed'}}
 
     asyncio.run(scenario())
 
 
-def test_public_v1_uses_default_graph_and_emits_selection_headers(tmp_path):
+def test_public_chat_uses_explicit_sqlite_execution_adapter():
+    """公开 chat 入口显式走 SQLite 执行适配，且源码里不出现内部专用凭据头。
+
+    结构守卫（spec §6.3）：公开 ``chat_completions`` 的函数体绝不读
+    ``X-RoutePilot-Authorization``（那是可信内部入口的唯一凭据），而公开入口
+    的 Provider 解析必须显式调用 ``sqlite_backend_for_decision``。两条凭据通道
+    在源码层面就是分开的，没有任何隐式回退的入口。
+    """
+    source = Path("router/api/routes_v1.py").read_text()
+    tree = ast.parse(source)
+    public = next(
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "chat_completions"
+    )
+    public_source = ast.get_source_segment(source, public)
+    assert "X-RoutePilot-Authorization" not in public_source
+    assert "sqlite_backend_for_decision" in source
+
+
+def test_public_chat_upstream_gets_sqlite_provider_credential_only(tmp_path):
+    """公开请求同时带标准 Authorization 与伪造 X-RoutePilot-Authorization 时，
+    上游只能得到 SQLite/环境 Provider 凭据（spec §6.3/§8）。"""
     async def scenario():
-        har = Harness({'q': choice(fast=0.9, strong=0.1)})
-        app = make_app(tmp_path, har, root=switch_graph())
-        response = await post(
-            app, {'model': 'auto', 'messages': [{'role': 'user', 'content': '你好'}]})
-
-        assert response.status_code == 200, response.text
-        assert response.headers['x-sr-graph-selection'] == 'default'
-        assert response.headers['x-sr-tree-id'] == 'main'
-
-    asyncio.run(scenario())
-
-
-def test_public_v1_never_selects_a_department_graph(tmp_path):
-    async def scenario():
-        har = Harness({'q': choice(fast=0.9, strong=0.1)})
-        app = add_department_graph(make_app(tmp_path, har, root=switch_graph()))
-        response = await post(
-            app, {'model': 'auto', 'messages': [{'role': 'user', 'content': '你好'}]})
-
-        assert response.status_code == 200, response.text
-        assert response.headers['x-sr-graph-selection'] == 'default'
-        assert response.headers['x-sr-tree-id'] == 'main'
-        assert recent(app)['tree_id'] == 'main'
-
-    asyncio.run(scenario())
-
-
-def test_auto_stream_emits_default_graph_selection_headers(tmp_path):
-    async def scenario():
-        body = b'data: {"choices":[]}\n\ndata: [DONE]\n\n'
-
-        class Chunks(httpx.AsyncByteStream):
-            async def __aiter__(self):
-                yield body
+        seen = []
 
         def handler(request):
-            if request.url.host == 'jev.test':
-                raise AssertionError('direct target must skip JEV')
-            return httpx.Response(
-                200, headers={'content-type': 'text/event-stream'}, stream=Chunks())
+            seen.append(request.headers.get("authorization"))
+            return upstream_ok(request)
 
         app = make_app(tmp_path, handler, root=direct_graph())
-        response = await post(app, payload(stream=True))
-
-        assert response.status_code == 200
-        assert response.headers['x-sr-graph-selection'] == 'default'
-        assert response.headers['x-sr-tree-id'] == 'main'
+        # 用一把可识别的 SQLite Provider key 重种公开执行目录：上游若拿到它，
+        # 就证明凭据来自 SQLite 而不是任何入站头。
+        conn = connect(app.state.settings.db_path)
+        try:
+            seed_execution_catalog(
+                conn, base_url=DEFAULT_PROVIDER_BASE_URL,
+                key="sqlite-provider-key",
+                models=[(model, model, "{}") for model in MODELS])
+        finally:
+            conn.close()
+        response = await post(app, payload(), headers={
+            "Authorization": "Bearer caller-user-key",
+            "X-RoutePilot-Authorization": "Bearer forged-internal-key",
+        })
+        assert response.status_code == 200, response.text
+        # 到达上游的唯一凭据是 SQLite Provider key：调用方 Authorization 与被伪造
+        # 的内部头都被忽略，且两者都不出现在任何上游请求里。
+        assert seen == ["Bearer sqlite-provider-key"]
+        leaked = json.dumps(seen)
+        assert "caller-user-key" not in leaked
+        assert "forged-internal-key" not in leaked
 
     asyncio.run(scenario())
 
 
-def test_missing_default_graph_is_a_no_default_tree_failure(tmp_path):
+@pytest.mark.parametrize("header", SELECTION_HEADERS)
+def test_internal_entry_rejects_client_selection_headers(tmp_path, header):
+    """内部入口同样拒绝选图头：root 只能来自身份解析。"""
     async def scenario():
-        app = make_app(tmp_path, lambda request: httpx.Response(500),
-                       root=direct_graph())
-        kernel_state(app).snapshot_set = replace(
-            kernel_state(app).snapshot_set, default_tree_id=None)
-        response = await post(app)
-
-        assert response.status_code == 503
-        assert response.json() == {'error': {'message': 'no_default_tree'}}
-        # 选图前失败：内核不产生可回放事件。
-        assert app.test_sink.events == []
-
-    asyncio.run(scenario())
-
-
-def test_admin_test_chat_accepts_encoded_department_header(tmp_path):
-    async def scenario():
-        har = Harness({'q': choice(fast=0.9, strong=0.1)})
-        app = add_department_graph(make_admin_chat_app(tmp_path, har))
-        response = await post(
+        app = make_identity_app(tmp_path, IdentityHarness({}))
+        response = await post_internal(
             app,
             {'model': 'auto', 'messages': [{'role': 'user', 'content': '你好'}]},
-            headers={'x-sr-department': encode_department('财务部')},
-            path='/admin/test/chat/completions',
+            headers={'x-routepilot-authorization': ROOT_AUTHORIZATION,
+                     header: "2" if header != "x-sr-token-name" else "x"},
+        )
+        assert response.status_code == 400
+        assert response.json() == {'error': {'message': 'token_header_not_allowed'}}
+
+    asyncio.run(scenario())
+
+
+def test_internal_entry_never_uses_the_channel_authorization(tmp_path):
+    """只有渠道自己的 Authorization 时不得回退：走默认图、零 token-factory 调用。"""
+    async def scenario():
+        har = IdentityHarness({'q': choice(fast=0.9, strong=0.1)})
+        app = make_identity_app(tmp_path, har)
+        response = await post_internal(
+            app,
+            {'model': 'auto', 'messages': [{'role': 'user', 'content': '你好'}]},
+            headers={'authorization': CHANNEL_AUTHORIZATION},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.headers['x-sr-tree-id'] == 'main'
+        assert har.catalog_requests == 0 and har.key_requests == []
+        assert last_event(app)['request']['token_id'] is None
+
+    asyncio.run(scenario())
+
+
+def test_internal_entry_resolves_a_main_key_to_the_bound_root_graph(tmp_path):
+    """自定义头里的主 KEY → root 2 → 选到 2 绑定的 finance 图。"""
+    async def scenario():
+        har = IdentityHarness({'q': choice(fast=0.9, strong=0.1)})
+        app = make_identity_app(tmp_path, har)
+        response = await post_internal(
+            app,
+            {'model': 'auto', 'messages': [{'role': 'user', 'content': '你好'}]},
+            headers={'x-routepilot-authorization': ROOT_AUTHORIZATION},
         )
 
         assert response.status_code == 200, response.text
         assert response.headers['x-sr-tree-id'] == 'finance'
-        assert response.headers['x-sr-graph-selection'] == 'department'
-        assert response.headers['x-sr-selection'] == 'target'
-        record = recent(app)
-        assert record['tree_id'] == 'finance'
+        assert response.headers['x-sr-graph-selection'] == 'token'
+        event = last_event(app)
+        assert event['request']['token_id'] == ROOT_TOKEN_ID
+        assert event['request']['token_name'] == 'routepilot-jev'
 
     asyncio.run(scenario())
 
 
-def test_admin_test_chat_rejects_malformed_department_header(tmp_path):
+def test_internal_entry_resolves_a_child_key_to_the_parent_root_graph(tmp_path):
+    """子 KEY(7) 命中 → root 取 parent_id=2 → 同一张 finance 图。"""
     async def scenario():
-        app = make_admin_chat_app(tmp_path, Harness({}))
-        body = {'model': 'auto', 'messages': [{'role': 'user', 'content': '你好'}]}
-        for raw in ('%zz', '%E4'):
-            response = await post(
-                app, body, headers={'x-sr-department': raw},
-                path='/admin/test/chat/completions')
-            assert response.status_code == 400
-            assert response.json() == {'error': {'message': 'invalid_department'}}
+        har = IdentityHarness({'q': choice(fast=0.9, strong=0.1)})
+        app = make_identity_app(tmp_path, har)
+        response = await post_internal(
+            app,
+            {'model': 'auto', 'messages': [{'role': 'user', 'content': '你好'}]},
+            headers={'x-routepilot-authorization': CHILD_AUTHORIZATION},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.headers['x-sr-tree-id'] == 'finance'
+        event = last_event(app)
+        assert event['request']['token_id'] == ROOT_TOKEN_ID
+        assert event['request']['token_name'] == 'routepilot-jev'
 
     asyncio.run(scenario())
 
 
-def test_kernel_breaker_scope_isolates_main_from_finance(tmp_path):
-    """内核调度熔断按图作用域隔离：main 的键不阻断 finance 图。
+def test_internal_entry_unbound_key_uses_the_default_graph(tmp_path):
+    async def scenario():
+        har = IdentityHarness({'q': choice(fast=0.9, strong=0.1)})
+        app = make_identity_app(tmp_path, har)
+        response = await post_internal(
+            app,
+            {'model': 'auto', 'messages': [{'role': 'user', 'content': '你好'}]},
+            headers={'x-routepilot-authorization': UNBOUND_AUTHORIZATION},
+        )
 
-    拆分后内核不再接收上游执行结果（无回写接口），因此这里直接构造调度熔断
-    状态来验证作用域隔离——这正是内核选路阶段的行为。
+        assert response.status_code == 200, response.text
+        assert response.headers['x-sr-tree-id'] == 'main'
+        assert last_event(app)['request']['token_id'] is None
+
+    asyncio.run(scenario())
+
+
+def test_execution_breaker_scope_isolates_main_from_finance(tmp_path):
+    """Console 的执行熔断按图作用域隔离：main 的键不阻断 finance 图。
+
+    执行熔断只属于外围；main 的键打开后 Console 只把该图选中的模型排除，
+    内核不共享任何熔断状态。
     """
     async def scenario():
-        app = make_admin_chat_app(
-            tmp_path, lambda request: httpx.Response(200, json={'choices': []}))
-        base = kernel_state(app).snapshot_set.default_snapshot
-        # 部门图与默认图使用同一直连结构、同一 safe 逻辑模型和同一运行目录。
-        tree = tree_from_dict(tree_dict(
-            'finance', root=direct_graph(), departments=['财务部'],
-            enabled=True, default=False))
-        finance = build_snapshot(
-            tree=tree, backends=base.backends,
-            time_periods=[], jev=JEV_SETTINGS, capabilities=CAPABILITIES,
-            compiled=compile_graph(tree.root))
-        kernel_state(app).snapshot_set = assemble_snapshot_set(
-            [base, finance], fingerprint='same-model')
+        har = IdentityHarness({})
+        app = make_identity_app(tmp_path, har)
+        # 默认图与 root 2 绑定的图使用同一 safe 逻辑模型与同一运行目录。
+        assert kernel_state(app).publisher.current.root_tree_ids == {
+            5: 'main', ROOT_TOKEN_ID: 'finance'}
 
         # 只打开 main 图的运行键：finance 图的同名模型不受影响。
         main_key = runtime_model_key(MAIN_SCOPE, 'safe')
-        for _ in range(kernel_state(app).breaker.threshold):
-            kernel_state(app).breaker.failure(main_key)
-        assert kernel_state(app).breaker.is_open(main_key) is True
+        for _ in range(app.state.breaker.threshold):
+            app.state.breaker.failure(main_key)
+        assert app.state.breaker.is_open(main_key) is True
         # 裸键属于固定模型直连，不能被 Auto 污染。
-        assert kernel_state(app).breaker.is_open('safe') is False
+        assert app.state.breaker.is_open('safe') is False
 
         default = await post(app, payload())
         assert default.status_code == 503
         assert default.json()['error']['message'] == 'no_available_backend'
-        # main 的熔断在调度阶段拒绝请求：没有任何上游执行。
+        # main 的模型被排除后内核没有候选：没有任何上游执行。
         assert kernel_state(app).balancer.inflight("safe", scope=MAIN_SCOPE) == 0
 
-        finance_response = await post(
+        finance_response = await post_internal(
             app, {**payload(), 'model': 'auto'},
-            headers={'x-sr-department': encode_department('财务部')},
-            path='/admin/test/chat/completions')
+            headers={'x-routepilot-authorization': ROOT_AUTHORIZATION})
         assert finance_response.status_code == 200, finance_response.text
         assert finance_response.headers['x-sr-tree-id'] == 'finance'
 
     asyncio.run(scenario())
 
 
-def test_fixed_model_direct_does_not_require_a_route_set(tmp_path):
-    async def scenario():
-        app = make_admin_chat_app(
-            tmp_path, lambda request: httpx.Response(200, json={'choices': []}),
-            root=direct_graph())
-        body = {'model': 'qwen3-8b', 'messages': [{'role': 'user', 'content': '直连'}]}
-        # 空路由集 / 未初始化路由集都不影响固定模型直连（它只查外围 SQLite 目录）。
-        for route_set in (assemble_snapshot_set([], fingerprint='empty'), None):
-            kernel_state(app).snapshot_set = route_set
-            response = await post(app, body, path='/admin/test/chat/completions')
-            assert response.status_code == 200, response.text
-            assert response.headers['x-sr-model'] == 'qwen3-8b'
-            assert response.headers['x-sr-selection'] == 'direct'
-            assert 'x-sr-graph-selection' not in response.headers
-            assert 'x-sr-tree-id' not in response.headers
-        # 固定模型直连不调用内核，也不产生决策事件。
-        assert app.test_sink.events == []
-        auto = await post(
-            app, {'model': 'auto', 'messages': [{'role': 'user', 'content': 'auto'}]},
-            path='/admin/test/chat/completions')
-        assert auto.status_code == 503
-        assert auto.json()['error']['message'] == 'no_valid_snapshot'
-
-    asyncio.run(scenario())
-
-
-def test_admin_fixed_model_department_header_is_ignored(tmp_path):
-    async def scenario():
-        app = add_department_graph(make_admin_chat_app(
-            tmp_path, lambda request: httpx.Response(200, json={'choices': []})))
-        response = await post(
-            app,
-            {'model': 'qwen3-8b', 'messages': [{'role': 'user', 'content': '直连'}]},
-            headers={'x-sr-department': encode_department('财务部')},
-            path='/admin/test/chat/completions',
-        )
-
-        # 固定模型直连是目录测试：可信 Header 允许出现，但不参与选图/响应头。
-        assert response.status_code == 200, response.text
-        assert response.headers['x-sr-selection'] == 'direct'
-        assert 'x-sr-graph-selection' not in response.headers
-        assert 'x-sr-tree-id' not in response.headers
-
-    asyncio.run(scenario())
-
-
-def test_decode_department_accepts_encoded_unicode():
-    from router.api.routes_v1 import decode_department
-
-    assert decode_department(None) == ''
-    assert decode_department('') == ''
-    assert decode_department(encode_department(' 财务部 ')) == '财务部'
-    # 先 strip 再查控制字符（brief 的实现顺序）：纯首尾换行/制表符等价于未声明。
-    assert decode_department('%0A') == ''
-    assert decode_department('%20%09%20') == ''
+def test_decode_token_id_accepts_positive_integers():
+    assert decode_token_id(None) is None
+    assert decode_token_id('') is None
+    assert decode_token_id('2') == 2
+    assert decode_token_id('42') == 42
+    assert decode_token_id('2147483647') == 2 ** 31 - 1
 
 
 @pytest.mark.parametrize('raw', [
-    '%', '%zz', '%E4', 'a' * 769, 'x' * 65, 'a%00b', '%7F', 'a%01b',
+    '+2', '-2', '2.0', '0', 'abc', '  ', '2a', '2147483648', '9' * 11,
 ])
-def test_decode_department_rejects_malformed_values(raw):
-    from router.api.routes_v1 import decode_department
+def test_decode_token_id_rejects_malformed_values(raw):
+    with pytest.raises(ValueError, match='invalid_token_id'):
+        decode_token_id(raw)
 
-    with pytest.raises(ValueError, match='invalid_department'):
-        decode_department(raw)
+
+def test_decode_token_name_is_display_only_and_never_raises():
+    assert decode_token_name(None) == ''
+    assert decode_token_name('') == ''
+    assert decode_token_name(encode_token_name(' 国网 ')) == '国网'
+    # 展示字段：非法编码/控制字符折叠为空，超长截断，绝不阻断请求。
+    assert decode_token_name('%zz') == ''
+    assert decode_token_name('%E4') == ''
+    assert decode_token_name('a%01b') == ''
+    assert len(decode_token_name('x' * 1000)) == 256

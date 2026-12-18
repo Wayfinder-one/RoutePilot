@@ -24,6 +24,14 @@ export function createSseParser(onPayload) {
     if (!data) return;
     if (data === '[DONE]') { terminal = true; return; }
     const payload = JSON.parse(data);
+    /* routepilot.v1. 决策元数据首帧（仅成功流注入，错误流绝不注入）：一帧空
+       choices 的 OpenAI chunk，system_fingerprint 以 routepilot.v1. 开头。它不是
+       内容增量、也不带 error、更不是终态；跳过它，onPayload 只收到真实增量帧，
+       聊天渲染不受影响（Task 6 交接）。 */
+    if (typeof payload.system_fingerprint === 'string' &&
+        payload.system_fingerprint.indexOf('routepilot.v1.') === 0) {
+      return;
+    }
     if (payload.error) {
       const error = new Error(payload.error.message || JSON.stringify(payload.error));
       error.payload = payload.error;

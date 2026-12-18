@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RoutePilot · 决策服务配置</title>
+<link rel="icon" href="data:">
+<link rel="stylesheet" href="shared.css">
+</head>
+<body data-page="jev">
+<div class="pagehead jev-ph">
+  <div class="ph-title">
+    <div class="crumb"><a class="jev-back" id="jevBack" href="jev.html" data-i18n="jev.back"></a></div>
+    <h1><span id="jevTitle" data-i18n="jev.detailTitle"></span><span class="sub" id="jevRefs"></span></h1>
+  </div>
+</div>
+
+<main class="page jev-page">
+  <form id="jevForm" class="card jev-form" autocomplete="off" novalidate
+        aria-busy="true" data-ready="0">
+    <div class="jev-sec"><b data-i18n="jev.sec.basic"></b></div>
+    <div class="jev-grid">
+      <label class="field jev-span-6" for="jevServiceId"><span data-i18n="jev.serviceId"></span>
+        <input id="jevServiceId" name="id" type="text" spellcheck="false"></label>
+      <label class="field jev-span-6"><span data-i18n="jev.token"></span>
+        <button class="btn jev-key-btn" id="jevTokenButton" type="button" data-token-id="0"></button></label>
+      <label class="field jev-span-6" for="jevModel"><span data-i18n="jev.model"></span>
+        <select id="jevModel" name="model"></select></label>
+      <label class="field jev-span-6" for="jevBaseUrl"><span data-i18n="jev.baseUrlReadonly"></span>
+        <input id="jevBaseUrl" name="base_url" type="text" class="mono" readonly></label>
+    </div>
+
+    <div class="jev-sec"><b data-i18n="jev.sec.runtime"></b></div>
+    <div class="jev-grid">
+      <label class="field jev-span-4" for="jevTimeout"><span data-i18n="jev.timeout"></span>
+        <input id="jevTimeout" name="timeout_seconds" type="number" min="0.1" max="120" step="0.1"></label>
+      <label class="field jev-span-4" for="jevInputTokens"><span data-i18n="jev.inputTokens"></span>
+        <input id="jevInputTokens" name="input_tokens" type="number" min="256" max="131072" step="1"></label>
+      <label class="field jev-span-4" for="jevContextTokens"><span data-i18n="jev.contextTokens"></span>
+        <input id="jevContextTokens" name="context_tokens" type="number" min="512" max="131072" step="1"></label>
+    </div>
+
+    <div class="jev-sec"><b data-i18n="jev.sec.prompt"></b></div>
+    <div class="jev-grid">
+      <div class="field jev-field jev-span-12">
+        <div class="jev-field-head">
+          <label for="jevStateTemplate" data-i18n="jev.stateTemplate"></label>
+          <button class="jev-help" type="button" aria-describedby="jevStateTemplateHelp">
+            <span aria-hidden="true">?</span>
+            <span class="jev-help-tip" id="jevStateTemplateHelp" data-i18n="jev.stateTemplateHelp"></span>
+          </button>
+        </div>
+        <textarea id="jevStateTemplate" name="state_template" rows="5" spellcheck="false"></textarea>
+      </div>
+    </div>
+
+    <div class="jev-sec"><b data-i18n="jev.sec.probe"></b></div>
+    <div class="jev-grid">
+      <label class="field jev-span-12" for="jevTestText"><span data-i18n="jev.testText"></span>
+        <textarea id="jevTestText" rows="2" spellcheck="false"></textarea></label>
+      <p class="jev-probe-hint jev-span-12" data-i18n="jev.testHint"></p>
+      <div class="jev-test-out jev-span-12" id="jevTestResult" data-state="untested"
+           role="status" aria-live="polite"></div>
+      <details class="adv jev-span-12" id="jevTestRequestDetails" hidden>
+        <summary data-i18n="jev.testRequest"></summary>
+        <pre id="jevTestRequest"></pre>
+      </details>
+      <details class="adv jev-span-12" id="jevTestRawDetails" hidden>
+        <summary data-i18n="jev.testRaw"></summary>
+        <pre id="jevTestRaw"></pre>
+      </details>
+    </div>
+
+    <div class="jev-bar">
+      <span id="jevStatus" class="jev-status" role="status" aria-live="polite"></span>
+      <button class="btn" id="jevTest" type="button" data-i18n="jev.test" disabled></button>
+      <button class="btn danger" id="jevDelete" type="button" data-i18n="jev.delete" disabled></button>
+      <button class="btn pri" id="jevSave" type="button" data-i18n="jev.save" disabled></button>
+    </div>
+  </form>
+
+  <p class="footnote" id="jevSource" data-i18n="jev.source"></p>
+</main>
+
+<!-- 影响确认：同步全部引用图后才会写入目录 -->
+<dialog id="jevImpact" class="modal-card" aria-labelledby="jevImpactTitle">
+  <h2 id="jevImpactTitle" data-i18n="jev.impactTitle"></h2>
+  <p class="footnote" data-i18n="jev.impactBody"></p>
+  <ul id="jevImpactList" class="jev-impact-list" role="list"></ul>
+  <p id="jevImpactFields" class="footnote"></p>
+  <div class="jev-actions">
+    <button class="btn sm" id="jevImpactCancel" type="button" data-i18n="jev.impactCancel"></button>
+    <button class="btn sm pri" id="jevImpactConfirm" type="button" data-i18n="jev.impactConfirm"></button>
+  </div>
+</dialog>
+
+<script type="module" src="jev-detail.js"></script>
+</body></html>

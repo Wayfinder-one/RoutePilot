@@ -39,7 +39,8 @@ def test_self_contained_document_roundtrip_preserves_runtime_without_keys():
     assert document["backends"]["models"][0]["profile"]["capability"] == "来自 JSON 的能力"
     assert document["jev"]["id"] == "json-jev-service"
     assert document["jev"]["model"] == "json-jev"
-    assert document["jev"]["key_env"] == "ROUTER_JEV_API_KEY"
+    # v7 schema 保留 key_env，但目录同步固定写空串（不再提供凭据）。
+    assert document["jev"]["key_env"] == ""
     assert document["jev_window"] == {"input_tokens": 1024, "context_tokens": 4096}
     assert document["time_periods"][0]["name"] == "peak"
     assert "api_key" not in document["backends"]["providers"][0]
@@ -48,7 +49,7 @@ def test_self_contained_document_roundtrip_preserves_runtime_without_keys():
     # 运行配置进入行为表单：JEV id/key_env 与窗口都参与 revision。
     behavior = tree_behavior_dict(source)
     assert behavior["jev"]["id"] == "json-jev-service"
-    assert behavior["jev"]["key_env"] == "ROUTER_JEV_API_KEY"
+    assert behavior["jev"]["key_env"] == ""
     assert behavior["jev"]["timeout_seconds"] == 5
 
     loaded = load(content)
@@ -116,7 +117,7 @@ def test_jev_boundary_validation_rejects_invalid_fields(field, value, message):
 
 
 def test_jev_valid_boundary_fields_roundtrip_through_document():
-    """合法的 id/key_env/timeout/instructions/state_template 完整往返，且无密钥字段。"""
+    """合法的 id/key_env/timeout/state_template 完整往返，且无密钥字段。"""
     raw = portable_tree_dict()
     raw["jev"] = {
         "id": "roundtrip-jev",
@@ -124,7 +125,6 @@ def test_jev_valid_boundary_fields_roundtrip_through_document():
         "model": "jev-roundtrip",
         "key_env": "ROUNDTRIP_JEV_API_KEY",
         "timeout_seconds": 42.5,
-        "instructions": "自定义决策提示词",
         "state_template": "请求：{request}",
     }
     source = tree_from_dict(raw)
@@ -135,7 +135,7 @@ def test_jev_valid_boundary_fields_roundtrip_through_document():
     assert document["jev"] == source.runtime.jev.snapshot_dict()
     assert set(document["jev"]) == {
         "id", "base_url", "model", "key_env", "timeout_seconds",
-        "instructions", "state_template",
+        "state_template",
     }
     assert "api_key" not in document["jev"]
 
@@ -222,4 +222,11 @@ def test_runtime_rejects_invalid_catalog_window_and_periods(kind, message):
         del raw["time_periods"][0]["end"]
 
     with pytest.raises(ValueError, match=message):
+        tree_from_dict(raw)
+
+
+def test_jev_snapshot_rejects_retired_instructions():
+    raw = portable_tree_dict()
+    raw["jev"]["instructions"] = "旧版提示词"
+    with pytest.raises(ValueError, match="unknown fields.*instructions"):
         tree_from_dict(raw)

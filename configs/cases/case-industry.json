@@ -1,7 +1,11 @@
 {
   "kind": "sr-routing-graph",
-  "version": 4,
+  "version": 7,
   "name": "案例一 · 行业模型分流",
+  "description": "",
+  "root_token_id": 201,
+  "enabled": false,
+  "default": false,
   "timezone": "Asia/Shanghai",
   "sticky": {
     "enabled": false,
@@ -20,7 +24,6 @@
         "id": "industry",
         "type": "question",
         "question_type": "choice",
-        "title": "行业领域",
         "instructions": "你是一个行业模型路由器。下面是一条用户请求，请阅读每个候选模型的能力说明，选择最适合处理这条请求的行业模型。",
         "options": [
           {
@@ -53,79 +56,80 @@
             "label": "通用对话模型",
             "capability": "通用对话：适合日常闲聊、常识问答、写作润色、翻译、摘要、生活建议等没有明确行业归属的通用请求。"
           }
-        ]
+        ],
+        "title": "行业领域"
       },
       {
         "id": "industry-medical-target",
         "type": "target",
-        "title": "医疗健康模型",
-        "priority": 6,
         "models": [
           {
             "model": "industry-medical",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 6,
+        "title": "医疗健康模型"
       },
       {
         "id": "industry-legal-target",
         "type": "target",
-        "title": "法律合规模型",
-        "priority": 5,
         "models": [
           {
             "model": "industry-legal",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 5,
+        "title": "法律合规模型"
       },
       {
         "id": "industry-finance-target",
         "type": "target",
-        "title": "金融财务模型",
-        "priority": 4,
         "models": [
           {
             "model": "industry-finance",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 4,
+        "title": "金融财务模型"
       },
       {
         "id": "industry-energy-target",
         "type": "target",
-        "title": "电力能源模型",
-        "priority": 3,
         "models": [
           {
             "model": "industry-energy",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 3,
+        "title": "电力能源模型"
       },
       {
         "id": "industry-code-target",
         "type": "target",
-        "title": "编程代码模型",
-        "priority": 2,
         "models": [
           {
             "model": "industry-code",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 2,
+        "title": "编程代码模型"
       },
       {
         "id": "industry-general-target",
         "type": "target",
-        "title": "通用兜底模型",
-        "priority": 1,
         "models": [
           {
             "model": "industry-general",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 1,
+        "title": "通用兜底模型"
       }
     ],
     "edges": [
@@ -187,6 +191,40 @@
       }
     ],
     "error_fallback": "industry-general-target"
+  },
+  "canvas": {
+    "start": {
+      "x": 40.0,
+      "y": 360.0
+    },
+    "industry": {
+      "x": 320.0,
+      "y": 360.0
+    },
+    "industry-medical-target": {
+      "x": 660.0,
+      "y": -60.0
+    },
+    "industry-legal-target": {
+      "x": 660.0,
+      "y": 100.0
+    },
+    "industry-finance-target": {
+      "x": 660.0,
+      "y": 260.0
+    },
+    "industry-energy-target": {
+      "x": 660.0,
+      "y": 420.0
+    },
+    "industry-code-target": {
+      "x": 660.0,
+      "y": 580.0
+    },
+    "industry-general-target": {
+      "x": 660.0,
+      "y": 740.0
+    }
   },
   "backends": {
     "providers": [
@@ -276,49 +314,11 @@
     "model": "d1-2B",
     "key_env": "",
     "timeout_seconds": 10.0,
-    "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
     "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
   },
   "jev_window": {
     "input_tokens": 2048,
     "context_tokens": 4096
   },
-  "time_periods": [],
-  "canvas": {
-    "start": {
-      "x": 40.0,
-      "y": 360.0
-    },
-    "industry": {
-      "x": 320.0,
-      "y": 360.0
-    },
-    "industry-medical-target": {
-      "x": 660.0,
-      "y": -60.0
-    },
-    "industry-legal-target": {
-      "x": 660.0,
-      "y": 100.0
-    },
-    "industry-finance-target": {
-      "x": 660.0,
-      "y": 260.0
-    },
-    "industry-energy-target": {
-      "x": 660.0,
-      "y": 420.0
-    },
-    "industry-code-target": {
-      "x": 660.0,
-      "y": 580.0
-    },
-    "industry-general-target": {
-      "x": 660.0,
-      "y": 740.0
-    }
-  },
-  "departments": [],
-  "enabled": false,
-  "default": false
+  "time_periods": []
 }

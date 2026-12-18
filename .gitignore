@@ -1,8 +1,15 @@
 # ---- 本地工具与工作记录（按约定不入库）----
-scripts/
+scripts/*
+!scripts/migrate_v4_to_v5_graphs.py
+!scripts/migrate_graphs_v5_to_v6.py
+!scripts/migrate_graphs_v6_to_v7.py
+!scripts/migrate_jev_services_v1.py
+!scripts/migrate_graphs_v7_single_model.py
+!scripts/migrate_sqlite_jev_to_core.py
 package.json
 package-lock.json
-docs/
+docs/*
+!docs/superpowers/
 .workbuddy/
 .superpowers/
 .kimi-code/

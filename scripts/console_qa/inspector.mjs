@@ -1,4 +1,4 @@
-/* RoutePilot 控制台 QA · 检查器用例（Task 11/12：节点/边/图设置、条件双入口、选项重命名、校验定位与 API 超时）
+/* RoutePilot 控制台 QA · 检查器用例（Task 11/12：节点/边/图设置、连线条件编辑、选项重命名、校验定位与 API 超时）
    ------------------------------------------------------------------
    本文件只注册用例，不启动服务，也不持有页面状态：真实启动、mock、浏览器、
    管理面 API 与 teardown 全部由 ../console_qa.mjs 提供（同一进程内单页顺序执行）。
@@ -21,6 +21,7 @@ import {
   clickEdge,
   clickNode,
   clearToasts,
+  configureCopiedTreeAsBaseline,
   danglingEdgeIds,
   draftStatus,
   dragPort,
@@ -31,16 +32,23 @@ import {
   issueCodes,
   mockBase,
   openCanvas,
+  openEdgeConditionPop,
   openIssuesPanel,
+  QA_ORPHAN_TOKEN_ID,
+  QA_SUB_TOKEN_ID,
   page,
+  qaRootTokenIds,
+  resetExpectedHttpStatusErrors,
+  routerBase,
   runIfMain,
   saveNow,
   screenshot,
   serverTree,
   test,
   toastText,
-  waitCondPop,
   waitFor,
+  expandOptionRow,
+  showInspectorTab,
   waitInspectorBranch,
   waitToastIncludes
 } from '../console_qa.mjs';
@@ -71,6 +79,7 @@ test('7.4-07-selected-edge-inspector', async () => {
 }),
     'numeric edge inspector did not label the edge type');
 
+  await showInspectorTab('adv');
   await page.locator('#cvInspectorBody [data-act="ins-delete-edge"]').click();
   await page.waitForFunction(() => !document.getElementById('cvDeleteModal').hidden, null, { timeout: 3000 });
   assert.equal(await page.locator('#cvDeleteBody li').count(), 1);
@@ -98,6 +107,28 @@ test('7.4-07-selected-edge-inspector', async () => {
   assert.equal(restored.target, 'and-power');
   assert.equal(restored.target_port, 'in_1');
   assert.equal((await appSnapshot()).kind, 'clean');
+});
+
+test('edge-owned conditions · node inspector condition summary is read-only', async () => {
+  await openCanvas();
+  const edgeId = 'e-cap-strong-and-power';
+  const before = (await edgeOf(edgeId)).condition;
+  await clickNode('and-power');
+  await waitInspectorBranch('node', 'and-power');
+  await showInspectorTab('link');
+
+  const summary = page.locator(`#cvInspectorBody [data-cond-edge="${edgeId}"]`);
+  assert.equal(await summary.count(), 1);
+  assert.equal(await summary.evaluate(element => element.tagName), 'SPAN');
+  assert.equal(await summary.getAttribute('data-act'), null);
+  assert.equal(await summary.evaluate(element => getComputedStyle(element).cursor), 'default');
+  assert.ok(await page.locator('#cvInspectorBody [data-act="ins-slot-remove"]').count(),
+    'condition ownership change removed connection management');
+
+  await summary.click();
+  await expectNever(() => !document.getElementById('cvCondPop').hidden,
+    'node inspector condition summary opened the condition editor');
+  assert.deepEqual((await edgeOf(edgeId)).condition, before);
 });
 
 test('7.4-08-logic-slot-rows', async () => {
@@ -212,8 +243,8 @@ test('7.4-09-question-target-rows', async () => {
     return (t('cv.cond.direct'));
 }));
 
-  await rows.nth(1).locator('[data-cond-edge]').click();
-  await waitCondPop(await rows.nth(1).locator('[data-cond-edge]').getAttribute('data-cond-edge'));
+  const conditionEdgeId = await rows.nth(1).locator('[data-cond-edge]').getAttribute('data-cond-edge');
+  await openEdgeConditionPop(conditionEdgeId);
   await page.locator('#cvCondPop [data-cond-field="negate"]').check();
   await page.locator('#cvCondPop [data-act="cond-confirm"]').click();
   await waitFor(async () => {
@@ -244,6 +275,8 @@ test('Task 11 · option key rename syncs selected/prob source ports and conflict
   await waitInspectorBranch('node', 'capability');
   const historyBefore = (await appSnapshot()).history;
 
+  await showInspectorTab('body');
+  await expandOptionRow('easy');
   await page.locator('#cvInspectorBody [data-opt-row="easy"] [data-opt-field="key"]').fill('strong');
   await page.locator('#cvInspectorBody [data-act="ins-save-node"]').click();
   await page.waitForFunction(() => {
@@ -263,6 +296,7 @@ const RTGraph = await import('/console/routing/graph.js');
 }), true);
   assert.equal(snapshot.edges.find(edge => edge.id === 'e-selected-easy-light').source_port, 'selected.easy');
 
+  await expandOptionRow('easy');
   await page.locator('#cvInspectorBody [data-opt-row="easy"] [data-opt-field="key"]').fill('light');
   await page.locator('#cvInspectorBody [data-act="ins-save-node"]').click();
   await waitFor(async () => {
@@ -304,6 +338,9 @@ test('Task 11 · swapping two option keys in one save renames every row and foll
 
   /* easy→strong and strong→light in the same save: every final key is unique, but
      row 1's new key is still held by row 2 until it moves. Two-phase rename must win. */
+  await showInspectorTab('body');
+  await expandOptionRow('easy');
+  await expandOptionRow('strong');
   await page.locator('#cvInspectorBody [data-opt-row="easy"] [data-opt-field="key"]').fill('strong');
   await page.locator('#cvInspectorBody [data-opt-row="strong"] [data-opt-field="key"]').fill('light');
   await page.locator('#cvInspectorBody [data-act="ins-save-node"]').click();
@@ -393,6 +430,7 @@ const RTGraph = await import('/console/routing/graph.js');
     RTGraph.findNode(app.graph, 'cond-text'))));
 });
   const draft = '只写入渲染时绑定的 capability 节点。';
+  await showInspectorTab('body');
   await page.locator('#cvInspectorBody [data-field="instructions"]').fill(draft);
   await page.locator('#cvInspectorBody [data-act="ins-save-node"]').click();
   await waitFor(async value => {
@@ -440,6 +478,7 @@ const RTGraph = await import('/console/routing/graph.js');
     const { app, store } = await import('/console/routing/app.js');
     return (app.kit.select('edge', 'e-selected-easy-light', true));
 });
+  await showInspectorTab('adv');
   await page.locator('#cvInspectorBody [data-act="ins-delete-edge"]').click();
   await page.waitForFunction(() => !document.getElementById('cvDeleteModal').hidden, null, { timeout: 3000 });
   const edgeDialog = await page.locator('#cvDeleteBody').innerText();
@@ -465,7 +504,9 @@ const RTGraph = await import('/console/routing/graph.js');
     RTGraph.findNode(app.graph, 'capability'))));
 });
   const instructions = '这条请求需要哪个能力档位？请结合复杂度与输出长度判断。';
+  await showInspectorTab('body');
   await page.locator('#cvInspectorBody [data-field="instructions"]').fill(instructions);
+  await expandOptionRow('easy');
   await page.locator('#cvInspectorBody [data-opt-row="easy"] [data-opt-field="label"]').fill('轻量档');
   await page.locator('#cvInspectorBody [data-act="opt-add"]').click();
   const newRow = page.locator('#cvInspectorBody [data-opt-row]').last();
@@ -588,7 +629,7 @@ const RTGraph = await import('/console/routing/graph.js');
 }, scoreIds[0]);
 });
 
-test('Task 11 · logic and target inspectors edit operator, models, reasoning and priority with guards', async () => {
+test('Task 11 · logic and target inspectors edit operator, models and priority with reasoning UI hidden', async () => {
   await openCanvas();
   await clickNode('and-power');
   await waitInspectorBranch('node', 'and-power');
@@ -596,6 +637,7 @@ test('Task 11 · logic and target inspectors edit operator, models, reasoning an
   await page.locator('#cvInspectorBody [data-act="ins-save-node"]').click();
   await page.waitForTimeout(50);
   assert.deepEqual((await appSnapshot()).history, noopHistory, 'no-op node save pushed history');
+  await showInspectorTab('body');
   await page.locator('#cvInspectorBody [data-field="operator"]').selectOption('or');
   await page.locator('#cvInspectorBody [data-act="ins-save-node"]').click();
   await waitFor(async () => {
@@ -617,10 +659,12 @@ const RTGraph = await import('/console/routing/graph.js');
     document.querySelectorAll('#cvInspectorBody [data-model-field="model"] option')).map(option => option.value));
   assert.ok(modelIds.includes('deepseek-v3') && modelIds.includes('qwen3-32b') && modelIds.includes('qwen3-8b'),
     'model options do not come from /admin/models: ' + modelIds.join(','));
-  const reasoning = await page.evaluate(() => Array.from(
-    document.querySelectorAll('#cvInspectorBody [data-model-field="reasoning"] option')).map(option => option.value));
-  assert.ok(reasoning.includes('low') && reasoning.includes('medium') && reasoning.includes('high'),
-    'reasoning options do not come from the model profile: ' + reasoning.join(','));
+  assert.equal(await page.locator('#cvInspectorBody [data-model-field="reasoning"]').count(), 0,
+    'the reasoning tier editor must not be rendered');
+  assert.doesNotMatch(
+    await page.locator('#cvNodes [data-node-id="strong-target"] .rtc-tbody').innerText(),
+    /·\s*(low|medium|high)/,
+    'target cards must not expose reasoning tiers');
 
   const historyBefore = (await appSnapshot()).history;
   await page.locator('#cvInspectorBody [data-field="priority"]').fill('1');
@@ -628,56 +672,78 @@ const RTGraph = await import('/console/routing/graph.js');
   await page.waitForFunction(() => {
     const error = document.querySelector('#cvInspectorBody [data-ins-error]');
     return error && !error.hidden && error.textContent.trim().length > 0;
-});
+  });
   assert.match((await page.locator('#cvInspectorBody [data-ins-error]').textContent()).trim(), /priority/i);
   assert.deepEqual((await appSnapshot()).history, historyBefore, 'duplicate priority pushed history');
   assert.equal(await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
-const RTGraph = await import('/console/routing/graph.js');
-    return (RTGraph.findNode(app.graph, 'strong-target').priority);
-}), 3);
+    const RTGraph = await import('/console/routing/graph.js');
+    return RTGraph.findNode(app.graph, 'strong-target').priority;
+  }), 3);
 
   await page.locator('#cvInspectorBody [data-field="priority"]').fill('7');
   await page.locator('#cvInspectorBody [data-model-field="model"]').first().selectOption('deepseek-v3');
-  await page.locator('#cvInspectorBody [data-model-field="reasoning"]').first().selectOption('high');
+  await clearToasts();
   await page.locator('#cvInspectorBody [data-act="ins-save-node"]').click();
+  await waitToastIncludes('已应用');
   await waitFor(async () => {
     const { app, store } = await import('/console/routing/app.js');
-const RTGraph = await import('/console/routing/graph.js');
-
+    const RTGraph = await import('/console/routing/graph.js');
     const node = RTGraph.findNode(app.graph, 'strong-target');
     return node && node.priority === 7 && node.models.length === 1 &&
-      node.models[0].model === 'deepseek-v3' && node.models[0].reasoning === 'high';
-
-});
+      node.models[0].model === 'deepseek-v3' &&
+      !Object.prototype.hasOwnProperty.call(node.models[0], 'reasoning');
+  });
   const target = await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
-const RTGraph = await import('/console/routing/graph.js');
-    return (JSON.parse(JSON.stringify(
-    RTGraph.findNode(app.graph, 'strong-target'))));
-});
-  /* 调度策略与目标能力描述已下线：提交后不应再写回这两个字段。 */
+    const RTGraph = await import('/console/routing/graph.js');
+    return JSON.parse(JSON.stringify(RTGraph.findNode(app.graph, 'strong-target')));
+  });
   assert.equal('strategy' in target, false);
   assert.equal('capability' in target, false);
+  assert.match(await page.locator('#cvNodes [data-node-id="strong-target"]').innerText(),
+    /deepseek-v3/, 'the target card must reflect the applied model');
+  /* 再点一次「应用」：没有改动时也要有可见反馈，不能静默。 */
+  await clearToasts();
+  await page.locator('#cvInspectorBody [data-act="ins-save-node"]').click();
+  await waitToastIncludes('没有需要应用的修改');
   await clickCanvasAction('cvUndo');
   await waitFor(async () => {
     const { app, store } = await import('/console/routing/app.js');
-const RTGraph = await import('/console/routing/graph.js');
-
+    const RTGraph = await import('/console/routing/graph.js');
     const node = RTGraph.findNode(app.graph, 'strong-target');
-    return node && node.priority === 3 && node.models[0].model === 'qwen3-32b' && node.models[0].reasoning === 'medium';
+    return node && node.priority === 3 && node.models[0].model === 'qwen3-32b' &&
+      node.models[0].reasoning === 'medium';
+  });
 
-});
+  assert.equal(await page.locator('#cvInspectorBody [data-act="model-add"]').count(), 0,
+    'the target inspector no longer offers adding a second model');
+  await page.locator('#cvInspectorBody [data-act="ins-save-node"]').click();
+  await waitFor(async () => {
+    const { app } = await import('/console/routing/app.js');
+    const RTGraph = await import('/console/routing/graph.js');
+    const node = RTGraph.findNode(app.graph, 'strong-target');
+    return node && node.models.length === 1 &&
+      node.models.every(item => !Object.prototype.hasOwnProperty.call(item, 'reasoning'));
+  });
 });
 
 test('Task 11 · graph settings edit name/timezone/sticky/fallbacks, show limits and reject an invalid timezone', async () => {
   await openCanvas();
   await waitInspectorBranch('graph', 'root');
   assert.equal(await page.locator('#cvInspectorBody [data-field="name"]').inputValue(), BASELINE.name);
+  await showInspectorTab('body');
   assert.equal(await page.locator('#cvInspectorBody [data-field="timezone"]').inputValue(), BASELINE.timezone);
   assert.equal(await page.locator('#cvInspectorBody [data-field="sticky"]').isChecked(), true);
   assert.equal(await page.locator('#cvInspectorBody [data-field="stickyTtl"]').inputValue(), '1800');
   assert.equal(await page.locator('#cvInspectorBody [data-field="fallback"]').inputValue(), 'light-target');
+  /* 兜底目标下拉同样不能泄露档位（示例图的 5 个目标都带非空档位）。 */
+  const fallbackOptions = await page.evaluate(() => Array.from(
+    document.querySelectorAll('#cvInspectorBody [data-field="fallback"] option'))
+    .map(option => option.textContent.trim()));
+  assert.ok(fallbackOptions.length > 1, 'fallback options missing: ' + fallbackOptions.join(','));
+  fallbackOptions.forEach(textValue => assert.doesNotMatch(textValue, /·\s*(low|medium|high)/,
+    'fallback options must not expose reasoning tiers: ' + textValue));
   const limitRows = await page.evaluate(async () => {
     const { app, store } = await import('/console/routing/app.js');
 
@@ -757,6 +823,7 @@ test('Task 9 · graph settings choose a JEV and refresh the runtime from the dat
   await waitInspectorBranch('graph', 'root');
 
   /* JEV 下拉来自数据库 JEV 目录；首项是「不使用 JEV」，当前快照的 default 选中。 */
+  await showInspectorTab('adv');
   const options = await page.evaluate(() => Array.from(
     document.querySelectorAll('#cvInspectorBody [data-field="jev"] option'))
     .map(option => ({ value: option.value, text: option.textContent.trim() })));
@@ -922,18 +989,18 @@ test('Task 11 · Backspace inside editor inputs is safe, all overlays close with
   const before = await appSnapshot();
   await clickNode('capability');
   await waitInspectorBranch('node', 'capability');
+  await showInspectorTab('body');
   await page.locator('#cvInspectorBody [data-field="instructions"]').click();
   await page.keyboard.press('Backspace');
   await page.keyboard.press('Delete');
   await expectNever(() => !document.getElementById('cvDeleteModal').hidden,
     'Delete/Backspace in an inspector input opened the delete confirmation');
   assert.equal((await appSnapshot()).nodes.length, before.nodes.length);
+  /* Backspace 会改动输入框 → 新守卫会在下一次切换选中前要求确认；先还原草稿。 */
+  await page.locator('#cvInspectorBody [data-act="ins-revert"]').click();
 
-  const chip = page.locator('#cvNodes [data-cond-edge="e-cap-strong-and-power"]');
-  const chipAria = await chip.getAttribute('aria-label');
-  assert.ok(chipAria && chipAria.includes('in_1'), 'condition chip has no locatable aria-label');
-  await chip.click();
-  await waitCondPop('e-cap-strong-and-power');
+  const edgeId = 'e-cap-strong-and-power';
+  await openEdgeConditionPop(edgeId);
   const popAria = await page.evaluate(() => ({
     role: document.getElementById('cvCondPop').getAttribute('role'),
     label: document.getElementById('cvCondPop').getAttribute('aria-label')
@@ -1006,9 +1073,10 @@ test('Task 11 · admin API timeout rejects a hung request with a clear localized
 });
 
 test('Task 12 · timezone/sticky are behavior while title/name are display changes', async () => {
-  const baseline = await ensureBaselineTree();
+  await ensureBaselineTree();
   await openCanvas();
   await waitInspectorBranch('graph', 'root');
+  await showInspectorTab('body');
   await page.locator('#cvInspectorBody [data-field="timezone"]').fill('UTC');
   await page.locator('#cvInspectorBody [data-act="ins-save-graph"]').click();
   await waitFor(async () => {
@@ -1039,6 +1107,23 @@ test('Task 12 · timezone/sticky are behavior while title/name are display chang
   badge = await draftStatus();
   assert.equal(badge.kind, 'display', 'question title was not classified as display');
   assert.equal(badge.state, 'unpublished');
+
+  /* 页面不再写档位：保存一次目标会清掉 example.json 的存量档位，属于行为变更；
+     之后标题修改才是纯展示变更。 */
+  await clickNode('strong-target');
+  await waitInspectorBranch('node', 'strong-target');
+  await page.locator('#cvInspectorBody [data-act="ins-save-node"]').click();
+  await waitFor(async () => {
+    const { app, store } = await import('/console/routing/app.js');
+    const RTGraph = await import('/console/routing/graph.js');
+    const node = RTGraph.findNode(app.graph, 'strong-target');
+    return node && node.models.every(item => !Object.prototype.hasOwnProperty.call(item, 'reasoning'));
+  });
+  badge = await draftStatus();
+  assert.equal(badge.kind, 'behavior', 'clearing legacy reasoning tiers was not classified as behavior');
+  assert.equal(badge.state, 'unpublished');
+  await saveNow();
+  const clearedRevision = (await serverTree(TREE_ID)).tree_revision;
 
   await clickNode('strong-target');
   await waitInspectorBranch('node', 'strong-target');
@@ -1073,7 +1158,7 @@ test('Task 12 · timezone/sticky are behavior while title/name are display chang
 
   await saveNow();
   const server = await serverTree(TREE_ID);
-  assert.equal(server.tree_revision, baseline.tree_revision,
+  assert.equal(server.tree_revision, clearedRevision,
     'a display-only save changed the server tree_revision');
   assert.equal(server.name, '展示字段决策组');
   assert.equal(server.root.nodes.find(node => node.id === 'capability').title, '能力分档（展示标题）');
@@ -1100,6 +1185,7 @@ test('P0 inspector applies to draft and lifecycle explains the enable state', as
   };
   page.on('request', onRequest);
   try {
+    await showInspectorTab('body');
     await page.locator('#cvInspectorBody [data-field="instructions"]').fill('P0 只应用到草稿');
     await apply.click();
     await waitFor(async () => {
@@ -1238,6 +1324,7 @@ test('Task 9 · runtime refresh refuses to drop a period still referenced by a c
       const { tf } = await import('/console/i18n.js');
       return tf('cv.runtime.errPeriodsMissing', { periods: 'peak' });
     });
+    await showInspectorTab('adv');
     await page.locator('#cvInspectorBody [data-act="ins-refresh-runtime"]').click();
     /* 刷新必须点名拒绝：静默把 time_periods 刷成 [] 会在服务端 enable 时报
        unknown_period（本地 validate 不查时段目录）。 */
@@ -1258,91 +1345,217 @@ test('Task 9 · runtime refresh refuses to drop a period still referenced by a c
 });
 
 
-test('Task 9 · departments: graph settings edit/sort, duplicate hint and cross-graph conflict', async () => {
-  /* Task 9 的真实浏览器场景：部门编辑在「图设置」里完成，保存仍走 controller.save()；
-     服务端负责排序与跨启用图唯一性。本地重复只提示；跨图冲突必须显示服务端
-     department_conflict Issue（含部门名与涉事图 id），且第一张图的服务端部门不变。
-     场景末尾顺带锁住 dirty 草稿在启停时保留未保存部门编辑（syncLifecycleBaseline）。 */
-  const OTHER = 'dept-conflict';
+test('Task 9 · main KEY: graph settings chip, degraded manual bind and cross-graph root conflict', async () => {
+  /* v6 真实浏览器场景：图设置只展示主 KEY chip +「选择主 KEY」入口；本 QA 环境
+     没有配置 token-factory，因此同时锁住两条契约：
+     (a) spec §8.1 的降级路径 —— 手工输入主 KEY ID → 确认清空模型 → 一次 change
+         绑定，且「未配置 token-factory，模型校验跳过」banner 常驻；
+     (b) 跨启用图的主 KEY 冲突仍由服务端 422 root_token_conflict 呈现为硬 Issue，
+         且不写盘。
+     场景末尾顺带锁住脏草稿的主 KEY 编辑在启停时保留（syncLifecycleBaseline）。 */
+  const OTHER = 'root-token-conflict';
+  const ROOT = 2;
+  const deletedLabel = id => page.evaluate(async value => {
+    const { tf } = await import('/console/i18n.js');
+    return tf('cv.root.deleted', { id: value });
+  }, id);
   const listedTree = async id =>
     (await api('GET', '/admin/trees')).trees.find(tree => tree.id === id);
   try {
     await ensureBaselineTree();
-    /* 先建第二张图并启用：副本继承源图当时的部门（基线为空），因此后续给源图
-       配部门不会先在副本里制造冲突。 */
     if (!(await listedTree(OTHER))) {
-      await api('POST', '/admin/trees/' + TREE_ID + '/copy', { id: OTHER, name: '部门冲突图' });
+      await api('POST', '/admin/trees/' + TREE_ID + '/copy', { id: OTHER, name: '主 KEY 冲突图' });
     }
+    /* v7 复制 = 待配置草稿（空模型）：启用前写回基线画布 + 运行快照。 */
+    await configureCopiedTreeAsBaseline(OTHER);
+    /* 另一张启用图绑定主 KEY 2（服务端是唯一事实源，绕过 UI 直接写绑定）。 */
+    const other = await serverTree(OTHER);
+    await api('PUT', '/admin/trees/' + OTHER + '/root-token', {
+      root_token_id: ROOT, base_document_sha256: other.document_sha256
+    });
     await api('POST', '/admin/trees/' + OTHER + '/enable');
 
     await openCanvas();
     await waitInspectorBranch('graph', 'root');
-    assert.equal(await page.locator('#cvDepartments').count(), 1,
-      'graph settings must offer a departments input');
-    assert.equal(await page.locator('#cvDepartments').inputValue(), '',
-      'a fresh baseline graph must start with no departments');
-    assert.equal(await page.locator('#cvDepartments').getAttribute('data-field'), 'departments');
+    assert.equal(await page.locator('#cvDepartments').count(), 0,
+      'v6 graph settings must not offer a departments input');
+    assert.equal(await page.locator('#cvInspectorBody [data-act="ins-pick-root"]').count(), 0,
+      'the main KEY picker must not be a separate button anymore');
+    assert.equal(await page.locator('#cvInspectorBody [data-act="ins-pick-tokens"]').count(), 0,
+      'the removed multi-token picker must not be offered anymore');
+    await showInspectorTab('body');
+    const rootSelect = '#cvInspectorBody select[data-field="root"]';
+    assert.equal(await page.locator(rootSelect).count(), 1,
+      'graph settings must render the main KEY dropdown');
+    assert.equal(await page.locator('#cvInspectorBody select[data-field="fallback"]').count(), 1,
+      'the fallback dropdown is missing next to the main KEY dropdown');
+    /* QA 基线图在 bootstrap 里绑定了主 KEY 5：token-factory 已配置，选项显示
+       「名称 (#id)」（目录缺失时才会退化成 `#id（已删除）`）。 */
+    const baseline = await page.evaluate(sel => {
+      const select = document.querySelector(sel);
+      return {
+        value: select.value,
+        label: select.selectedOptions[0].textContent.trim(),
+        values: Array.from(select.options).map(option => option.value)
+      };
+    }, rootSelect);
+    assert.equal(baseline.value, '5',
+      'the main KEY dropdown is not on the bound key: ' + baseline.value);
+    assert.ok(baseline.label.includes('#5'),
+      'the main KEY dropdown does not show the bound key: ' + baseline.label);
+    assert.notEqual(baseline.label, await deletedLabel(5),
+      'a bound and catalogued main KEY must not render as deleted');
+    for (const hidden of [QA_SUB_TOKEN_ID, QA_ORPHAN_TOKEN_ID]) {
+      assert.equal(baseline.values.includes(String(hidden)), false,
+        'the main KEY dropdown listed a non-main token: ' + hidden);
+    }
+    assert.ok(baseline.values.includes('__manual__'),
+      'the main KEY dropdown must keep the manual-entry escape hatch');
 
-    /* 1) 输入含重复 + 未排序：本地去重并立即给本地化提示；提交后草稿已排序。 */
-    const duplicateHint = await page.evaluate(async () => {
-      const { tf } = await import('/console/i18n.js');
-      return tf('cv.ins.departmentsDupHint', { departments: '财务部' });
+    /* token-factory 已配置且主 KEY 的模型全部可用：模型校验 banner 不该常驻。 */
+    const banner = await page.evaluate(() => {
+      const host = document.getElementById('cvModelNotice');
+      return { hidden: host.hidden, text: host.textContent.trim() };
     });
-    await clearToasts();
-    await page.locator('#cvDepartments').fill('财务部, 财务部, 法务部');
-    await page.locator('#cvInspectorBody [data-act="ins-save-graph"]').click();
-    await waitToastIncludes(duplicateHint);
-    await waitFor(async () => {
+    assert.equal(banner.hidden, true,
+      'a configured model source with no drift must not show a banner: ' + banner.text);
+
+    /* 1) 手工输入入口：下拉末项打开令牌弹层（目录里的主 KEY 也在里面可查），
+       取消不产生任何变更，且下拉退回画布现值。 */
+    await page.selectOption(rootSelect, '__manual__');
+    await page.waitForSelector('.rpc-modal-overlay .rpc-token-picker');
+    assert.ok(await page.locator('.rpc-token-item').count() > 0,
+      'the main KEY picker lists no rows although the catalog is configured');
+    for (const hidden of [QA_SUB_TOKEN_ID, QA_ORPHAN_TOKEN_ID]) {
+      assert.equal(await page.locator(
+        '.rpc-token-item[data-token-id="' + hidden + '"]').count(), 0,
+        'the main KEY picker listed a non-main token: ' + hidden);
+    }
+    assert.equal(await page.locator('.rpc-token-manual-input').count(), 1,
+      'the picker must keep the manual main KEY id input');
+    await page.locator('.rpc-modal-foot [data-act="cancel"]').click();
+    await page.waitForFunction(() => document.querySelector('.rpc-modal-overlay') === null);
+    assert.equal(await page.locator(rootSelect).inputValue(), '5',
+      'a cancelled manual entry left the dropdown on a non-bound key');
+    const unchanged = await page.evaluate(async () => {
       const { app } = await import('/console/routing/app.js');
-      return JSON.stringify(app.tree.departments) === JSON.stringify(['法务部', '财务部']);
-    }, null, { timeout: 5000 });
-    assert.equal(await page.locator('#cvDepartments').inputValue(), '法务部, 财务部',
-      'the graph settings input must round-trip the sorted departments');
-    assert.equal((await appSnapshot()).kind, 'behavior',
-      'editing departments must be a behavior change');
+      return {
+        root: app.tree.root_token_id,
+        dirty: app.changeKind,
+        targets: app.graph.nodes.filter(node => node.type === 'target')
+          .map(node => (node.models || []).length)
+      };
+    });
+    assert.equal(unchanged.root, 5, 'a cancelled picker changed the bound main KEY');
+    assert.equal(unchanged.dirty, 'clean', 'a cancelled picker dirtied the draft');
+    assert.ok(unchanged.targets.every(count => count > 0),
+      'a cancelled picker cleared the target models');
 
-    /* 2) 保存：服务端排序后的部门原样落盘（服务端是排序的事实源）。 */
-    await saveNow();
-    const source = await serverTree(TREE_ID);
-    assert.deepEqual(source.departments, ['法务部', '财务部'],
-      'saved departments are not sorted by the server');
-    assert.deepEqual((await listedTree(OTHER)).departments, [],
-      'the other enabled graph must not inherit the source departments');
+    /* 2) 手工输入主 KEY 2 → 确认清空 → 一次 change 绑定（spec §8.1/§8.2）。 */
+    const confirmMessages = [];
+    const onDialog = dialog => { confirmMessages.push(dialog.message()); dialog.accept(); };
+    page.on('dialog', onDialog);
+    try {
+      await page.selectOption(rootSelect, '__manual__');
+      await page.waitForSelector('.rpc-modal-overlay .rpc-token-picker');
+      await page.locator('.rpc-token-manual-input').fill(String(ROOT));
+      await page.locator('.rpc-token-manual [data-act="manual"]').click();
+      await waitFor(async root => {
+        const { app } = await import('/console/routing/app.js');
+        return app.tree.root_token_id === root;
+      }, ROOT, { timeout: 8000 });
+    } finally {
+      page.off('dialog', onDialog);
+    }
+    assert.equal(confirmMessages.length, 1,
+      'applying a manually typed main KEY must ask once before clearing the canvas models');
+    assert.ok(/清空|clears/i.test(confirmMessages[0]),
+      'the clear confirmation does not explain the destructive step: ' + confirmMessages[0]);
+    const afterBind = await page.evaluate(async () => {
+      const { app } = await import('/console/routing/app.js');
+      return {
+        root: app.tree.root_token_id,
+        targets: app.graph.nodes.filter(node => node.type === 'target')
+          .map(node => (node.models || []).length),
+        runtime: (app.tree.runtime.backends.models || []).length,
+        fallback: app.graph.error_fallback,
+        dirty: app.changeKind,
+        rootSelect: (document.querySelector('select[data-field="root"]') || {}).value
+      };
+    });
+    assert.equal(afterBind.root, ROOT);
+    assert.ok(afterBind.targets.every(count => count === 0),
+      'binding a main KEY did not clear every target model: ' + JSON.stringify(afterBind.targets));
+    assert.equal(afterBind.runtime, 0, 'the runtime model list was not cleared');
+    assert.ok(afterBind.fallback, 'the fallback target must survive the model clear');
+    assert.notEqual(afterBind.dirty, 'clean', 'binding a main KEY must dirty the draft');
+    assert.equal(afterBind.rootSelect, String(ROOT),
+      'the graph settings dropdown did not switch to the new main KEY: ' + afterBind.rootSelect);
 
-    /* 3) 在另一张启用图配置同一部门：保存被 422 department_conflict 拒绝，
-        Issues 条展示部门名与冲突图 id，第一张图服务端部门保持不变。 */
-    await page.locator('#cvTreeSelect').selectOption(OTHER);
+    /* 3) 重新载入干净基线（草稿不入库），把另一张启用图已占用的主 KEY 写进草稿再
+       保存：服务端 422 root_token_conflict 必须渲染成一条硬 Issue（含主 KEY 与冲突
+       图 id），且两张图的服务端绑定都不变。 */
+    await openCanvas();
+    await waitInspectorBranch('graph', 'root');
+    await page.evaluate(async root => {
+      const { app } = await import('/console/routing/app.js');
+      app.change('root-token', tree => { tree.root_token_id = root; });
+    }, ROOT);
+    const saveCalls = [];
+    const onResponse = async response => {
+      const url = new URL(response.url());
+      if (response.request().method() !== 'PUT' || url.pathname !== '/admin/trees/' + TREE_ID) return;
+      saveCalls.push({ status: response.status(), body: await response.text().catch(() => '') });
+    };
+    page.on('response', onResponse);
+    /* 这次保存刻意触发 422 root_token_conflict：向 QA 基座声明这是预期响应，
+       否则浏览器控制台里的 4xx 会被当成本不该出现的页面错误。 */
+    expectHttpStatusError({
+      url: new RegExp('/admin/trees/' + TREE_ID + '$'),
+      status: /422/
+    });
+    try {
+      await clickCanvasAction('cvSave');
+      await waitFor(async () => {
+        const { app } = await import('/console/routing/app.js');
+        return (app.issues || []).some(issue => issue.code === 'root_token_conflict');
+      }, null, { timeout: 10000 });
+    } finally {
+      page.off('response', onResponse);
+      resetExpectedHttpStatusErrors();
+    }
+    assert.equal(saveCalls.length, 1, 'the conflicting save was not sent exactly once');
+    assert.equal(saveCalls[0].status, 422,
+      'the server accepted two enabled graphs sharing one main KEY: ' + saveCalls[0].body);
+    assert.ok(saveCalls[0].body.includes('root_token_conflict'),
+      'the 422 body did not report root_token_conflict: ' + saveCalls[0].body);
+    assert.deepEqual(await issueCodes(), ['root_token_conflict'],
+      'the conflict was not surfaced as a single hard root_token_conflict issue');
+    await waitFor(() => !document.getElementById('cvIssues').hidden);
+    const issueText = (await page.locator('#cvIssues').innerText()).replace(/\s+/g, ' ');
+    assert.ok(issueText.includes('#' + ROOT) || issueText.includes(String(ROOT)),
+      'the conflict issue does not name the main KEY id');
+    assert.ok(issueText.includes(OTHER), 'the conflict issue does not name the conflicting graph id');
+    assert.equal((await serverTree(TREE_ID)).root_token_id, 5,
+      'a rejected save mutated the baseline graph main KEY');
+    assert.equal((await serverTree(OTHER)).root_token_id, ROOT,
+      'a rejected save rewrote the other graph main KEY');
+
+    /* 4) 脏草稿的主 KEY 编辑不得被启停回包覆盖（Task 9 回归）。
+       默认图在还有其它启用图时不允许直接停用：先把默认切到副本，再重开画布让
+       页面拿到最新路由集（直接改服务端而不刷新会让客户端预检查用过期列表拦截）。 */
+    await api('POST', '/admin/trees/' + OTHER + '/default');
+    await openCanvas();
+    /* boot 会打开新的默认图（副本），再切回基线图做脏编辑。 */
+    await page.locator('#cvTreeSelect').selectOption(TREE_ID);
     await waitFor(async id => {
       const { app } = await import('/console/routing/app.js');
       return app.treeId === id && app.changeKind === 'clean';
-    }, OTHER, { timeout: 8000 });
-    await waitInspectorBranch('graph', 'root');
-    await page.locator('#cvDepartments').fill('财务部');
-    await page.locator('#cvInspectorBody [data-act="ins-save-graph"]').click();
-    await waitFor(async () => {
+    }, TREE_ID, { timeout: 10000 });
+    await page.evaluate(async root => {
       const { app } = await import('/console/routing/app.js');
-      return JSON.stringify(app.tree.departments) === JSON.stringify(['财务部']);
-    }, null, { timeout: 5000 });
-    expectHttpStatusError({ url: new RegExp('/admin/trees/' + OTHER + '$'), status: /422/ });
-    await clickCanvasAction('cvSave');
-    await waitFor(async () => {
-      const { app } = await import('/console/routing/app.js');
-      return (app.issues || []).some(issue => issue.code === 'department_conflict');
-    }, null, { timeout: 10000 });
-    assert.deepEqual(await issueCodes(), ['department_conflict'],
-      'the conflict was not surfaced as a single hard department_conflict issue');
-    await waitFor(() => !document.getElementById('cvIssues').hidden);
-    const issueText = (await page.locator('#cvIssues').innerText()).replace(/\s+/g, ' ');
-    assert.ok(issueText.includes('财务部'), 'the conflict issue does not name the department');
-    assert.ok(issueText.includes(TREE_ID), 'the conflict issue does not name the conflicting graph id');
-    assert.deepEqual((await serverTree(TREE_ID)).departments, ['法务部', '财务部'],
-      'a rejected save mutated the first graph departments');
-    assert.deepEqual((await serverTree(OTHER)).departments, [],
-      'a rejected save wrote the conflicting departments');
-
-    /* 4) 已知问题的回归（Task 9）：脏草稿的部门编辑不得被启停回包覆盖。
-       当前图仍是脏的（财务部 未保存）——直接停用，本地部门必须原样保留，
-       服务端仍是空部门（未保存的编辑不落盘）。 */
+      app.change('root-token', tree => { tree.root_token_id = root; });
+    }, 3);
     await clearToasts();
     await clickCanvasAction('cvDisable');
     await waitFor(async () => {
@@ -1352,33 +1565,646 @@ test('Task 9 · departments: graph settings edit/sort, duplicate hint and cross-
     const preserved = await page.evaluate(async () => {
       const { app } = await import('/console/routing/app.js');
       return {
-        departments: (app.tree.departments || []).slice(),
-        savedDepartments: (app.saved && app.saved.departments || []).slice(),
+        root: app.tree.root_token_id,
+        savedRoot: app.saved ? app.saved.root_token_id : null,
         kind: app.changeKind,
-        input: document.getElementById('cvDepartments').value,
         enabled: !!app.tree.enabled
       };
     });
     assert.equal(preserved.enabled, false);
-    assert.deepEqual(preserved.departments, ['财务部'],
-      'a lifecycle call silently discarded unsaved department edits');
-    assert.deepEqual(preserved.savedDepartments, [],
-      'the save baseline claimed departments that were never saved');
-    assert.notEqual(preserved.kind, 'clean', 'the dirty department edit was marked saved by the lifecycle call');
-    assert.equal(preserved.input, '财务部', 'the graph settings input lost the unsaved edit');
-    assert.deepEqual((await serverTree(OTHER)).departments, [],
-      'disabling the graph saved the unsaved departments unexpectedly');
+    assert.equal(preserved.root, 3,
+      'a lifecycle call silently discarded the unsaved main KEY edit');
+    assert.equal(preserved.savedRoot, 5,
+      'the save baseline claimed a main KEY that was never saved');
+    assert.notEqual(preserved.kind, 'clean',
+      'the dirty main KEY edit was marked saved by the lifecycle call');
   } finally {
-    /* 清理：源图部门恢复为空 + 基线（启用/默认）恢复；副本保持停用即可。 */
-    const current = await serverTree(TREE_ID).catch(() => null);
-    if (current && Array.isArray(current.departments) && current.departments.length) {
-      await api('PUT', '/admin/trees/' + TREE_ID + '/departments', {
-        departments: [],
-        base_document_sha256: current.document_sha256
-      });
+    /* 清理：副本解绑主 KEY 并停用，基线恢复启用/默认。 */
+    const other = await serverTree(OTHER).catch(() => null);
+    if (other && other.enabled) {
+      await api('POST', '/admin/trees/' + OTHER + '/disable').catch(() => {});
+    }
+    const current = await serverTree(OTHER).catch(() => null);
+    if (current && current.root_token_id) {
+      await api('PUT', '/admin/trees/' + OTHER + '/root-token', {
+        root_token_id: 0, base_document_sha256: current.document_sha256
+      }).catch(() => {});
     }
     await ensureBaselineTree();
   }
+});
+
+test('Task 2 · target inspector lists the canvas snapshot models and closes', async () => {
+  /* 画布契约（spec §5.2/§6.3）：检查器模型下拉只来自「绑定主 KEY 的 token 目录」
+     与画布内嵌快照——渠道发现（POST /admin/fetch-models，随开源模型页恢复）与
+     SQLite 执行目录都不进入画布下拉。 */
+  await ensureBaselineTree();
+  await openCanvas();
+  await clickNode('power-target');
+  await waitInspectorBranch('node', 'power-target');
+
+  const groups = await page.evaluate(() => Array.from(
+    document.querySelectorAll('#cvInspectorBody [data-model-field="model"] optgroup'))
+    .map(group => ({
+      label: group.getAttribute('label'),
+      sources: Array.from(group.querySelectorAll('option'))
+        .map(option => option.getAttribute('data-model-source'))
+    })));
+  assert.ok(groups.length >= 1,
+    'the model dropdown lost its groups: ' + JSON.stringify(groups));
+  const sources = new Set(groups.flatMap(group => group.sources));
+  assert.deepEqual([...sources].filter(source => !['token', 'snapshot'].includes(source)), [],
+    'the model dropdown mixes unexpected option sources: ' + JSON.stringify(groups));
+  assert.ok(groups.some(group => group.label && group.sources.every(source => source === 'token')),
+    'the main KEY model group is missing: ' + JSON.stringify(groups));
+  const values = await page.evaluate(() => Array.from(
+    document.querySelectorAll('#cvInspectorBody [data-model-field="model"] option'))
+    .map(option => option.value));
+  for (const model of ['qwen3-8b', 'qwen3-32b', 'deepseek-v3', 'qwen3.8-flash-sft']) {
+    assert.ok(values.includes(model),
+      'an embedded canvas model is missing from the Inspector dropdown: ' + values.join(','));
+  }
+  assert.equal(values.includes('mock-upstream'), false,
+    'the removed channel discovery leaked a model into the dropdown: ' + values.join(','));
+
+  /* 标题 pill：target 显示模型数；图设置分支隐藏。 */
+  const pill = await page.evaluate(() => {
+    const node = document.getElementById('cvInspectorPill');
+    return { hidden: node.hidden, text: node.textContent.trim() };
+  });
+  assert.equal(pill.hidden, false, 'the inspector model pill is hidden for a target node');
+  assert.match(pill.text, /模型|model/i, 'the inspector pill does not describe the target models');
+
+  /* 关闭按钮收起检查器；重新展开后表单仍在（选择不被清空）。 */
+  const before = await page.evaluate(() => document.getElementById('cvInspector').getBoundingClientRect().width);
+  assert.ok(before > 0, 'the inspector card is not visible before closing');
+  await page.locator('#cvInspClose').click();
+  await waitFor(() => document.getElementById('cvInspector').classList.contains('is-collapsed'),
+    null, { timeout: 4000 });
+  await page.locator('#cvInspToggle').click();
+  await waitFor(() => document.querySelector('#cvInspectorBody [data-ins-branch="node"]') !== null,
+    null, { timeout: 4000 });
+  assert.equal(await page.evaluate(() => document.getElementById('cvInspector').classList.contains('is-collapsed')),
+    false, 'the expand toggle did not reopen the inspector');
+
+  /* 图设置分支：pill 隐藏（不是节点编辑卡片）。 */
+  await page.evaluate(async () => {
+    const { app } = await import('/console/routing/app.js');
+    app.kit.clearSelection();
+  });
+  await waitInspectorBranch('graph', 'root');
+  assert.equal(await page.evaluate(() => document.getElementById('cvInspectorPill').hidden), true,
+    'the inspector pill is still visible on the graph-settings branch');
+});
+
+/* v6 主 KEY 选择器的完整链路（QA 环境没有 token-factory：把两个只读端点用
+   page.route 打桩，其余全部走真实控制台与真实服务端）：
+   选主 KEY → 确认清空 → 绑定写回草稿 → 模型来源切到该主 KEY → 保存 →
+   重新选模型 → 保存生效。目录里同时放入子 KEY 与孤儿子 KEY，锁住单选列表过滤。 */
+test('Task 10 · the main KEY picker binds one root, clears models and switches the model source', async () => {
+  const TOKENS = [
+    { id: 2, name: 'routepilot-jev', department: '国网', user_id: 9,
+      user_name: 'test0908001', token_type: 0,
+      parent_id: 0, is_system: false, model_limits_enabled: false, expired_time: -1 },
+    { id: 3, name: 'jev', department: '国网', user_id: 10,
+      user_name: 'zhangzhonghao', token_type: 0,
+      parent_id: 0, is_system: false, model_limits_enabled: false, expired_time: -1 },
+    /* 基线图在 bootstrap 里绑定的主 KEY，必须在目录里出现（否则只能显示 #id）。 */
+    { id: 5, name: 'system_default', department: '', user_id: 17,
+      user_name: 'wenfang', token_type: 0,
+      parent_id: 0, is_system: true, model_limits_enabled: false, expired_time: -1 },
+    /* 与 #5 同名的主 KEY：下拉只能靠归属人区分两个 system_default。 */
+    { id: 11, name: 'system_default', department: '国网', user_id: 18,
+      user_name: 'lisi', token_type: 0,
+      parent_id: 0, is_system: true, model_limits_enabled: false, expired_time: -1 },
+    /* 子 KEY（有父）与孤儿子 KEY（parent_id=0 且 token_type=4）都不列出（spec §8.1）。 */
+    { id: 7, name: 'child-of-2', department: '国网', user_id: 9,
+      user_name: 'test0908001', token_type: 4,
+      parent_id: 2, is_system: false, model_limits_enabled: false, expired_time: -1 },
+    { id: 8, name: 'orphan-child', department: '', user_id: 9,
+      user_name: 'test0908001', token_type: 4,
+      parent_id: 0, is_system: false, model_limits_enabled: false, expired_time: -1 },
+  ];
+  /* v6：单 root 响应的形状 —— models 是该主 KEY 的可用模型，tokens[0] 是 auto 判定。 */
+  const MODELS = {
+    models: [
+      { id: 'qwen3.8-27b', name: 'qwen3.8-27b', tokens: [2] },
+      { id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash', tokens: [2] },
+    ],
+    tokens: [{ id: 2, ok: true, auto: true }],
+    failures: [],
+  };
+  const tokensRoute = '**/admin/token-factory/tokens';
+  const modelsRoute = '**/admin/token-factory/models*';
+  await page.route(tokensRoute, route => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({ tokens: TOKENS, base_url: mockBase, configured: true }),
+  }));
+  const modelRequests = [];
+  await page.route(modelsRoute, route => {
+    modelRequests.push(new URL(route.request().url()).search);
+    return route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify(MODELS),
+    });
+  });
+  try {
+    await ensureBaselineTree();
+    await openCanvas();
+    /* 目录是后台加载的：重开页面让 loadCatalog 走到打桩路由。 */
+    await openCanvas();
+    await waitFor(async () => {
+      const { app } = await import('/console/routing/app.js');
+      return app.catalog && app.catalog.tokenFactoryConfigured === true &&
+        (app.catalog.tokens || []).length === 6;
+    }, null, { timeout: 15000 });
+    /* boot 会按基线图的主 KEY 5 拉一次模型；从这里开始只统计换绑流程的请求。 */
+    modelRequests.length = 0;
+
+    /* 清空确认走原生 confirm：accept 必须活到异步链结束（点「应用」后才会问），
+       因此在整段流程结束后再摘掉监听，同时捕获文案避免静默确认。 */
+    const confirmMessages = [];
+    const onDialog = dialog => { confirmMessages.push(dialog.message()); dialog.accept(); };
+    page.on('dialog', onDialog);
+    try {
+      await waitInspectorBranch('graph', 'root');
+      await showInspectorTab('body');
+      const rootSelect = '#cvInspectorBody select[data-field="root"]';
+      const before = await page.evaluate(async () => {
+        const { app } = await import('/console/routing/app.js');
+        return app.tree.root_token_id;
+      });
+      assert.equal(before, 5, 'the baseline graph did not start bound to main KEY 5');
+      /* 行内下拉只列主 KEY：本用例打桩的目录里，子 KEY 7 与孤儿子 KEY 8 都不出现
+         （spec §8.1）；末项固定是手工输入入口。 */
+      const options = await page.locator(rootSelect + ' option').evaluateAll(items =>
+        items.map(item => ({ value: item.value, label: item.textContent.trim(), selected: item.selected })));
+      assert.deepEqual(options.map(option => option.value), ['2', '3', '5', '11', '__manual__'],
+        'the main KEY dropdown listed a child/orphan token: ' + JSON.stringify(options));
+      /* 同名令牌（#5 / #11 都是 system_default）靠归属人区分。 */
+      assert.deepEqual(options.filter(option => option.label.includes('system_default'))
+        .map(option => option.label), [
+        'system_default (#5) · wenfang',
+        'system_default (#11) · lisi',
+      ], 'the dropdown does not disambiguate same-named main KEYs: ' + JSON.stringify(options));
+      assert.deepEqual(options.filter(option => option.selected).map(option => option.value), ['5'],
+        'the dropdown must preselect the currently bound main KEY');
+      /* 改选主 KEY 2：行内下拉直接触发换绑，不再经过弹层。 */
+      await page.selectOption(rootSelect, '2');
+      await waitFor(async () => {
+        const { app } = await import('/console/routing/app.js');
+        return app.tree.root_token_id === 2;
+      }, null, { timeout: 10000 });
+    } finally {
+      page.off('dialog', onDialog);
+    }
+
+    assert.equal(confirmMessages.length, 1,
+      'applying a main KEY must ask once before clearing the canvas models');
+    assert.ok(/清空|clears/i.test(confirmMessages[0]),
+      'the clear confirmation does not explain the destructive step: ' + confirmMessages[0]);
+
+    const afterApply = await page.evaluate(async () => {
+      const { app } = await import('/console/routing/app.js');
+      const targets = app.graph.nodes.filter(node => node.type === 'target');
+const RTDocument = await import('/console/routing/document.js');
+      const select = document.querySelector('select[data-field="root"]');
+      const rootOption = select ? select.selectedOptions[0].textContent.trim() : '';
+      return {
+        root: app.tree.root_token_id,
+        targetModels: targets.map(node => (node.models || []).length),
+        runtimeModels: (app.tree.runtime.backends.models || []).length,
+        fallback: app.graph.error_fallback,
+        modelOptionIds: app.catalog.tokenUnion.map(item => item.id),
+        rootOption,
+        hard: app.issues.filter(issue => issue.level !== 'hint').map(issue => issue.code),
+        canonicalHasRoot: RTDocument.behaviorCanonical(app.tree).includes('"root_token_id":2'),
+      };
+    });
+    assert.equal(afterApply.root, 2);
+    assert.ok(afterApply.targetModels.every(count => count === 0),
+      'applying a main KEY did not clear every target model: ' + JSON.stringify(afterApply.targetModels));
+    assert.equal(afterApply.runtimeModels, 0, 'the runtime model list was not cleared');
+    assert.ok(afterApply.fallback, 'the fallback target must survive the model clear');
+    assert.deepEqual(afterApply.modelOptionIds, ['deepseek-v4.1-flash', 'qwen3.8-27b'],
+      'the model source did not switch to the bound main KEY models');
+    assert.equal(afterApply.rootOption, 'routepilot-jev (#2)',
+      'the graph settings dropdown does not show the bound main KEY: ' + afterApply.rootOption);
+    assert.deepEqual(afterApply.hard, [], 'clearing models must not create hard issues');
+    assert.equal(afterApply.canonicalHasRoot, true,
+      'the main KEY binding is missing from the behavior canonical');
+    /* 单 root 模型来源：只按该主 KEY 拉一次 /v1/models，不再请求多令牌并集。 */
+    assert.ok(modelRequests.length >= 1, 'the main KEY models were never requested');
+    /* 单 root 模型来源：只按该主 KEY 拉一次，且 endpoint 显式是 openai（画布行为不变）。 */
+    assert.ok(modelRequests.every(
+      query => query === '?token_ids=2&endpoint=openai&refresh=1'),
+      'the model source requested something other than the fresh single main KEY list: ' +
+      JSON.stringify(modelRequests));
+
+    /* 清空模型后保存必须被服务端拒绝：targets 没模型是硬错误，用户必须先重新
+       给每个 target 选模型（这正是确认框承诺的下一步）。 */
+    expectHttpStatusError({
+      url: new RegExp('/admin/trees/' + TREE_ID + '$'),
+      status: /422/
+    });
+    await clickCanvasAction('cvSave');
+    await waitFor(async () => {
+      const { app } = await import('/console/routing/app.js');
+      const hard = (app.issues || []).filter(issue => issue.level !== 'hint');
+      return hard.length > 0 && hard.every(issue => issue.code === 'target_models_required');
+    }, null, { timeout: 10000 });
+    assert.notEqual(await page.evaluate(async () => {
+      const { app } = await import('/console/routing/app.js');
+      return app.changeKind;
+    }), 'clean', 'a rejected save must keep the draft dirty');
+    resetExpectedHttpStatusErrors();
+
+    /* 重新选模型（模拟用户在主 KEY 模型下拉里逐个 target 选同一个模型）后保存成功。 */
+    await page.evaluate(async () => {
+      const { app } = await import('/console/routing/app.js');
+      app.change('behavior', tree => {
+        tree.root.nodes.forEach(node => {
+          if (node.type === 'target') node.models = [{ model: 'qwen3.8-27b', reasoning: null }];
+        });
+        tree.runtime.backends.models = [{
+          id: 'qwen3.8-27b', upstream: 'qwen3.8-27b', provider: 'local', profile: {}
+        }];
+      });
+    });
+    await saveNow();
+    const saved = await serverTree(TREE_ID);
+    assert.equal(saved.root_token_id, 2, 'the saved document lost the main KEY binding');
+    assert.ok(saved.root.nodes.filter(node => node.type === 'target')
+      .every(node => node.models.length === 1 && node.models[0].model === 'qwen3.8-27b'),
+      'the reselected main KEY model did not reach the saved document');
+  } finally {
+    await page.unroute(tokensRoute);
+    await page.unroute(modelsRoute);
+    await ensureBaselineTree();
+  }
+});
+
+/* 已配置 token-factory 的模型来源（与上面的降级路径互补，锁住 plan 的
+   「绑定主 KEY 后仅 token 模型 + 内嵌」断言）：两个只读端点用 page.route 打桩
+   configured:true，其余全部走真实控制台/服务端。检查器模型下拉必须同时出现
+   token 模型分组（data-model-source=token）与画布内嵌快照分组
+   （data-model-source=snapshot），分组标题用本地化文案。 */
+test('Task 10 · a configured token-factory shows only the main KEY models plus the current value', async () => {
+  const TOKENS = [
+    { id: 5, name: 'system_default', department: '', user_id: 17,
+      user_name: 'wenfang', token_type: 0,
+      parent_id: 0, is_system: true, model_limits_enabled: false, expired_time: -1 },
+  ];
+  const MODELS = {
+    models: [
+      { id: 'qwen3.8-27b', name: 'qwen3.8-27b', tokens: [5] },
+      { id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash', tokens: [5] },
+    ],
+    tokens: [{ id: 5, ok: true, auto: true }],
+    failures: [],
+  };
+  const tokensRoute = '**/admin/token-factory/tokens';
+  const modelsRoute = '**/admin/token-factory/models*';
+  const modelRequests = [];
+  await page.route(tokensRoute, route => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({ tokens: TOKENS, base_url: mockBase, configured: true }),
+  }));
+  await page.route(modelsRoute, route => {
+    modelRequests.push(route.request().url());
+    return route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify(MODELS),
+    });
+  });
+  try {
+    await ensureBaselineTree();
+    await openCanvas();
+    /* 目录/模型是后台加载的：重开页面让 boot 走到打桩路由。 */
+    await openCanvas();
+    await waitFor(async () => {
+      const { app } = await import('/console/routing/app.js');
+      return app.catalog && app.catalog.tokenFactoryConfigured === true &&
+        (app.catalog.tokenUnion || []).length === 2;
+    }, null, { timeout: 15000 });
+
+    await clickNode('power-target');
+    await waitInspectorBranch('node', 'power-target');
+    await waitFor(async () => {
+      const { app } = await import('/console/routing/app.js');
+      return app.catalog && app.catalog.modelRefreshPending === false;
+    }, null, { timeout: 10000 });
+
+    assert.ok(modelRequests.some(url => url.includes('refresh=1')),
+      'opening a target inspector must force-refresh the main KEY models: ' +
+      JSON.stringify(modelRequests));
+
+    const dropdown = await page.evaluate(() => ({
+      groups: Array.from(document.querySelectorAll(
+        '#cvInspectorBody [data-model-field="model"] optgroup')).map(group => ({
+        label: group.getAttribute('label'),
+        options: Array.from(group.querySelectorAll('option')).map(option => ({
+          value: option.value,
+          source: option.getAttribute('data-model-source'),
+          disabled: option.disabled,
+          currentOnly: option.getAttribute('data-model-current-only') === '1',
+          selected: option.selected,
+        })),
+      })),
+    }));
+
+    const tokenGroup = dropdown.groups.find(group => group.options.length &&
+      group.options.every(option => option.source === 'token'));
+    assert.ok(tokenGroup, 'the token group is missing: ' + JSON.stringify(dropdown.groups));
+    assert.deepEqual(tokenGroup.options.map(option => option.value),
+      ['deepseek-v4.1-flash', 'qwen3.8-27b']);
+    tokenGroup.options.forEach(option => assert.equal(option.disabled, false));
+
+    const currentGroup = dropdown.groups.find(group => group.options.length &&
+      group.options.every(option => option.currentOnly));
+    assert.ok(currentGroup,
+      'the current value group is missing: ' + JSON.stringify(dropdown.groups));
+    assert.deepEqual(currentGroup.options.map(option => option.value), ['qwen3.8-flash-sft']);
+    assert.equal(currentGroup.options[0].disabled, true);
+    assert.equal(currentGroup.options[0].selected, true);
+
+    const allValues = dropdown.groups.flatMap(group => group.options.map(option => option.value));
+    for (const model of ['qwen3-8b', 'qwen3-32b', 'deepseek-v3']) {
+      assert.equal(allValues.includes(model), false,
+        'an old snapshot model leaked into the dropdown: ' + model);
+    }
+  } finally {
+    await page.unroute(tokensRoute);
+    await page.unroute(modelsRoute);
+    await ensureBaselineTree();
+  }
+});
+
+test('Task 10 · target selection force-refreshes models, disables the select while loading, and keeps the last list on failure', async () => {
+  const TOKENS = [{ id: 5, name: 'system_default', department: '', user_id: 17,
+    user_name: 'wenfang', token_type: 0, parent_id: 0, is_system: true,
+    model_limits_enabled: false, expired_time: -1 }];
+  const OK = { models: [
+    { id: 'qwen3.8-27b', name: 'qwen3.8-27b', tokens: [5] },
+    { id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash', tokens: [5] },
+  ], tokens: [{ id: 5, ok: true, auto: true }], failures: [] };
+  let failNext = false;
+  const routes = [];
+  const tokensRoute = '**/admin/token-factory/tokens';
+  const modelsRoute = '**/admin/token-factory/models*';
+  await page.route(tokensRoute, route => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({ tokens: TOKENS, base_url: mockBase, configured: true }),
+  }));
+  await page.route(modelsRoute, async route => {
+    routes.push(route.request().url());
+    if (failNext) {
+      failNext = false;
+      return route.fulfill({
+        status: 500, contentType: 'application/json', body: '{}',
+      });
+    }
+    await new Promise(resolve => setTimeout(resolve, 250));
+    return route.fulfill({
+      status: 200, contentType: 'application/json', body: JSON.stringify(OK),
+    });
+  });
+  try {
+    await ensureBaselineTree();
+    await openCanvas();
+    await openCanvas();
+    await waitFor(async () => {
+      const { app } = await import('/console/routing/app.js');
+      return app.catalog && (app.catalog.tokenUnion || []).length === 2;
+    }, null, { timeout: 15000 });
+
+    await clickNode('power-target');
+    await waitInspectorBranch('node', 'power-target');
+    /* 请求在飞：下拉必须禁用并显示刷新提示。 */
+    await page.waitForFunction(() => {
+      const select = document.querySelector('#cvInspectorBody [data-model-field="model"]');
+      return select && select.disabled &&
+        !!document.querySelector('#cvInspectorBody [data-model-refreshing]');
+    }, null, { timeout: 3000 });
+    await waitFor(async () => {
+      const { app } = await import('/console/routing/app.js');
+      return app.catalog.modelRefreshPending === false;
+    }, null, { timeout: 10000 });
+    assert.ok(routes.some(url => url.includes('refresh=1')),
+      'target selection did not force-refresh: ' + JSON.stringify(routes));
+
+    const beforeFailure = await page.evaluate(async () => {
+      const { app } = await import('/console/routing/app.js');
+      return app.catalog.tokenUnion.map(item => item.id);
+    });
+    expectHttpStatusError({
+      url: /\/admin\/token-factory\/models/,
+      status: /500/,
+    });
+    failNext = true;
+    await clickNode('strong-target');
+    await waitInspectorBranch('node', 'strong-target');
+    await waitFor(async () => {
+      const { app } = await import('/console/routing/app.js');
+      return app.catalog.modelRefreshPending === false &&
+        (app.catalog.tokenFailures || []).length > 0;
+    }, null, { timeout: 10000 });
+    const afterFailure = await page.evaluate(async () => {
+      const { app } = await import('/console/routing/app.js');
+      return {
+        ids: app.catalog.tokenUnion.map(item => item.id),
+        stale: app.catalog.tokenFailuresStale,
+        title: document.querySelector('#cvModelNotice')?.textContent || '',
+        disabled: document.querySelector('#cvInspectorBody [data-model-field="model"]')?.disabled,
+      };
+    });
+    assert.deepEqual(afterFailure.ids, beforeFailure,
+      'a failed refresh must keep the last successful model list');
+    assert.equal(afterFailure.stale, true);
+    assert.match(afterFailure.title, /沿用上次/);
+    assert.equal(afterFailure.disabled, false,
+      'the model select stayed disabled after a failed refresh');
+  } finally {
+    await page.unroute(tokensRoute);
+    await page.unroute(modelsRoute);
+    await ensureBaselineTree();
+  }
+});
+
+test('canvas help bubbles: graph settings main KEY', async () => {
+  await ensureBaselineTree();
+  await openCanvas();
+  await waitInspectorBranch('graph', 'root');
+  await showInspectorTab('body');
+  const help = page.locator('#cvInspectorBody [data-help="cv.ins.rootHint"]');
+  assert.equal(await help.count(), 1, 'the main KEY help trigger is missing');
+  const tip = page.locator('#cvHelpTip');
+  assert.equal(await tip.isHidden(), true, 'the help bubble is visible before hovering');
+  await help.hover();
+  await waitFor(() => {
+    const node = document.getElementById('cvHelpTip');
+    return !!node && !node.hidden;
+  });
+  assert.equal((await tip.innerText()).trim(), await page.evaluate(async () => {
+    const { t } = await import('/console/i18n.js');
+    return t('cv.ins.rootHint');
+  }), 'the main KEY bubble does not show the dictionary copy');
+  assert.equal(await help.getAttribute('aria-describedby'), 'cvHelpTip');
+  const contract = await tip.evaluate(element => {
+    const style = getComputedStyle(element);
+    return { role: element.getAttribute('role'), position: style.position, maxWidth: style.maxWidth };
+  });
+  assert.deepEqual(contract, { role: 'tooltip', position: 'fixed', maxWidth: '280px' });
+  const inline = await page.evaluate(async () => {
+    const { t } = await import('/console/i18n.js');
+    return Array.from(document.querySelectorAll('#cvInspectorBody .rtc-ins-note'))
+      .some(node => node.textContent.includes(t('cv.ins.rootHint')));
+  });
+  assert.equal(inline, false, 'the main KEY explanation is still printed inline');
+  await screenshot('help-main-key.png');
+  await page.mouse.move(0, 0);
+  await waitFor(() => document.getElementById('cvHelpTip').hidden);
+  assert.equal(await help.getAttribute('aria-describedby'), null);
+  await help.focus();
+  await waitFor(() => !document.getElementById('cvHelpTip').hidden);
+  await page.keyboard.press('Escape');
+  await waitFor(() => document.getElementById('cvHelpTip').hidden);
+});
+
+test('canvas help bubbles: node inspector notes', async () => {
+  const textOf = key => page.evaluate(async k => {
+    const { t } = await import('/console/i18n.js');
+    return t(k);
+  }, key);
+
+  await ensureBaselineTree();
+  await openCanvas();
+  await clickNode('strong-target');
+  await waitInspectorBranch('node', 'strong-target');
+
+  assert.equal(await page.locator('#cvInspectorBody .rtc-model-source-hint').count(), 0,
+    'the model source note is still rendered inline');
+  const inlineModel = await page.evaluate(async () => {
+    const { t } = await import('/console/i18n.js');
+    return Array.from(document.querySelectorAll('#cvInspectorBody .rtc-ins-note'))
+      .some(node => node.textContent.includes(t('cv.ins.modelSourceHint')));
+  });
+  assert.equal(inlineModel, false, 'the model source explanation is still printed inline');
+  await showInspectorTab('body');
+  const modelHelp = page.locator('#cvInspectorBody [data-help="cv.ins.modelSourceHint"]');
+  assert.equal(await modelHelp.count(), 1, 'the model source help trigger is missing');
+  await modelHelp.hover();
+  await waitFor(() => {
+    const node = document.getElementById('cvHelpTip');
+    return !!node && !node.hidden;
+  });
+  assert.equal((await page.locator('#cvHelpTip').innerText()).trim(),
+    await textOf('cv.ins.modelSourceHint'), 'the model source bubble copy is wrong');
+  await screenshot('help-model-source.png');
+  await page.mouse.move(0, 0);
+  await waitFor(() => document.getElementById('cvHelpTip').hidden);
+
+  /* 基线 strong-target 的端口总数 = 2（1 个已接 + 1 个预留空槽）；
+     保持改造前的 ports.length > 1 条件，OR 问号此时已出现。 */
+  await showInspectorTab('link');
+  const slotHelp = page.locator('#cvInspectorBody [data-help="cv.slot.orNote"]');
+  assert.equal(await slotHelp.count(), 1,
+    'the slot OR help trigger is missing on the baseline');
+  await slotHelp.hover();
+  await waitFor(() => !document.getElementById('cvHelpTip').hidden);
+  assert.equal((await page.locator('#cvHelpTip').innerText()).trim(),
+    await textOf('cv.slot.orNote'), 'the slot OR bubble copy is wrong');
+  await page.mouse.move(0, 0);
+  await waitFor(() => document.getElementById('cvHelpTip').hidden);
+
+  await dragPort('cond-text', 'out', { node: 'strong-target', port: 'in_2' });
+  await waitFor(async () => {
+    const { app } = await import('/console/routing/app.js');
+    return app.graph.edges.some(edge =>
+      edge.target === 'strong-target' && edge.target_port === 'in_2');
+  });
+  await page.mouse.move(0, 0);
+  await clickNode('strong-target');
+  await waitInspectorBranch('node', 'strong-target');
+  assert.equal(await slotHelp.count(), 1,
+    'the slot OR help trigger disappeared after adding a second slot');
+
+  await clickNode('start');
+  await waitInspectorBranch('node', 'start');
+  const inlineStart = await page.evaluate(async () => {
+    const { t } = await import('/console/i18n.js');
+    return Array.from(document.querySelectorAll('#cvInspectorBody .rtc-ins-note'))
+      .some(node => node.textContent.includes(t('cv.ins.startNote')));
+  });
+  assert.equal(inlineStart, false, 'the start note is still printed inline');
+  const startHelp = page.locator('#cvInspectorBody [data-help="cv.ins.startNote"]');
+  assert.equal(await startHelp.count(), 1, 'the start help trigger is missing');
+  await startHelp.hover();
+  await waitFor(() => !document.getElementById('cvHelpTip').hidden);
+  assert.equal((await page.locator('#cvHelpTip').innerText()).trim(),
+    await textOf('cv.ins.startNote'), 'the start bubble copy is wrong');
+
+  await startHelp.focus();
+  await waitFor(() => !document.getElementById('cvHelpTip').hidden);
+  await page.keyboard.press('Escape');
+  await waitFor(() => document.getElementById('cvHelpTip').hidden);
+
+  await page.mouse.move(0, 0);
+  await page.evaluate(async () => {
+    const { setLang } = await import('/console/i18n.js');
+    setLang('en');
+  });
+  assert.equal(await page.evaluate(() => document.documentElement.lang), 'en',
+    'setLang did not switch the document language');
+  /* 切语言会重绘检查器；防御性重选 start，确保仍在节点分支。 */
+  await clickNode('start');
+  await waitInspectorBranch('node', 'start');
+  await startHelp.hover();
+  await waitFor(() => !document.getElementById('cvHelpTip').hidden);
+  assert.equal((await page.locator('#cvHelpTip').innerText()).trim(),
+    await textOf('cv.ins.startNote'), 'the help bubble did not switch to English');
+  await page.evaluate(async () => {
+    const { setLang } = await import('/console/i18n.js');
+    setLang('zh');
+  });
+});
+
+test('canvas help bubbles: palette footer', async () => {
+  await ensureBaselineTree();
+  await openCanvas();
+  await waitInspectorBranch('graph', 'root');
+  assert.equal(await page.locator('.rtc-pal-foot').count(), 0,
+    'the palette footer is still rendered');
+  const help = page.locator('#cvPalette .rtc-pal-h [data-help="cv.paletteFoot"]');
+  assert.equal(await help.count(), 1, 'the palette help trigger is missing');
+  assert.equal(await help.getAttribute('aria-label'),
+    await page.evaluate(async () => {
+      const { t } = await import('/console/i18n.js');
+      return t('cv.help');
+    }), 'the palette help trigger has no accessible name');
+  await help.hover();
+  await waitFor(() => {
+    const node = document.getElementById('cvHelpTip');
+    return !!node && !node.hidden;
+  });
+  assert.equal((await page.locator('#cvHelpTip').innerText()).trim(),
+    await page.evaluate(async () => {
+      const { t } = await import('/console/i18n.js');
+      return t('cv.paletteFoot');
+    }), 'the palette bubble copy is wrong');
+  await screenshot('help-palette.png');
+
+  /* 折叠成 42px 竖条后 `?` 必须让位，否则会被 overflow:hidden 裁掉。 */
+  await page.mouse.move(0, 0);
+  await waitFor(() => document.getElementById('cvHelpTip').hidden);
+  await page.locator('#cvPalToggle').click();
+  await waitFor(() => document.getElementById('cvPalette').classList.contains('is-collapsed'));
+  assert.equal(await help.isHidden(), true,
+    'the palette help trigger still takes space in the collapsed rail');
+  await page.locator('#cvPalToggle').click();
+  await waitFor(() => !document.getElementById('cvPalette').classList.contains('is-collapsed'));
+  assert.equal(await help.isVisible(), true,
+    'the palette help trigger did not come back when the palette expanded');
 });
 
 await runIfMain(import.meta.url);

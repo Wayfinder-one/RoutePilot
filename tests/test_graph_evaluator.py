@@ -42,6 +42,8 @@ from router.routing.types import (
 )
 from router.upstream.catalog import Backend
 
+from tests.routing_fixtures import test_request_facts
+
 FIXTURES = Path(__file__).parent / "fixtures"
 POWER_GRAPH = json.loads((FIXTURES / "graph_power.json").read_text(encoding="utf-8"))
 SCENARIO_DATA = json.loads((FIXTURES / "graph_scenarios.json").read_text(encoding="utf-8"))
@@ -85,17 +87,15 @@ class FakeJev:
 
 
 class RecordingBalancer(LoadBalancer):
-    """记录 acquire 的 models/preferred/dry_run/scope，其余调度语义复用真实 LoadBalancer。"""
-
-    def __init__(self, breaker=None):
-        super().__init__(breaker)
+    def __init__(self):
+        super().__init__()
         self.calls = []
 
-    def acquire(self, models, *, preferred=None, dry_run=False, scope=''):
-        self.calls.append({"models": list(models), "preferred": preferred,
-                           "dry_run": dry_run, "scope": scope})
-        return super().acquire(
-            models, preferred=preferred, dry_run=dry_run, scope=scope)
+    def acquire(self, models, *, dry_run=False, scope=""):
+        self.calls.append({
+            "models": list(models), "dry_run": dry_run, "scope": scope,
+        })
+        return super().acquire(models, dry_run=dry_run, scope=scope)
 
 
 class RecordingAffinity(SessionAffinity):
@@ -104,39 +104,28 @@ class RecordingAffinity(SessionAffinity):
         self.gets = []
         self.puts = []
 
-    def get(self, session_id, *, tree_revision, policy_path, allowed_models, touch=True):
+    def get(self, session_id, *, tree_revision, touch=True):
         self.gets.append({
             "session_id": session_id,
             "tree_revision": tree_revision,
-            "policy_path": policy_path,
-            "allowed_models": list(allowed_models),
             "touch": touch,
         })
         return super().get(
-            session_id,
-            tree_revision=tree_revision,
-            policy_path=policy_path,
-            allowed_models=allowed_models,
-            touch=touch,
-        )
+            session_id, tree_revision=tree_revision, touch=touch)
 
-    def put(self, session_id, model, *, target_id, tree_revision, policy_path, ttl_seconds):
+    def put_if_absent(
+        self, session_id, model, *, target_id, tree_revision, ttl_seconds,
+    ):
         self.puts.append({
             "session_id": session_id,
             "model": model,
             "target_id": target_id,
             "tree_revision": tree_revision,
-            "policy_path": policy_path,
             "ttl_seconds": ttl_seconds,
         })
-        return super().put(
-            session_id,
-            model,
-            target_id=target_id,
-            tree_revision=tree_revision,
-            policy_path=policy_path,
-            ttl_seconds=ttl_seconds,
-        )
+        return super().put_if_absent(
+            session_id, model, target_id=target_id,
+            tree_revision=tree_revision, ttl_seconds=ttl_seconds)
 
 
 #: 求值层测试只关心拓扑：运行字段给最小合法值（快照的 backends/jev 另行传入）。
@@ -197,18 +186,31 @@ def run_evaluate(
     *,
     tree=None,
     text=None,
+    request=None,
     now=None,
     input_tokens=1024,
     trace_sink=None,
+    request_facts=None,
 ):
-    """求值层入口：直接返回 GraphOutcome + 本次求值写入的机器事件。"""
+    """求值层入口：直接返回 GraphOutcome + 本次求值写入的机器事件。
+
+    ``request`` 显式给出时按原样交给求值层（窗口已在构造时算好）；否则用公开
+    构造函数 ``RoutingRequest.from_text`` 建一个，测试从不直接实例化原始文本请求。
+    ``request_facts`` 只在本 helper 内缺省，生产代码没有事实默认值。
+    """
     scenario = SCENARIO_BY_ID[scenario_id]
     jev = FakeJev(scenario)
     snapshot = make_snapshot(power_tree() if tree is None else tree, input_tokens=input_tokens)
+    if request_facts is None:
+        request_facts = test_request_facts()
+    if request is None:
+        request = RoutingRequest.from_text(
+            snapshot, scenario["text"] if text is None else text,
+            request_facts=request_facts)
     trace = [] if trace_sink is None else trace_sink
     outcome = asyncio.run(GraphEvaluator(jev).evaluate(
         snapshot,
-        RoutingRequest(scenario["text"] if text is None else text),
+        request,
         now=datetime.fromisoformat(scenario["now"]) if now is None else now,
         trace_sink=trace,
     ))
@@ -228,6 +230,8 @@ def run_scenario(
     now=None,
     input_tokens=1024,
     trace_sink=None,
+    excluded_models=frozenset(),
+    request_facts=None,
 ):
     """组合根入口：真实 GraphEvaluator + ModelScheduler，供路由/试算测试复用。"""
     scenario = SCENARIO_BY_ID[scenario_id] if scenario is None else scenario
@@ -236,9 +240,14 @@ def run_scenario(
     affinity = RecordingAffinity() if affinity is None else affinity
     service = RoutingService(GraphEvaluator(jev), ModelScheduler(affinity, balancer))
     snapshot = make_snapshot(power_tree() if tree is None else tree, input_tokens=input_tokens)
+    if request_facts is None:
+        request_facts = test_request_facts()
     decision = asyncio.run(service.route(
         snapshot,
-        RoutingRequest(scenario["text"] if text is None else text, session_id=session_id),
+        RoutingRequest.from_text(
+            snapshot, scenario["text"] if text is None else text,
+            request_facts=request_facts,
+            session_id=session_id, excluded_models=excluded_models),
         now=datetime.fromisoformat(scenario["now"]) if now is None else now,
         dry_run=dry_run,
         trace_sink=trace_sink,
@@ -256,13 +265,17 @@ def evaluate_custom(
     text="",
     now=NOW,
     trace_sink=None,
+    request_facts=None,
 ):
     tree = custom_tree(nodes, edges, error_fallback=error_fallback, sticky=sticky)
     jev = FakeJev(scenario or {"answers": {}})
+    snapshot = make_snapshot(tree, periods=[])
     trace = [] if trace_sink is None else trace_sink
+    if request_facts is None:
+        request_facts = test_request_facts()
     outcome = asyncio.run(GraphEvaluator(jev).evaluate(
-        make_snapshot(tree, periods=[]),
-        RoutingRequest(text),
+        snapshot,
+        RoutingRequest.from_text(snapshot, text, request_facts=request_facts),
         now=now,
         trace_sink=trace,
     ))
@@ -283,15 +296,20 @@ def run_custom(
     balancer=None,
     affinity=None,
     trace_sink=None,
+    request_facts=None,
 ):
     tree = custom_tree(nodes, edges, error_fallback=error_fallback, sticky=sticky)
     jev = FakeJev(scenario or {"answers": {}})
     balancer = RecordingBalancer() if balancer is None else balancer
     affinity = RecordingAffinity() if affinity is None else affinity
     service = RoutingService(GraphEvaluator(jev), ModelScheduler(affinity, balancer))
+    snapshot = make_snapshot(tree, periods=[])
+    if request_facts is None:
+        request_facts = test_request_facts()
     decision = asyncio.run(service.route(
-        make_snapshot(tree, periods=[]),
-        RoutingRequest(text, session_id=session_id),
+        snapshot,
+        RoutingRequest.from_text(
+            snapshot, text, request_facts=request_facts, session_id=session_id),
         now=now,
         dry_run=dry_run,
         trace_sink=trace_sink,
@@ -355,7 +373,11 @@ def test_evaluate_without_active_tree_raises_no_active_tree():
         tree=None, backends=BACKENDS, time_periods=[], jev=None, capabilities={},
     )
     with pytest.raises(NoActiveTreeError):
-        asyncio.run(evaluator.evaluate(snapshot, RoutingRequest("你好"), now=NOW))
+        asyncio.run(evaluator.evaluate(
+            snapshot,
+            RoutingRequest.from_text(
+                snapshot, "你好", request_facts=test_request_facts()),
+            now=NOW))
 
 
 def test_evaluate_requires_compiled_snapshot_without_rebuilding_topology():
@@ -364,7 +386,11 @@ def test_evaluate_requires_compiled_snapshot_without_rebuilding_topology():
     snapshot = replace(make_snapshot(), compiled=None)
     evaluator = GraphEvaluator(FakeJev({"answers": {}}))
     with pytest.raises(RoutingMiss, match="compiled graph"):
-        asyncio.run(evaluator.evaluate(snapshot, RoutingRequest("你好"), now=NOW))
+        asyncio.run(evaluator.evaluate(
+            snapshot,
+            RoutingRequest.from_text(
+                snapshot, "你好", request_facts=test_request_facts()),
+            now=NOW))
 
 
 def test_wave_guard_rejects_more_than_32_waves():
@@ -420,7 +446,7 @@ def test_trace_events_follow_spec_schema_and_order():
     condition_events = [event for event in events if event["event"] == "condition"]
     assert [event["node_id"] for event in condition_events] == ["cond-peak", "cond-text"]
     for event in condition_events:
-        assert set(event) == {"event", "node_id", "source", "matched", "value"}
+        assert set(event) == {"event", "wave", "node_id", "source", "matched", "value"}
         assert isinstance(event["value"], bool)
 
     slot_events = [event for event in events if event["event"] == "slot"]
@@ -517,27 +543,33 @@ def test_direct_evaluation_emits_only_graph_stages():
 
 
 def test_window_is_applied_once_and_conditions_use_truncated_text(monkeypatch):
-    from router.routing.graph import evaluator as evaluator_module
+    from router.routing import types as types_module
 
-    real_apply_window = evaluator_module.apply_window
+    real_apply_window = types_module.apply_window
     calls = []
 
     def counting_apply_window(text, input_tokens):
         calls.append((text, input_tokens))
         return real_apply_window(text, input_tokens)
 
-    monkeypatch.setattr(evaluator_module, "apply_window", counting_apply_window)
+    # apply_window 只属于请求构造函数：求值层绝不再截断第二次。
+    monkeypatch.setattr(types_module, "apply_window", counting_apply_window)
 
     long_text = "无关铺垫" * 500 + "抢修" + "收尾说明" * 500
     expected_window = apply_window(long_text, 256)
     assert expected_window.truncated is True
     assert "抢修" not in expected_window.text
 
+    snapshot = make_snapshot(input_tokens=256)
+    routing_request = RoutingRequest.from_text(
+        snapshot, long_text, request_facts=test_request_facts())
     outcome, jev, events = run_evaluate(
-        "s1", text=long_text, input_tokens=256, now=NOW,
+        "s1", request=routing_request, input_tokens=256, now=NOW,
     )
     assert len(calls) == 1
-    assert jev.calls[0]["text"] == expected_window.text
+    assert routing_request.analysis_input == expected_window.text
+    assert jev.calls[0]["text"] == routing_request.analysis_input
+    assert routing_request.window.tokens_before == expected_window.tokens_before
 
     window_event = next(event for event in events if event["event"] == "window")
     assert window_event["truncated"] is True
@@ -601,6 +633,9 @@ def test_and_false_and_or_true_are_determined_early_and_never_flip():
     ]
     edges = [
         edge("e-start-q", "start", "out", "q", "in_1"),
+        # v7：condition 必须从 start 可达才会求值（浮空 condition 是非法图）。
+        edge("e-start-cond-true", "start", "out", "cond-true", "in_1"),
+        edge("e-start-cond-false", "start", "out", "cond-false", "in_1"),
         edge("e-cond-true-or", "cond-true", "out", "or-gate", "in_1"),
         edge("e-q-or", "q", "selected.easy", "or-gate", "in_2"),
         edge("e-cond-false-and", "cond-false", "out", "and-gate", "in_1"),
@@ -773,10 +808,12 @@ def test_wave_with_partial_answers_is_voided_without_filling_ports():
         edge("e-start-q2", "start", "out", "q2", "in_1"),
     ]
     tree = custom_tree(nodes, edges, error_fallback="t-safe")
+    snapshot = make_snapshot(tree, periods=[])
     trace = []
     outcome = asyncio.run(GraphEvaluator(_PartialJev()).evaluate(
-        make_snapshot(tree, periods=[]),
-        RoutingRequest("请求"),
+        snapshot,
+        RoutingRequest.from_text(
+            snapshot, "请求", request_facts=test_request_facts()),
         now=NOW,
         trace_sink=trace,
     ))
@@ -799,6 +836,7 @@ def test_multiple_true_slots_use_smallest_numeric_slot_as_via():
     edges = [
         # in_2 来自 start（恒 true），in_1 来自 condition（true）→ 必须选 in_1。
         edge("e-start-t", "start", "out", "t", "in_2"),
+        edge("e-start-cond", "start", "out", "cond", "in_1"),
         edge("e-cond-t", "cond", "out", "t", "in_1"),
     ]
     outcome, _jev, events = evaluate_custom(
@@ -848,3 +886,151 @@ def test_higher_priority_number_wins_and_candidates_sort_descending():
     assert [candidate["target_id"] for candidate in final_event["candidates"]] == [
         "t-high", "t-low",
     ]
+
+
+# ---------------------------------------------------------------------------
+# 条件到达语义（v7 §5.2）：condition 只在被真入边到达时求值，每请求一次
+# ---------------------------------------------------------------------------
+
+
+def test_conditions_evaluate_when_reached_from_start():
+    """start 种子让 condition 在第 0 轮第一遍扫描即求值，事件先于任何 wave 事件。"""
+    nodes = [
+        node("start", "start"),
+        node("cond", "condition", source="text", contains_any=["抢修"]),
+        node("q", "question", question_type="noul", instructions="继续？"),
+        node("t-cond", "target", priority=2, models=[{"model": "qwen3-32b"}]),
+        node("t-q", "target", priority=1, models=[{"model": "deepseek-v3"}]),
+    ]
+    edges = [
+        edge("e-start-cond", "start", "out", "cond", "in_1"),
+        edge("e-start-q", "start", "out", "q", "in_1"),
+        edge("e-cond-t", "cond", "out", "t-cond", "in_1"),
+        edge("e-q-t", "q", "yes", "t-q", "in_1", {"op": "gt", "value": 0.5}),
+    ]
+    outcome, _jev, events = evaluate_custom(
+        nodes, edges,
+        error_fallback="t-q",
+        scenario={"answers": {"q": {"yes": 0.9}}},
+        text="抢修请求",
+    )
+
+    conditions = [event for event in events if event["event"] == "condition"]
+    assert [(event["node_id"], event["wave"], event["value"]) for event in conditions] == [
+        ("cond", 0, True),
+    ]
+    first_wave = next(index for index, event in enumerate(events) if event["event"] == "wave")
+    assert events.index(conditions[0]) < first_wave
+    assert outcome.target.id == "t-cond"
+    assert Candidate("t-cond", 2, "cond", "in_1", 0) in outcome.candidates
+
+
+def test_condition_is_evaluated_once_per_request():
+    """两条真入边 + 跨波次反复到达：该 condition 每请求只求值一次（记忆化跨波次）。"""
+    nodes = [
+        node("start", "start"),
+        node("cond", "condition", source="text", contains_any=["抢修"]),
+        node("q", "question", question_type="choice", instructions="选择能力",
+             options=choice_options("easy", "strong")),
+        node("t-cond", "target", priority=2, models=[{"model": "qwen3-32b"}]),
+        node("t-q", "target", priority=1, models=[{"model": "deepseek-v3"}]),
+    ]
+    edges = [
+        edge("e-start-cond", "start", "out", "cond", "in_1"),
+        edge("e-q-cond", "q", "selected.strong", "cond", "in_2"),
+        edge("e-start-q", "start", "out", "q", "in_1"),
+        edge("e-cond-t", "cond", "out", "t-cond", "in_1"),
+        edge("e-q-t", "q", "selected.strong", "t-q", "in_1"),
+    ]
+    outcome, jev, events = evaluate_custom(
+        nodes, edges,
+        error_fallback="t-q",
+        scenario={"answers": {"q": {"probs": {"easy": 0.1, "strong": 0.9}}}},
+        text="抢修请求",
+    )
+
+    assert len(jev.calls) == 1
+    conditions = [
+        event for event in events
+        if event["event"] == "condition" and event["node_id"] == "cond"
+    ]
+    assert len(conditions) == 1
+    assert conditions[0]["wave"] == 0
+    assert Candidate("t-q", 1, "q", "in_1", 1) in outcome.candidates
+
+
+def test_chained_condition_evaluates_in_later_wave():
+    """question→condition：wave-0 无事件，wave-1 答案置真后求值且 wave==1。"""
+    nodes = [
+        node("start", "start"),
+        node("q", "question", question_type="noul", instructions="是否需要电力知识？"),
+        node("cond", "condition", source="text", contains_any=["抢修"]),
+        node("t-cond", "target", priority=1, models=[{"model": "deepseek-v3"}]),
+        node("safe", "target", priority=0, models=[{"model": "qwen3-8b"}]),
+    ]
+    edges = [
+        edge("e-start-q", "start", "out", "q", "in_1"),
+        edge("e-q-cond", "q", "yes", "cond", "in_1", {"op": "gt", "value": 0.5}),
+        edge("e-cond-t", "cond", "out", "t-cond", "in_1"),
+    ]
+    outcome, _jev, events = evaluate_custom(
+        nodes, edges,
+        error_fallback="safe",
+        scenario={"answers": {"q": {"yes": 0.9}}},
+        text="抢修请求",
+    )
+
+    conditions = [event for event in events if event["event"] == "condition"]
+    assert [(event["node_id"], event["wave"], event["value"]) for event in conditions] == [
+        ("cond", 1, True),
+    ]
+    # 第 0 轮入边 raw 仍是 unknown：条件不前移到阶段 0。
+    assert any(
+        event["event"] == "slot" and event["node_id"] == "cond"
+        and event["status"] == "unknown"
+        for event in events
+    )
+    assert outcome.target.id == "t-cond"
+    assert outcome.candidates == (Candidate("t-cond", 1, "cond", "in_1", 1),)
+
+
+def test_untaken_condition_emits_no_event():
+    """入边算子过滤为 false → 不求值、无事件，out 保持 UNKNOWN 走三值传播。"""
+    nodes = [
+        node("start", "start"),
+        node("cond", "condition", source="text", contains_any=["抢修"]),
+        node("t-cond", "target", priority=2, models=[{"model": "deepseek-v3"}]),
+        node("safe", "target", priority=1, models=[{"model": "qwen3-8b"}]),
+    ]
+    edges = [
+        # start.out 恒 true；`is false` 把这条入边过滤成 false → condition 永不被到达。
+        edge("e-start-cond", "start", "out", "cond", "in_1", {"op": "is", "value": False}),
+        edge("e-cond-t", "cond", "out", "t-cond", "in_1"),
+    ]
+    outcome, _jev, events = evaluate_custom(
+        nodes, edges, error_fallback="safe", text="抢修请求",
+    )
+
+    assert not [event for event in events if event["event"] == "condition"]
+    cond_slots = [
+        event for event in events
+        if event["event"] == "slot" and event["source"] == "cond"
+    ]
+    # 未到达 → out 仍是 None（UNKNOWN），绝不写成 false。
+    assert cond_slots
+    assert all(event["status"] == "unknown" and event["raw"] is None for event in cond_slots)
+    assert not [
+        event for event in events
+        if event["event"] == "activate" and event["node_id"] == "t-cond"
+    ]
+    assert outcome.target.id == "safe"
+    assert outcome.fallback_reason == "error_fallback"
+
+
+def test_condition_events_carry_wave_field():
+    _outcome, _jev, events = run_evaluate("s1")
+    condition_events = [event for event in events if event["event"] == "condition"]
+    assert condition_events
+    for event in condition_events:
+        assert set(event) == {"event", "wave", "node_id", "source", "matched", "value"}
+        assert event["wave"] == 0

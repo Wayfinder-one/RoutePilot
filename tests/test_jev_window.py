@@ -1,21 +1,24 @@
-"""JEV 输入窗口：token 估算/截断、发布骨架指纹复核、路由引擎截断。
+"""JEV 输入窗口：token 估算/截断、服务窗口/设置校验与路由引擎截断。
 
-窗口现在是 JEV 服务目录行的一部分（``input_tokens``/``context_tokens``），旧独立
-窗口端点与旧图/无活动图的数据库回退读取都已删除；目录语义（多服务各自窗口、
-校验边界）由 ``tests/test_jev_admin.py`` 与 ``tests/test_jev_services.py`` 覆盖。
-本文件保留纯窗口逻辑与发布骨架（``_write_and_publish`` 指纹复核）的回归。
+窗口现在是 JEV 服务目录的一部分（``input_tokens``/``context_tokens``，来自
+core.json ``jev.services``）；旧独立窗口端点与旧图/无活动图的数据库回退读取
+都已删除。目录 API 投影由 ``tests/test_jev_admin.py`` 覆盖；本文件保留纯窗口
+逻辑、``JevService``/``JevWindow`` 的服务级校验边界（原先由已删除的
+``ConfigurationService`` 写路径钉住）与路由引擎截断的回归。
 """
 import asyncio
-from contextlib import contextmanager
-from types import SimpleNamespace
+import json
 
 import pytest
 
-from router.control.config import ConfigurationService, _ConfigWriteResult
 from router.jev.client import ChoiceAnswer
-from router.jev.config import DEFAULT_INSTRUCTIONS, DEFAULT_STATE_TEMPLATE, JevSettings
+from router.jev.config import DEFAULT_STATE_TEMPLATE, JevSettings
+from router.jev.service import JEV_KEY_ENV, JevService
 from router.jev.window import (
     DEFAULT_CONTEXT_TOKENS,
+    DEFAULT_INPUT_TOKENS,
+    MAX_TOKENS,
+    MIN_CONTEXT_TOKENS,
     MIN_INPUT_TOKENS,
     apply_window,
     estimate_tokens,
@@ -25,10 +28,8 @@ from router.routing.graph.evaluator import GraphEvaluator
 from router.routing.snapshot import build_snapshot
 from router.routing.tree import tree_from_dict
 from router.routing.types import RoutingRequest
-from router.store.db import connect, migrate
-from router.store.routing_trees import GraphChangedDuringLoad
 from router.upstream.catalog import Backend
-from tests.routing_fixtures import tree_dict
+from tests.routing_fixtures import test_request_facts, tree_dict
 
 
 # ── window 单元测试 ────────────────────────────────────────────────────
@@ -71,162 +72,76 @@ def test_apply_window_floors_below_minimum_budget():
     assert result.tokens_after <= MIN_INPUT_TOKENS
 
 
-# ── 发布前指纹复核（共享骨架，目录写不再涉及图批次）────────────────────
+# ── JEV 服务窗口/设置：服务级校验边界（原 ConfigurationService 段迁移）───
 
-class Publisher:
-    """SnapshotPublisher 桩：验证 locked/prepare/publish 次序与指纹复核契约。"""
-
-    def __init__(self):
-        self.published = []
-
-    @contextmanager
-    def locked(self):
-        yield self
-
-    def prepare(self, trees, fingerprint):
-        return SimpleNamespace(snapshot_set=trees, fingerprint=fingerprint)
-
-    def publish(self, prepared):
-        self.published.append(prepared)
+def _service(**overrides) -> JevService:
+    values = {"id": "svc", "base_url": "http://jev.test", "model": "d1-2B"}
+    values.update(overrides)
+    return JevService(**values)
 
 
-def _default_tree(tree_id="tree-1"):
-    return SimpleNamespace(id=tree_id, default=True, departments=())
+def test_jev_service_defaults_pin_the_default_window():
+    """默认 input/context 窗口与 key_env 固定值：不传窗口时的服务事实。"""
+    service = _service()
+    assert (service.input_tokens, service.context_tokens) == (
+        DEFAULT_INPUT_TOKENS, DEFAULT_CONTEXT_TOKENS)
+    assert service.window_dict() == {
+        "input_tokens": DEFAULT_INPUT_TOKENS,
+        "context_tokens": DEFAULT_CONTEXT_TOKENS,
+    }
+    assert service.key_env == JEV_KEY_ENV
+    # 窗口是服务行的一部分，不进入（画布/事件的）服务快照投影。
+    assert "input_tokens" not in service.snapshot_dict()
+    assert "context_tokens" not in service.snapshot_dict()
 
 
-class _Trees:
-    """最小树仓库桩：按队列吐路由集指纹，队列耗尽后停在最后一个。"""
-
-    def __init__(self, fingerprints):
-        self._fingerprints = list(fingerprints)
-
-    def route_fingerprint(self):
-        if len(self._fingerprints) > 1:
-            return self._fingerprints.pop(0)
-        return self._fingerprints[0]
-
-    def enabled(self):
-        return [_default_tree()]
-
-
-def _fresh_conn(tmp_path):
-    conn = connect(str(tmp_path / "v3.db"))
-    migrate(conn)
-    return conn
+@pytest.mark.parametrize(("input_tokens", "context_tokens", "message"), [
+    (MIN_INPUT_TOKENS - 1, DEFAULT_CONTEXT_TOKENS, "input_tokens 必须"),
+    (True, DEFAULT_CONTEXT_TOKENS, "必须是整数"),
+    (DEFAULT_INPUT_TOKENS, MIN_CONTEXT_TOKENS - 1, "context_tokens 必须"),
+    (MAX_TOKENS + 1, MAX_TOKENS, "input_tokens 必须"),
+    (DEFAULT_INPUT_TOKENS, MAX_TOKENS + 1, "context_tokens 必须"),
+    # 合法范围但输入窗口大于上下文窗口：必须拒绝（prompt 不可能装下）。
+    (2048, DEFAULT_INPUT_TOKENS, "cannot exceed context_tokens"),
+])
+def test_jev_service_window_bounds_are_rejected(
+        input_tokens, context_tokens, message):
+    with pytest.raises(ValueError, match=message):
+        _service(input_tokens=input_tokens, context_tokens=context_tokens)
 
 
-def test_publish_rechecks_fingerprint_and_rebuilds(tmp_path):
-    """提交后图被改写：用新指纹重建快照，不发布过期指纹。"""
-    conn = _fresh_conn(tmp_path)
-    try:
-        publisher = Publisher()
-        service = ConfigurationService(
-            conn, _Trees(["sha-a", "sha-b"]), publisher)
-
-        def write(_conn):
-            prepared = service._prepared_snapshot_set()  # 指纹 sha-a
-            return _ConfigWriteResult(prepared, None)
-
-        service._write_and_publish(write)
-        assert len(publisher.published) == 1
-        assert publisher.published[0].fingerprint == "sha-b"
-    finally:
-        conn.close()
+@pytest.mark.parametrize(("overrides", "message"), [
+    ({"id": "bad id"}, "invalid JEV service id"),
+    ({"key_env": "BAD-ENV"}, "invalid JEV key_env"),
+    ({"base_url": "ftp://jev.test"}, "base_url must be an http/https URL"),
+    ({"base_url": "http://jev.test?x=1"}, "base_url must be an http/https URL"),
+    ({"model": "   "}, "model must be nonempty"),
+    ({"timeout_seconds": 0.0}, "timeout_seconds must be in"),
+    ({"timeout_seconds": 300}, "timeout_seconds must be in"),
+    ({"state_template": "no placeholder"},
+     "state_template must contain exactly one"),
+])
+def test_jev_service_settings_construction_errors(overrides, message):
+    """``JevService.settings()`` 是服务级校验入口：非法字段在构造时即拒绝。"""
+    with pytest.raises(ValueError, match=message):
+        _service(**overrides)
 
 
-def test_publish_refuses_when_fingerprint_keeps_changing(tmp_path):
-    """复核期间指纹持续变化：抛与 GraphService 相同的冲突且不发布。"""
-    conn = _fresh_conn(tmp_path)
-    try:
-        publisher = Publisher()
-        service = ConfigurationService(
-            conn,
-            _Trees(["sha-a", "sha-b", "sha-c"]),
-            publisher,
-        )
-        with pytest.raises(GraphChangedDuringLoad):
-            service._write_and_publish(
-                lambda _conn: _ConfigWriteResult(service._prepared_snapshot_set(), None))
-        assert publisher.published == []
-    finally:
-        conn.close()
-
-
-class _SwappingTrees:
-    """最小树仓库桩：底层文档在两次读取之间被改写，模拟磁盘竞态。"""
-
-    def __init__(self, before, after, *, swap_after=1):
-        self._document = before              # (route_fingerprint, enabled trees)
-        self._after = after
-        self._reads = 0
-        self._swap_after = swap_after
-        self.calls = []
-
-    def _read(self, name):
-        fingerprint, trees = self._document
-        self.calls.append(name)
-        self._reads += 1
-        if self._reads >= self._swap_after:
-            self._document = self._after
-        return fingerprint, trees
-
-    def route_fingerprint(self):
-        return self._read("route_fingerprint")[0]
-
-    def enabled(self):
-        return self._read("enabled")[1]
-
-
-def test_prepared_snapshot_reads_fingerprint_before_tree(tmp_path):
-    """指纹必须先于树读取：两次读取之间图变了，绝不能把过期树配当前指纹发布。"""
-    doc_a = ("sha-a", [_default_tree("doc-a")])
-    doc_b = ("sha-b", [_default_tree("doc-b")])
-    conn = _fresh_conn(tmp_path)
-    try:
-        publisher = Publisher()
-        trees = _SwappingTrees(doc_a, doc_b)
-        service = ConfigurationService(conn, trees, publisher)
-
-        service._write_and_publish(
-            lambda _conn: _ConfigWriteResult(service._prepared_snapshot_set(), None))
-
-        assert len(publisher.published) == 1
-        published = publisher.published[0]
-        # 重考发现「树过期、指纹是当前」，用当前文档重建一次；绝不发布
-        # (doc-a 的树, doc-b 的指纹) 这种自相矛盾的快照。
-        assert published.snapshot_set is doc_b[1]
-        assert published.snapshot_set[0] is doc_b[1][0]
-        assert published.fingerprint == doc_b[0]
-        assert trees.calls[:2] == ["route_fingerprint", "enabled"]
-    finally:
-        conn.close()
-
-
-def test_recheck_rebuilds_complete_enabled_set(tmp_path):
-    """指纹不符时的重考必须用完整启用集合重建，绝不回退到默认图/单图。"""
-    doc_a = ("sha-a", [_default_tree("tree-a1"), _default_tree("tree-a2")])
-    doc_b = ("sha-b", [_default_tree("tree-b1"), _default_tree("tree-b2")])
-    conn = _fresh_conn(tmp_path)
-    try:
-        publisher = Publisher()
-        # 前两次读取（初建候选快照）看到 doc-a，之后磁盘变成 doc-b。
-        trees = _SwappingTrees(doc_a, doc_b, swap_after=2)
-        service = ConfigurationService(conn, trees, publisher)
-
-        service._write_and_publish(
-            lambda _conn: _ConfigWriteResult(
-                service._prepared_snapshot_set(), None))
-
-        assert len(publisher.published) == 1
-        published = publisher.published[0]
-        # 重考重建的是当前完整启用集合（两张图都在），不是单图回退。
-        assert published.snapshot_set is doc_b[1]
-        assert [tree.id for tree in published.snapshot_set] == [
-            "tree-b1", "tree-b2"]
-        assert published.fingerprint == "sha-b"
-        assert trees.calls.count("enabled") == 2
-    finally:
-        conn.close()
+def test_jev_service_settings_normalizes_base_url_and_keeps_key_out_of_snapshot():
+    service = _service(base_url="http://jev.test/", timeout_seconds=5)
+    settings = service.settings(api_key="secret-key")
+    assert settings.base_url == "http://jev.test"
+    assert settings.timeout_seconds == 5.0
+    assert isinstance(settings.timeout_seconds, float)
+    assert settings.api_key == "secret-key"
+    # 密钥只存在于显式入参构造的 JevSettings：默认构造与环境都拿不到它，
+    # 服务的快照/窗口投影里更没有密钥材料。
+    assert service.settings().api_key == ""
+    rendered = json.dumps(
+        {"snapshot": service.snapshot_dict(), "window": service.window_dict()},
+        ensure_ascii=False)
+    assert "secret-key" not in rendered
+    assert "api_key" not in rendered
 
 
 # ── 路由引擎：截断生效 + trace ─────────────────────────────────────────
@@ -249,7 +164,7 @@ class GraphJev:
 
 
 def _snapshot(*, input_tokens=MIN_INPUT_TOKENS, context_tokens=DEFAULT_CONTEXT_TOKENS):
-    jev_settings = JevSettings("http://jev.test", "d1-2B", "", 5, DEFAULT_INSTRUCTIONS, DEFAULT_STATE_TEMPLATE)
+    jev_settings = JevSettings("http://jev.test", "d1-2B", "", 5, DEFAULT_STATE_TEMPLATE)
     tree = tree_from_dict(tree_dict(enabled=True))
     return build_snapshot(
         tree=tree,
@@ -268,7 +183,9 @@ def test_evaluator_truncates_jev_input_and_traces_it():
     jev = GraphJev()
     trace = []
     asyncio.run(GraphEvaluator(jev).evaluate(
-        snap, RoutingRequest("国网营销数字化改造项目背景。" * 500, session_id="s1"),
+        snap, RoutingRequest.from_text(
+            snap, "国网营销数字化改造项目背景。" * 500,
+            request_facts=test_request_facts(), session_id="s1"),
         trace_sink=trace,
     ))
 
@@ -285,7 +202,10 @@ def test_evaluator_leaves_short_input_alone():
     jev = GraphJev()
     trace = []
     asyncio.run(GraphEvaluator(jev).evaluate(
-        snap, RoutingRequest("你好", session_id="s2"), trace_sink=trace,
+        snap, RoutingRequest.from_text(
+            snap, "你好", request_facts=test_request_facts(),
+            session_id="s2"),
+        trace_sink=trace,
     ))
 
     assert jev.calls[0]["text"] == "你好"

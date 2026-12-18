@@ -15,7 +15,8 @@ Covered:
   (JSON and SSE); the kernel never calls the model upstream;
 * the kernel posts one complete event to ``/internal/v1/decision-logs``;
   ``/admin/requests/recent`` and ``/admin/requests/{id}/replay`` read that event;
-* the 21st event evicts the oldest (and its replay becomes 404);
+* exceeding the default 100-event memory window evicts the oldest
+  (and its replay becomes 404);
 * editing / deleting the current graph never changes an old replay;
 * a fresh peripheral app starts with an empty memory log (restart);
 * a failing event sink never breaks a decision.
@@ -34,21 +35,29 @@ import httpx
 from router.api.app import create_app
 from router.api.core_app import create_core_app
 from router.api.internal_app import create_service_apps
+from router.config import DEFAULT_ADMIN_EMAIL, DEFAULT_ADMIN_PASSWORD
 from router.core_config import CoreSettings, LogSinkSettings
 from router.store.db import connect, migrate
 from tests.decision_fixtures import async_test
 from tests.routing_fixtures import (
+    DEFAULT_MANAGED_SERVICE,
     DEFAULT_PROVIDER_BASE_URL,
+    peripheral_transport,
     remove_graph,
     seed_execution_catalog,
     test_settings,
+    token_factory_handler,
     tree_dict,
+    write_managed_jev_catalog,
 )
 
 PROVIDER_SECRET = "peripheral-secret"
 UPSTREAM_ORIGIN = "http://upstream.test"
 PERIPHERAL_ORIGIN = "http://peripheral.test"
 EVENT_SINK_HOST = "peripheral.internal"
+#: 演示 root 绑定（token-factory 主 KEY 令牌 id）：v6 起启用图必须绑定正整数
+#: 主 KEY；凭据守卫由假 token-factory 应答（目录行/画布 root 都能解析）。
+ROOT_TOKEN_ID = 7
 
 
 # --------------------------------------------------------------------------- #
@@ -72,7 +81,8 @@ def direct_graph(model="fast"):
 
 def tree_create_payload(tree_id="main", *, model="fast", upstream="real-fast"):
     """A self-contained enabled-graph-create body (lifecycle excludes enabled)."""
-    document = tree_dict(tree_id, root=direct_graph(model))
+    document = tree_dict(tree_id, root=direct_graph(model),
+                         root_token_id=ROOT_TOKEN_ID)
     document["backends"]["models"][0]["upstream"] = upstream
     document.pop("enabled", None)
     document.pop("default", None)
@@ -154,6 +164,9 @@ async def two_service_stack(tmp_path, *, sink_fails=False):
     """Kernel + peripheral with both production lifespans running in one loop."""
     settings = test_settings(tmp_path)
     seed_catalog(settings)
+    # Core 托管 JEV 目录先于内核落地：画布快照声明的默认服务在启用/发布时
+    # 必须能在目录里解析（Key 按 token_id 向假 token-factory 取）。
+    write_managed_jev_catalog(settings.graph_dir, [DEFAULT_MANAGED_SERVICE])
     calls: list[dict] = []
     kernel = create_core_app(
         CoreSettings(
@@ -163,14 +176,23 @@ async def two_service_stack(tmp_path, *, sink_fails=False):
                 url=f"http://{EVENT_SINK_HOST}/internal/v1/decision-logs",
                 timeout_ms=2000,
             ),
+            # 内核的 JEV Key 解析走独立 TF 客户端：目录 token_id → 取 Key。
+            token_factory_base_url="http://token-factory.test",
+            token_factory_admin_token="qa-admin",
         ),
         transport=_kernel_http(calls, sink_fails),
+        # 内核的 TF 客户端独立于决策事件传输：发布时按目录 token_id 取 JEV Key。
+        token_factory_transport=token_factory_handler(),
     )
     # I5: the kernel event feed goes to the dedicated internal listener; the
     # public console app shares the same in-memory decision-log store but does
     # not mount the receiver at all.
     peripheral, internal = create_service_apps(
-        settings, transport=upstream_transport(calls),
+        settings,
+        # 假 TF 应答管理面凭据守卫（root 绑定 / JEV 目录写）；其余请求交给
+        # 上游 mock。
+        transport=peripheral_transport(
+            upstream_transport(calls), settings.graph_dir),
         core_transport=httpx.ASGITransport(app=kernel))
     _STACK.peripheral = peripheral
     _STACK.internal = internal
@@ -181,6 +203,14 @@ async def two_service_stack(tmp_path, *, sink_fails=False):
                     async with httpx.AsyncClient(
                             transport=httpx.ASGITransport(app=peripheral),
                             base_url=PERIPHERAL_ORIGIN) as client:
+                        # 开源保留账号门（spec §4.3.4）：管理面像浏览器一样带
+                        # 真实 /admin/login 会话。
+                        login = await client.post("/admin/login", json={
+                            "email": DEFAULT_ADMIN_EMAIL,
+                            "password": DEFAULT_ADMIN_PASSWORD})
+                        assert login.status_code == 200, login.text
+                        client.headers["Authorization"] = (
+                            f"Bearer {login.json()['token']}")
                         yield SimpleNamespace(
                             settings=settings, kernel=kernel,
                             peripheral=peripheral, internal=internal,
@@ -194,12 +224,13 @@ async def wait_for_events(peripheral, count, *, timeout=5.0):
     """Wait until the kernel's real sink has delivered ``count`` events."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if len(peripheral.state.decision_logs.recent(20)) >= count:
+        events = (await peripheral.state.decision_logs.snapshot()).events
+        if len(events) >= count:
             return
         await asyncio.sleep(0.01)
+    events = (await peripheral.state.decision_logs.snapshot()).events
     raise AssertionError(
-        f"decision events did not arrive: wanted {count}, got "
-        f"{len(peripheral.state.decision_logs.recent(20))}")
+        f"decision events did not arrive: wanted {count}, got {len(events)}")
 
 
 async def create_and_enable(client, tree_id="main", **overrides):
@@ -255,13 +286,16 @@ async def test_peripheral_proxy_decision_execution_and_event_replay(tmp_path):
         decision_id = recent[0]["id"]
         assert recent[0]["model"] == "fast"
         assert recent[0]["upstream_model"] == "real-fast"
-        assert recent[0]["replay_url"] == (
-            f"/console/routing.html?request={decision_id}")
+        # v7 契约：summary 载荷没有 replay_url UI 链接（外围是纯 API），请求输入
+        # 是窗口化的 analysis_input（没有全文 text/messages 兼容键）。
+        assert "replay_url" not in recent[0]
+        assert recent[0]["analysis_input"] == "你好"
         replay = await client.get(f"/admin/requests/{decision_id}/replay")
         assert replay.status_code == 200, replay.text
         replay_body = replay.json()
         assert replay_body["request_id"] == decision_id
-        assert replay_body["request"]["text"] == "你好"
+        assert replay_body["request"]["analysis_input"] == "你好"
+        assert "text" not in replay_body["request"]
         assert replay_body["tree"]["id"] == "main"
         assert any(event["event"] == "final" for event in replay_body["trace"])
         assert "graph_snapshot_id" not in replay_body
@@ -305,14 +339,38 @@ async def test_peripheral_proxy_decision_execution_and_event_replay(tmp_path):
             async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=restarted),
                     base_url=PERIPHERAL_ORIGIN) as restarted_client:
+                # 开源保留账号门：重启后的管理面同样需要真实会话。
+                login = await restarted_client.post("/admin/login", json={
+                    "email": DEFAULT_ADMIN_EMAIL,
+                    "password": DEFAULT_ADMIN_PASSWORD})
+                assert login.status_code == 200, login.text
+                restarted_client.headers["Authorization"] = (
+                    f"Bearer {login.json()['token']}")
                 assert (await restarted_client.get(
-                    "/admin/requests/recent")).json() == {"requests": []}
+                    "/admin/requests/recent")).json()["requests"] == []
                 assert (await restarted_client.get(
                     f"/admin/requests/{decision_id}/replay")).status_code == 404
 
 
+async def wait_for_latest_input(client, analysis_input, *, timeout=5.0):
+    """等最新一条保留事件的 ``analysis_input`` 到达 ``analysis_input``。
+
+    窗口逐出后不能再用「条数 >= N」判断完成（第 N+1 条到达前条数就已停在 N），
+    必须以最后一条事件可见为准。
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        recent = (await client.get("/admin/requests/recent")).json()["requests"]
+        if recent and recent[0]["analysis_input"] == analysis_input:
+            return recent
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"decision event did not arrive: {analysis_input}")
+
+
 @async_test
-async def test_twenty_first_event_evicts_the_oldest(tmp_path):
+async def test_window_full_evicts_the_oldest(tmp_path):
+    """超过默认内存窗口（100 条）后最旧事件被逐出：列表/回放都读不到它。"""
+    window = 100  # 默认窗口条数（spec 全局约束：100 条 / 64 MiB）。
     async with two_service_stack(tmp_path) as stack:
         client = stack.client
         await create_and_enable(client)
@@ -321,17 +379,17 @@ async def test_twenty_first_event_evicts_the_oldest(tmp_path):
         first_id = (await client.get(
             "/admin/requests/recent")).json()["requests"][0]["id"]
 
-        for index in range(20):
+        for index in range(window):
             response = await auto_completion(client, f"第 {index + 2} 条")
             assert response.status_code == 200, response.text
-        await wait_for_events(stack.peripheral, 20)
+        # 最后一条可见即全部送达：此时窗口恰好装满分母，最旧一条已被逐出。
+        recent = await wait_for_latest_input(client, f"第 {window + 1} 条")
 
-        recent = (await client.get("/admin/requests/recent")).json()["requests"]
-        assert len(recent) == 20
+        assert len(recent) == window
         assert first_id not in [item["id"] for item in recent]
         assert (await client.get(
             f"/admin/requests/{first_id}/replay")).status_code == 404
-        assert len(stack.peripheral.state.decision_logs.recent(20)) == 20
+        assert len((await stack.peripheral.state.decision_logs.snapshot()).events) == window
 
 
 @async_test
@@ -344,6 +402,6 @@ async def test_failing_event_sink_does_not_break_a_decision(tmp_path):
         assert response.json()["choices"][0]["message"]["content"] == "e2e-ok"
         assert [call["model"] for call in stack.calls] == ["real-fast"]
         # best-effort：决策正常，外围内存日志保持为空。
-        assert stack.peripheral.state.decision_logs.recent(20) == []
+        assert len((await stack.peripheral.state.decision_logs.snapshot()).events) == 0
         assert (await client.get(
-            "/admin/requests/recent")).json() == {"requests": []}
+            "/admin/requests/recent")).json()["requests"] == []

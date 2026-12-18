@@ -35,7 +35,9 @@ def call(method: str, path: str, body=None) -> dict:
 
 def main() -> int:
     global TOKEN
-    parser = argparse.ArgumentParser(description="Apply a v4 routing graph through the admin API")
+    parser = argparse.ArgumentParser(
+        description="Apply a v7 routing graph through the admin API "
+                    "(root binding + single-model targets + Core JEV snapshot)")
     parser.add_argument("--tree-json", default=str(Path(__file__).resolve().parent.parent / "configs" / "default_routing_tree.json"))
     parser.add_argument("--tree-id", required=True)
     parser.add_argument("--enable", action="store_true")
@@ -51,7 +53,8 @@ def main() -> int:
     if not TOKEN:
         raise SystemExit("login returned no session token")
     payload = graph_document(tree)
-    # 管理 DTO 只接受 departments；文件信封字段与生命周期不能出现在写请求里。
+    # v7 管理 DTO 接受 root_token_id（root 绑定）与四个扁平运行字段；文件信封
+    # 字段与生命周期（enabled/default）不能出现在写请求里——启用走独立端点。
     for envelope_field in ("kind", "version", "enabled", "default"):
         payload.pop(envelope_field, None)
     existing = {item["id"] for item in call("GET", "/admin/trees")["trees"]}

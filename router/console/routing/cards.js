@@ -1,14 +1,16 @@
 /* RTCards · 节点卡片渲染（规格 §6.5）
  ------------------------------------------------------------------
- 本任务只做只读卡片：start / question(choice|noul|score) / logic / condition / target。
- 卡片只产出 DOM，不绑定事件；端口 / 槽位 / 条件 chip 全部带 canvas.js 的 data-* 契约：
+ 本任务只做只读卡片：start / question(choice|noul|score|agent) / logic / condition / target。
+ 卡片只产出 DOM，不绑定事件；port / slot 带 canvas.js 的 data-* 契约；条件摘要只读，
+   data-cond-edge 仅标识所属连线，不作为节点卡片编辑入口：
    node: data-node-id, data-node-type
    port: data-port, data-node, data-port-id, data-port-dir, data-port-type
    slot: data-slot（槽位行与输入端口各一份）
  ------------------------------------------------------------------ */
 import * as RTGraph from './graph.js';
+import { REASONING_UI_ENABLED } from './features.js';
 import { t, tf } from '../i18n.js';
-import { canEditCondition, conditionText as conditionTextOf } from './condpop.js';
+import { conditionText as conditionTextOf } from './condpop.js';
 
 const esc = value => String(value == null ? '' : value)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -22,6 +24,11 @@ function snippet(text, length) {
   const value = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
   if (!value) return '';
   return value.length > length ? value.slice(0, length) + '…' : value;
+}
+
+/* 条件名称用 source 后缀的 i18n key（v7 封闭枚举：text / periods）。 */
+function conditionName(node) {
+  return t('cv.name.condition.' + (node.source || 'text'));
 }
 
 /* 中文显示名：优先用户填写的 title，否则按类型生成（同类节点多于一个时带序号）。
@@ -45,7 +52,7 @@ function nodeName(node, graph) {
       return withIndex(t('cv.name.logic.' + (node.operator || 'and')),
         item => item.type === 'logic' && item.operator === node.operator);
     case 'condition':
-      return withIndex(t('cv.name.condition.' + (node.source || 'text')),
+      return withIndex(conditionName(node),
         item => item.type === 'condition' && item.source === node.source);
     case 'target':
       /* 目标卡自身展示模型名；名称用于引用（回放/弹窗/槽位来源），带序号区分。 */
@@ -99,19 +106,13 @@ function slotRow(graph, node, port) {
       '</div>';
   }
   const kind = RTGraph.edgeType(edge, graph);
-  const editable = canEditCondition(edge, graph);
   /* 开始节点的默认边没有条件文案（conditionText 为空）：不渲染条件标记，
-     槽位行只留来源与状态；行本身带 tabindex="-1"，供条件浮层关闭后回焦。 */
+     槽位行只留来源与状态，不保留节点侧条件编辑或焦点入口。 */
   const condition = conditionText(graph, edge);
   const conditionControl = !condition ? ''
-    : editable
-      ? '<button type="button" class="rtc-cond' + (kind === 'number' ? ' is-num' : '') + '"' +
-        ' data-cond-edge="' + esc(edge.id) + '" title="' + esc(t('cv.card.editCondition')) + '"' +
-        ' aria-label="' + esc(tf('cv.card.editConditionAria', { slot: port.id })) + '">' +
-        esc(condition) + '</button>'
-      : '<span class="rtc-cond is-static">' + esc(condition) + '</span>';
+    : '<span class="rtc-cond' + (kind === 'number' ? ' is-num' : '') + ' is-static"' +
+      ' data-cond-edge="' + esc(edge.id) + '">' + esc(condition) + '</span>';
   return '<div class="rtc-slot' + (kind === 'number' ? ' is-num' : '') + '"' +
-    (condition ? '' : ' tabindex="-1"') +
     ' data-slot="' + esc(port.id) + '" data-edge="' + esc(edge.id) + '">' +
     portHTML(node, port, { side: 'left' }) +
     '<span class="rtc-slot-id">' + esc(port.id) + '</span>' +
@@ -205,6 +206,45 @@ function noulCard(graph, node) {
     '</div>');
 }
 
+/* Agent 请求判断（实验）的卡片名称：用户自定义 title 优先，否则逐字用
+   cv.node.question-agent（「Agent 请求判断（实验）」，spec §8.2 的强制验收文案）。
+   同类多于一个时带序号，规则与 nodeName 一致；原始 id 仍留在 tooltip 与 data 属性。 */
+function agentCardName(node, graph) {
+  const title = typeof node.title === 'string' ? node.title.trim() : '';
+  if (title && title !== node.id) return title;
+  const nodes = graph && Array.isArray(graph.nodes) ? graph.nodes : [];
+  const peers = nodes.filter(item => item && item.type === 'question' &&
+    item.question_type === 'agent');
+  const base = t('cv.node.question-agent');
+  return peers.length > 1 ? base + '-' + (peers.indexOf(node) + 1) : base;
+}
+
+/* Agent（实验，spec §6.1 / §8.2）：备注是固定文案，输出恰好 是/否 两个布尔直出
+   端口 + 一个结果位（回放/试算由 tryrun.js 写 data-live="agent"）。
+   不复用 noulCard：P(yes)/P(no) 数值契约是另一种公开语义，agent 是二值 argmax。 */
+function agentCard(graph, node) {
+  const ports = RTGraph.portsOf(node, graph);
+  const yes = ports.find(port => port.id === 'yes');
+  const no = ports.find(port => port.id === 'no');
+  const row = (port, labelKey, key) =>
+    '<span class="rtc-sump" data-agent="' + key + '">' +
+    portHTML(node, port, { side: 'right' }) +
+    '<i>' + esc(t(labelKey)) + '</i></span>';
+  return nodeWrap(node, 'agent',
+    header(node, {
+      icon: 'question',
+      badge: t('cv.card.agent'),
+      title: agentCardName(node, graph)
+    }) +
+    '<div class="rtc-instr">' + esc(t('cv.desc.question-agent')) + '</div>' +
+    slotsHTML(graph, node) +
+    '<div class="rtc-qfoot rtc-qfoot--rows">' +
+    row(yes, 'cv.card.agentYes', 'yes') +
+    row(no, 'cv.card.agentNo', 'no') +
+    '<b class="rtc-agent-res" data-live="agent">—</b>' +
+    '</div>');
+}
+
 function scoreCard(graph, node) {
   const value = RTGraph.portsOf(node, graph).find(port => port.id === 'value');
   const levels = Array.isArray(node.criteria) ? node.criteria.join(' / ') : '';
@@ -253,6 +293,7 @@ function conditionCard(graph, node) {
     }) +
     '<div class="rtc-cond-body">' + (chips || '<span class="rtc-kw is-empty">' + esc(t('cv.card.noCondition')) + '</span>') + '</div>' +
     '<div class="rtc-cond-note">' + esc(t('cv.card.conditionAuto')) + '</div>' +
+    slotsHTML(graph, node) +
     portHTML(node, port, { side: 'right' }));
 }
 
@@ -260,7 +301,9 @@ function targetCard(graph, node) {
   const models = (Array.isArray(node.models) ? node.models : [])
     .filter(item => item && typeof item === 'object')
     .map(item => {
-      const reasoning = item && item.reasoning ? ' · ' + item.reasoning : '';
+      const reasoning = REASONING_UI_ENABLED && item && item.reasoning
+        ? ' · ' + item.reasoning
+        : '';
       return (item && item.model ? item.model : '—') + reasoning;
     });
   const roles = [];
@@ -277,7 +320,6 @@ function targetCard(graph, node) {
     '<div class="rtc-tbody">' +
     (roles.length ? '<div class="rtc-tmeta rtc-tmeta--roles">' + roles.join('') + '</div>' : '') +
     '<div class="rtc-tmeta"><span>' + esc(models.join(' / ') || t('cv.card.noModels')) + '</span>' +
-    (models.length > 1 ? '<span>' + esc(t('cv.card.random')) + '</span>' : '') +
     '</div>' +
     '</div>' +
     slotsHTML(graph, node) +
@@ -291,6 +333,9 @@ function nodeCard(graph, node) {
     case 'question':
       if (node.question_type === 'choice') return choiceCard(graph, node);
       if (node.question_type === 'score') return scoreCard(graph, node);
+      /* agent（实验）必须在 noul 兜底之前分流：noul 的 yes/no 是数值端口 +
+         阈值边，agent 是互补布尔 + 默认布尔边（spec §6.1 / §6.2）。 */
+      if (node.question_type === 'agent') return agentCard(graph, node);
       return noulCard(graph, node);
     case 'logic': return logicCard(graph, node);
     case 'condition': return conditionCard(graph, node);

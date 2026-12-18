@@ -1,9 +1,10 @@
-"""SQLite schema: fresh v7 install, continuous v1→v7 upgrade chain, version guards.
+"""SQLite schema: fresh v8 install, continuous v1→v8 upgrade chain, version guards.
 
 v7 removes the SQLite decision log/snapshot tables and the JEV ``api_key``
-column (design §9).  Databases written by older builds are upgraded in place
-through the sequential v1→v2→…→v6 chain followed by the destructive v6→v7
-cleanup, so an existing installation never has to be reset.
+column (design §9); v8 drops the retired ``jev_services`` catalog and the
+persistent ``breaker`` table (design §7.2: JEV administration is Core-managed).
+Databases written by older builds are upgraded in place through the sequential
+v1→v2→…→v7→v8 chain, so an existing installation never has to be reset.
 
 The v1–v6 builders below embed the retired DDL literally: they are test-only
 history, and production code keeps no old DDL beyond the upgrade steps.
@@ -14,10 +15,10 @@ import sqlite3
 import pytest
 
 from router.store.db import (
-    JEV_SERVICES_DDL,
     SCHEMA,
     SCHEMA_VERSION,
     _upgrade_v6_to_v7,
+    _upgrade_v7_to_v8,
     connect,
     migrate,
 )
@@ -144,11 +145,9 @@ V7_JEV_COLUMNS = frozenset({
 
 
 def _create_common_tables(conn):
-    """各历史版本共有的基础表（不含 v6/v7 的 ``jev_services``）。"""
+    """各历史版本共有的基础表（v8 起不含 ``jev_services``/``breaker``）。"""
     conn.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
     for statement in SCHEMA:
-        if statement == JEV_SERVICES_DDL:
-            continue
         conn.execute(statement)
 
 
@@ -323,49 +322,71 @@ def all_dump(conn):
 # --------------------------------------------------------------------------- #
 # fresh install
 # --------------------------------------------------------------------------- #
-def test_v7_schema_is_current_only_idempotent_and_wal(tmp_path):
+def test_v8_drops_only_retired_runtime_tables():
+    assert SCHEMA_VERSION == 8
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO schema_migrations VALUES (7)")
+    for table in ("users", "providers", "models", "time_periods", "changes"):
+        conn.execute(f"CREATE TABLE {table} (id TEXT)")
+        conn.execute(f"INSERT INTO {table} VALUES ('kept')")
+    conn.execute("CREATE TABLE jev_services (id TEXT)")
+    conn.execute("CREATE TABLE breaker (model TEXT)")
+    _upgrade_v7_to_v8(conn)
+    names = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "jev_services" not in names
+    assert "breaker" not in names
+    for table in ("users", "providers", "models", "time_periods", "changes"):
+        assert conn.execute(f"SELECT id FROM {table}").fetchone()[0] == "kept"
+
+
+def test_v8_schema_is_current_only_idempotent_and_wal(tmp_path):
     conn = connect(str(tmp_path / "fresh.db"))
     migrate(conn)
     migrate(conn)
     tables = table_names(conn)
     assert tables == {
-        "models", "providers", "time_periods", "jev_services", "changes",
-        "settings", "users", "user_sessions", "breaker", "schema_migrations",
+        "models", "providers", "time_periods", "changes",
+        "settings", "users", "user_sessions", "schema_migrations",
     }
     assert not DECISION_LOG_TABLES & tables
     assert not DECISION_LOG_INDEXES & index_names(conn)
     assert "routing_trees" not in tables
+    # v8 退役表绝不出现在 fresh schema（JEV 目录在 Core，breaker 仅内存）。
+    assert "jev_services" not in tables
+    assert "breaker" not in tables
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert schema_version(conn) == SCHEMA_VERSION
-    assert SCHEMA_VERSION == 7
+    assert SCHEMA_VERSION == 8
     conn.close()
 
 
-def test_migration_removes_decision_log_tables_and_jev_keys(tmp_path):
+def test_fresh_v8_has_no_decision_logs_and_no_retired_jev_tables(tmp_path):
     conn = connect(str(tmp_path / "old.db"))
     migrate(conn)
     assert not table_names(conn) & DECISION_LOG_TABLES
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(jev_services)")}
-    assert "api_key" not in columns
-    assert {"id", "base_url", "model", "key_env", "instructions"} <= columns
-    assert columns == V7_JEV_COLUMNS
+    tables = table_names(conn)
+    assert "jev_services" not in tables
+    assert "breaker" not in tables
     conn.close()
 
 
-def test_fresh_install_records_v7_and_keeps_provider_secrets(tmp_path):
-    """Provider Key 仍由外围 SQLite 管理；只有 JEV Key 被移出数据库。"""
+def test_fresh_install_records_v8_and_keeps_provider_secrets(tmp_path):
+    """Provider Key 仍由外围 SQLite 管理；JEV 目录与 breaker 已整体退役。"""
     conn = connect(str(tmp_path / "fresh.db"))
     migrate(conn)
-    assert schema_version(conn) == 7
+    assert schema_version(conn) == 8
     assert "api_key" in column_names(conn, "providers")
     conn.close()
 
 
 # --------------------------------------------------------------------------- #
-# continuous upgrade chain v1 → … → v6 → v7
+# continuous upgrade chain v1 → … → v6 → v7 → v8
 # --------------------------------------------------------------------------- #
-def test_v1_database_upgrades_through_full_chain_to_v7(tmp_path):
-    """v1 老库一次 ``migrate()`` 走完 v1→…→v6→v7，且每一步都记录自己的版本行。"""
+def test_v1_database_upgrades_through_full_chain_to_v8(tmp_path):
+    """v1 老库一次 ``migrate()`` 走完 v1→…→v7→v8，且每一步都记录自己的版本行。"""
     path = str(tmp_path / "v1.db")
     root = graph_tree_root()
     old = build_v1_database(path)
@@ -385,28 +406,27 @@ def test_v1_database_upgrades_through_full_chain_to_v7(tmp_path):
     migrate(conn)
 
     # v1→v2 补 waves、v2→v3 记账、v3→v4 删 config_revisions、v4→v5 建快照表、
-    # v5→v6 建 JEV 目录、v6→v7 清理：每一步都留下自己的 schema_migrations 行。
-    assert schema_versions(conn) == [1, 2, 3, 4, 5, 6, 7]
-    assert schema_version(conn) == SCHEMA_VERSION == 7
+    # v5→v6 建 JEV 目录、v6→v7 清理、v7→v8 退役 JEV/breaker：每一步都留下
+    # 自己的 schema_migrations 行。
+    assert schema_versions(conn) == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert schema_version(conn) == SCHEMA_VERSION == 8
     tables = table_names(conn)
     assert not DECISION_LOG_TABLES & tables
     assert not DECISION_LOG_INDEXES & index_names(conn)
-    assert "jev_services" in tables
-    assert column_names(conn, "jev_services") == V7_JEV_COLUMNS
-    # v1 没有 jev_config，因此 v5→v6 建出的是空目录，v7 只做去密钥重建。
-    assert conn.execute("SELECT COUNT(*) FROM jev_services").fetchone()[0] == 0
+    assert "jev_services" not in tables
+    assert "breaker" not in tables
     # 历史图配置表不属于 v7 清理范围：链上不得销毁已有数据。
     assert conn.execute(
         "SELECT root FROM routing_trees WHERE id = 'main'").fetchone()[0] == root
     # 重复迁移幂等：版本不涨、非密钥行不动。
     migrate(conn)
-    assert schema_version(conn) == 7
-    assert schema_versions(conn) == [1, 2, 3, 4, 5, 6, 7]
+    assert schema_version(conn) == 8
+    assert schema_versions(conn) == [1, 2, 3, 4, 5, 6, 7, 8]
     conn.close()
 
 
-def test_v2_legitimate_graph_upgrades_through_full_chain_to_v7(tmp_path):
-    """v2 老库 + 合法 ``root.type == "graph"`` 图配置：一路升到 v7。"""
+def test_v2_legitimate_graph_upgrades_through_full_chain_to_v8(tmp_path):
+    """v2 老库 + 合法 ``root.type == "graph"`` 图配置：一路升到 v8。"""
     path = str(tmp_path / "v2.db")
     root = graph_tree_root()
     old = build_v2_database(path, routing_root=root)
@@ -416,8 +436,8 @@ def test_v2_legitimate_graph_upgrades_through_full_chain_to_v7(tmp_path):
     conn = connect(path)
     migrate(conn)
 
-    assert schema_versions(conn) == [2, 3, 4, 5, 6, 7]
-    assert schema_version(conn) == SCHEMA_VERSION == 7
+    assert schema_versions(conn) == [2, 3, 4, 5, 6, 7, 8]
+    assert schema_version(conn) == SCHEMA_VERSION == 8
     assert conn.execute(
         "SELECT root FROM routing_trees WHERE id = 'main'").fetchone()[0] == root
     conn.close()
@@ -496,7 +516,7 @@ def test_legacy_tree_ids_reports_only_non_graph_documents(tmp_path):
     plain.close()
 
 
-def test_v3_database_upgrades_to_v7_and_drops_config_revisions(tmp_path):
+def test_v3_database_upgrades_to_v8_and_drops_config_revisions(tmp_path):
     path = str(tmp_path / "v3.db")
     old = build_v3_database(path)
     assert old.execute("SELECT COUNT(*) FROM config_revisions").fetchone()[0] == 0
@@ -505,15 +525,15 @@ def test_v3_database_upgrades_to_v7_and_drops_config_revisions(tmp_path):
     conn = connect(path)
     migrate(conn)
 
-    assert schema_versions(conn) == [3, 4, 5, 6, 7]
-    assert schema_version(conn) == 7
+    assert schema_versions(conn) == [3, 4, 5, 6, 7, 8]
+    assert schema_version(conn) == 8
     objects = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
     assert "config_revisions" not in objects
     assert "idx_config_revisions_kind" not in objects
     assert not DECISION_LOG_TABLES & table_names(conn)
-    assert column_names(conn, "jev_services") == V7_JEV_COLUMNS
+    assert "jev_services" not in table_names(conn)
     migrate(conn)
-    assert schema_version(conn) == 7
+    assert schema_version(conn) == 8
     conn.close()
 
 
@@ -561,8 +581,8 @@ def test_v4_to_v5_step_adds_snapshots_and_keeps_request_logs(tmp_path):
     conn.close()
 
 
-def test_v5_database_upgrades_to_v7_and_strips_jev_secret(tmp_path):
-    """v5 单例 jev_config → v6 ``default`` 服务 → v7 去掉密钥但保留非密钥配置。"""
+def test_v5_database_upgrades_to_v8_dropping_retired_jev_table(tmp_path):
+    """v5 单例 jev_config → v6 目录 → v7 去密钥 → v8 整表退役（design §7.2）。"""
     path = str(tmp_path / "v5.db")
     old = build_v5_database(path)
     insert_legacy_jev_config(old)
@@ -583,11 +603,35 @@ def test_v5_database_upgrades_to_v7_and_strips_jev_secret(tmp_path):
     conn = connect(path)
     migrate(conn)
 
-    assert schema_versions(conn) == [5, 6, 7]
-    assert schema_version(conn) == 7
+    assert schema_versions(conn) == [5, 6, 7, 8]
+    assert schema_version(conn) == 8
     assert not DECISION_LOG_TABLES & table_names(conn)
     assert not DECISION_LOG_INDEXES & index_names(conn)
     assert "jev_config" not in table_names(conn)
+    assert "jev_services" not in table_names(conn)
+    assert "breaker" not in table_names(conn)
+    # 旧 JEV 行随 v8 退役；settings 里的窗口值只是普通配置行，保留不动。
+    assert conn.execute(
+        "SELECT value FROM settings WHERE key = 'jev_input_tokens'"
+    ).fetchone()[0] == "2048"
+    assert "old-secret" not in all_dump(conn)
+    migrate(conn)
+    assert schema_version(conn) == 8
+    conn.close()
+
+
+def test_v5_v6_v7_steps_keep_jev_row_nonsecret_then_v8_drops_it(tmp_path):
+    """历史中间态仍须成立：v5→v6 迁移单例配置、v6→v7 去密钥，v8 删表。"""
+    from router.store.db import _upgrade_v5_to_v6
+
+    conn = build_v5_database(str(tmp_path / "v5.db"))
+    insert_legacy_jev_config(conn)
+    conn.execute("INSERT INTO settings VALUES ('jev_input_tokens', '2048')")
+    conn.execute("INSERT INTO settings VALUES ('jev_context_tokens', '8192')")
+    conn.commit()
+
+    _upgrade_v5_to_v6(conn)
+    assert schema_version(conn) == 6
     row = dict(conn.execute("SELECT * FROM jev_services").fetchone())
     assert row["id"] == "default"
     # 端点按 v5→v6 的规范化规则落库（strip + 去掉末尾 `/`）。
@@ -599,19 +643,24 @@ def test_v5_database_upgrades_to_v7_and_strips_jev_secret(tmp_path):
     assert row["state_template"] == "【请求】\n{request}"
     assert (row["input_tokens"], row["context_tokens"]) == (2048, 8192)
     assert row["updated_at"] == "2026-11-01T10:00:00+08:00"
+
+    _upgrade_v6_to_v7(conn)
+    assert schema_version(conn) == 7
+    row = dict(conn.execute("SELECT * FROM jev_services").fetchone())
     assert column_names(conn, "jev_services") == V7_JEV_COLUMNS
     assert "old-secret" not in json.dumps(row, ensure_ascii=False)
-    assert "old-secret" not in all_dump(conn)
-    migrate(conn)
-    assert schema_version(conn) == 7
-    assert conn.execute("SELECT COUNT(*) FROM jev_services").fetchone()[0] == 1
+
+    _upgrade_v7_to_v8(conn)
+    assert schema_version(conn) == 8
+    assert "jev_services" not in table_names(conn)
     conn.close()
 
 
 # --------------------------------------------------------------------------- #
-# v6 → v7
+# v6 → v7 → v8
 # --------------------------------------------------------------------------- #
 def test_v6_upgrade_preserves_jev_config_but_drops_secret_and_logs(tmp_path):
+    """v6→v7 历史契约（去密钥、保非密钥行、删日志表），随后 v8 整表退役。"""
     conn = build_v6_database(str(tmp_path / "v6.db"))
     create_v6_jev_service(conn, service_id="j1", api_key="old-secret")
     conn.execute(
@@ -626,12 +675,11 @@ def test_v6_upgrade_preserves_jev_config_but_drops_secret_and_logs(tmp_path):
     conn.commit()
     assert DECISION_LOG_TABLES <= table_names(conn)
 
-    migrate(conn)
+    _upgrade_v6_to_v7(conn)
 
-    assert schema_versions(conn) == [6, 7]
+    assert schema_version(conn) == 7
     assert not DECISION_LOG_TABLES & table_names(conn)
     assert not DECISION_LOG_INDEXES & index_names(conn)
-    assert schema_version(conn) == 7
     row = conn.execute("SELECT * FROM jev_services WHERE id = 'j1'").fetchone()
     assert row["base_url"] == "http://jev"
     assert row["model"] == "d1"
@@ -642,10 +690,17 @@ def test_v6_upgrade_preserves_jev_config_but_drops_secret_and_logs(tmp_path):
     assert column_names(conn, "jev_services") == V7_JEV_COLUMNS
     assert "old-secret" not in json.dumps(dict(row))
     assert "old-secret" not in all_dump(conn)
-    # 重复迁移幂等：版本不涨、非密钥行不动。
+
+    # v8：JEV 目录与 breaker 整体退役，其他表（含审计/账号）原样保留。
+    _upgrade_v7_to_v8(conn)
+    assert schema_version(conn) == 8
+    tables = table_names(conn)
+    assert "jev_services" not in tables
+    assert "breaker" not in tables
+    assert {"users", "providers", "models", "changes"} <= tables
+    # 重复迁移幂等：版本不涨。
     migrate(conn)
-    assert schema_version(conn) == 7
-    assert conn.execute("SELECT COUNT(*) FROM jev_services").fetchone()[0] == 1
+    assert schema_version(conn) == 8
     conn.close()
 
 
@@ -664,7 +719,9 @@ def test_v6_upgrade_is_one_transaction(tmp_path, monkeypatch):
         connection.execute("DROP TABLE request_logs")
         raise RuntimeError("injected migration failure")
 
-    monkeypatch.setattr(db_module, "_upgrade_v6_to_v7", explode)
+    # 升级步骤经 ``_UPGRADE_STEPS`` 注册表调用：替换注册项才能注入失败。
+    monkeypatch.setitem(
+        db_module._UPGRADE_STEPS, 7, (explode, {"jev_services"}, False))
     with pytest.raises(RuntimeError, match="injected migration failure"):
         migrate(conn)
 
@@ -676,7 +733,7 @@ def test_v6_upgrade_is_one_transaction(tmp_path, monkeypatch):
 
 
 def test_v6_without_api_key_column_still_drops_legacy_logs(tmp_path):
-    """半升级/手工 v6 库：api_key 已缺失时只做删表，不重建 JEV 表。"""
+    """半升级/手工 v6 库：api_key 已缺失时只做删表，不重建 JEV 表；v8 收尾。"""
     conn = build_v6_database(str(tmp_path / "v6.db"))
     conn.execute("ALTER TABLE jev_services DROP COLUMN api_key")
     conn.execute(
@@ -689,8 +746,8 @@ def test_v6_without_api_key_column_still_drops_legacy_logs(tmp_path):
     migrate(conn)
 
     assert not DECISION_LOG_TABLES & table_names(conn)
-    assert schema_version(conn) == 7
-    assert conn.execute("SELECT model FROM jev_services WHERE id='j1'").fetchone()[0] == "d1"
+    assert schema_version(conn) == 8
+    assert "jev_services" not in table_names(conn)
     conn.close()
 
 
@@ -754,14 +811,14 @@ def test_future_schema_version_is_rejected(tmp_path):
     path = str(tmp_path / "future.db")
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
-    conn.execute("INSERT INTO schema_migrations VALUES (8)")
+    conn.execute("INSERT INTO schema_migrations VALUES (9)")
     conn.execute("CREATE TABLE keyword_groups (name TEXT PRIMARY KEY, words TEXT NOT NULL)")
     conn.commit()
     conn.close()
     conn = connect(path)
     with pytest.raises(RuntimeError, match="new database"):
         migrate(conn)
-    assert "jev_services" not in table_names(conn)
+    assert "keyword_groups" in table_names(conn)
     conn.close()
 
 

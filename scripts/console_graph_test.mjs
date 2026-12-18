@@ -1,28 +1,36 @@
 /* RTGraph 纯函数层契约测试（Task 9，规格 §2.2–§2.8 / §5）。
  *
  * 运行：node --test scripts/console_graph_test.mjs
- * 加载：graph.js / trace.js 是原生 ES module，浏览器与 Node 共用同一份源码。
+ * 加载：graph.js / document.js / runtime-schema.js / trace.js 都是原生 ES module，
+ * 浏览器与 Node 共用同一份源码。
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import * as RTGraph from '../router/console/routing/graph.js';
+import * as RTDocument from '../router/console/routing/document.js';
+import * as RTSchema from '../router/console/routing/runtime-schema.js';
+import * as RTCards from '../router/console/routing/cards.js';
+import * as RTTryRun from '../router/console/routing/tryrun.js';
+import * as RTReplay from '../router/console/routing/replay.js';
+import * as RTRequestFacts from '../router/console/routing/request-facts.js';
 import * as SRTrace from '../router/console/trace.js';
+import { setLang } from '../router/console/i18n.js';
 
 const EXAMPLE_URL = new URL('../router/console/routing/example.json', import.meta.url);
 
 function readExample() {
-  /* 示例文件是完整 v4 文档：parseImport 校验并把顶层 canvas 分发回内部 node.position，
+  /* 示例文件是完整 v7 文档：parseImport 校验并把顶层 canvas 分发回内部 node.position，
      返回带坐标的 root（沿用旧 helper「返回 root」的契约）。 */
-  const parsed = RTGraph.parseImport(fs.readFileSync(EXAMPLE_URL, 'utf8'));
+  const parsed = RTDocument.parseImport(fs.readFileSync(EXAMPLE_URL, 'utf8'));
   assert.equal(parsed.ok, true,
     'example.json must import cleanly: ' + JSON.stringify(parsed.issues));
   return parsed.tree.root;
 }
 
 function exampleGraph() {
-  return RTGraph.clone(readExample());
+  return RTSchema.clone(readExample());
 }
 
 /* 严格自包含：新草稿的 runtime 必须是完整四字段快照，且 target 模型在快照内。 */
@@ -41,7 +49,7 @@ function minimalRuntime(modelId) {
 
 function minimalTree(modelId) {
   const model = modelId || 'qwen3-8b';
-  return RTGraph.createMinimalTree(model, minimalRuntime(model));
+  return RTDocument.createMinimalTree(model, minimalRuntime(model));
 }
 
 /* 手工文档的完整 runtime：target 引用的模型必须在快照里（严格契约会拒绝）。 */
@@ -55,7 +63,7 @@ function documentRuntime(modelIds, periods) {
 }
 
 function exampleRuntime() {
-  const parsed = RTGraph.parseImport(fs.readFileSync(EXAMPLE_URL, 'utf8'));
+  const parsed = RTDocument.parseImport(fs.readFileSync(EXAMPLE_URL, 'utf8'));
   assert.equal(parsed.ok, true, JSON.stringify(parsed.issues));
   return parsed.tree.runtime;
 }
@@ -95,7 +103,7 @@ function hardIssues(issues) {
 function importText(tree) {
   /* 新格式：节点对象不带 position，坐标只出现在顶层 canvas。
      helper 把内部 node.position 收集进 canvas，既有用例仍能表达「带坐标的完整 envelope」。 */
-  const root = RTGraph.clone(tree.root);
+  const root = RTSchema.clone(tree.root);
   const canvas = {};
   (Array.isArray(root.nodes) ? root.nodes : []).forEach(node => {
     if (!node || typeof node !== 'object' || Array.isArray(node)) return;
@@ -108,9 +116,9 @@ function importText(tree) {
   });
   const document = {
     kind: 'sr-routing-graph',
-    version: 4,
+    version: 7,
     name: tree.name == null ? '' : tree.name,
-    departments: RTGraph.normalizeDepartments(tree.departments),
+    root_token_id: RTGraph.normalizeRootTokenId(tree.root_token_id),
     enabled: tree.enabled === true,
     default: tree.default === true,
     timezone: tree.timezone == null ? 'Asia/Shanghai' : tree.timezone,
@@ -120,10 +128,31 @@ function importText(tree) {
   /* 严格自包含：导入文档必须带完整四字段快照（helpers 构造的树同样如此）。 */
   const runtime = tree.runtime;
   if (!runtime) throw new Error('importText helper needs a tree with a complete runtime');
-  RTGraph.RUNTIME_FIELDS.forEach(field => { document[field] = RTGraph.clone(runtime[field]); });
+  RTSchema.RUNTIME_FIELDS.forEach(field => { document[field] = RTSchema.clone(runtime[field]); });
   if (Object.keys(canvas).length) document.canvas = canvas;
   return JSON.stringify(document);
 }
+
+/* ── v7 收口契约（Task 9）：target 最多一个模型；request-fact condition 已下线 ── */
+
+test('v7 target accepts at most one model', () => {
+  const tree = minimalTree();
+  targetOf(tree.root).models.push({ model: 'qwen3-32b', reasoning: null });
+  const parsed = RTDocument.parseImport(importText(tree));
+  assert.equal(parsed.ok, false);
+  assert.ok(parsed.issues.some(issue => issue.code === 'graph_parse_error'));
+});
+
+test('request facts cannot be condition nodes', () => {
+  const tree = minimalTree();
+  tree.root.nodes.push({
+    id: 'legacy-request', type: 'condition', source: 'request',
+    fact: 'has_tool_history'
+  });
+  const parsed = RTDocument.parseImport(importText(tree));
+  assert.equal(parsed.ok, false);
+  assert.ok(parsed.issues.some(issue => issue.code === 'graph_parse_error'));
+});
 
 function scoreEdge(condition) {
   return {
@@ -169,14 +198,14 @@ function choiceGraph() {
 
 test('layout-only changes keep behavior canonical and titles are display changes', () => {
   const before = minimalTree('qwen3-8b');
-  const moved = RTGraph.clone(before);
+  const moved = RTSchema.clone(before);
   moved.root.nodes[0].position = { x: 900, y: 700 };
-  assert.equal(RTGraph.behaviorCanonical(before), RTGraph.behaviorCanonical(moved));
-  assert.equal(RTGraph.changeKind(before, moved), 'layout');
+  assert.equal(RTDocument.behaviorCanonical(before), RTDocument.behaviorCanonical(moved));
+  assert.equal(RTDocument.changeKind(before, moved), 'layout');
   moved.root.nodes[0].title = '入口';
-  assert.equal(RTGraph.changeKind(before, moved), 'display');
+  assert.equal(RTDocument.changeKind(before, moved), 'display');
   moved.timezone = 'UTC';
-  assert.equal(RTGraph.changeKind(before, moved), 'behavior');
+  assert.equal(RTDocument.changeKind(before, moved), 'behavior');
 });
 
 test('slot numbers remain stable and the smallest hole is reused', () => {
@@ -288,7 +317,7 @@ test('invalid conditions are reported with a specific reason', () => {
 
 /* ── 3. 端口 / 类型 ─────────────────────────────────────────────────── */
 
-test('port registry matches the graph v4 contract', () => {
+test('port registry matches the graph v7 contract', () => {
   const graph = exampleGraph();
   const capability = graph.nodes.find(node => node.id === 'capability');
   const selected = RTGraph.portOf(capability, 'selected.easy', graph);
@@ -438,8 +467,8 @@ test('canConnect tolerates malformed edge entries kept by import instead of thro
   assert.equal(RTGraph.canConnect(graph, {
     source: 'start', source_port: 'out', target: target.id, target_port: 'in_1',
   }).ok, false);
-  const imported = RTGraph.parseImport(JSON.stringify(Object.assign({
-    kind: 'sr-routing-graph', version: 4, name: 'x', departments: [], enabled: false, default: false, timezone: 'Asia/Shanghai',
+  const imported = RTDocument.parseImport(JSON.stringify(Object.assign({
+    kind: 'sr-routing-graph', version: 7, name: 'x', root_token_id: 0, enabled: false, default: false, timezone: 'Asia/Shanghai',
     sticky: { enabled: false, ttl_seconds: 1800 }, root: graph,
   }, documentRuntime(['qwen3-8b']))));
   assert.equal(imported.ok, false, 'non-object edges made parseImport return ok');
@@ -477,7 +506,7 @@ test('addEdge writes default conditions and stable unique ids', () => {
 
 /* ── 5. 校验（可达性 / 结构） ───────────────────────────────────────── */
 
-test('phase-0 conditions count as reachability sources for questions', () => {
+test('conditions are reached through edges, not a phase-0 seed', () => {
   const graph = {
     id: 'root',
     type: 'graph',
@@ -487,17 +516,24 @@ test('phase-0 conditions count as reachability sources for questions', () => {
       { id: 'q', type: 'question', question_type: 'noul', instructions: '是否需要？', position: { x: 0, y: 0 } },
       { id: 'target', type: 'target', models: [{ model: 'qwen3-8b' }], priority: 1, position: { x: 0, y: 0 } },
     ],
+    /* v7 单根：condition 必须从 start 连入，问题才能沿着它被到达。 */
     edges: [
       { id: 'e1', source: 'start', source_port: 'out', target: 'target', target_port: 'in_1', condition: null },
+      { id: 'e-start-cond', source: 'start', source_port: 'out', target: 'cond', target_port: 'in_1', condition: null },
       { id: 'e2', source: 'cond', source_port: 'out', target: 'q', target_port: 'in_1', condition: null },
     ],
     error_fallback: 'target',
   };
-  assert.equal(codesOf(RTGraph.validate(graph)).includes('question_unreachable'), false);
+  assert.deepEqual(hardIssues(RTGraph.validate(graph)), []);
 
-  graph.edges = graph.edges.filter(edge => edge.id !== 'e2');
+  /* 摘掉 start→cond：condition 与它下游的问题都不可达（condition 不再是 BFS 种子）。 */
+  graph.edges = graph.edges.filter(edge => edge.id !== 'e-start-cond');
   const issues = RTGraph.validate(graph);
-  assert.ok(issues.some(issue => issue.code === 'question_unreachable' && issue.node_id === 'q'));
+  assert.ok(issues.some(issue =>
+    issue.code === 'node_unreachable' && issue.node_id === 'cond' && issue.params.kind === 'condition'));
+  assert.ok(issues.some(issue =>
+    issue.code === 'node_unreachable' && issue.node_id === 'q' && issue.params.kind === 'question'));
+  assert.equal(issues.some(issue => issue.code === 'question_unreachable'), false);
 });
 
 test('validate reports structural problems with locatable codes', () => {
@@ -541,7 +577,7 @@ test('validate rejects NOT and enforces AND/OR at least two slots', () => {
 test('legacy NOT import is rejected without migration or draft mutation', () => {
   const original = legacyNotTree();
   const before = JSON.stringify(original);
-  const parsed = RTGraph.parseImport(importText(original));
+  const parsed = RTDocument.parseImport(importText(original));
   assert.equal(parsed.ok, false);
   assert.equal(parsed.tree, undefined);
   assert.ok(parsed.issues.some(issue =>
@@ -553,7 +589,7 @@ test('legacy NOT import is rejected without migration or draft mutation', () => 
 test('unknown fields on a rejected NOT node cannot disappear during import', () => {
   const original = legacyNotTree();
   original.root.nodes.find(node => node.id === 'legacy-not').unexpected = true;
-  const parsed = RTGraph.parseImport(importText(original));
+  const parsed = RTDocument.parseImport(importText(original));
   assert.equal(parsed.ok, false);
   assert.equal(parsed.tree, undefined);
   assert.ok(parsed.issues.some(issue => issue.code === 'graph_parse_error'));
@@ -613,10 +649,10 @@ test('import fills missing positions with the DAG layout', () => {
   const root = readExample();
   root.nodes.forEach(node => { delete node.position; });
   const text = JSON.stringify(Object.assign({
-    kind: 'sr-routing-graph', version: 4, name: '电力示例', departments: [], enabled: false, default: false, timezone: 'Asia/Shanghai',
+    kind: 'sr-routing-graph', version: 7, name: '电力示例', root_token_id: 0, enabled: false, default: false, timezone: 'Asia/Shanghai',
     sticky: { enabled: false, ttl_seconds: 1800 }, root,
   }, exampleRuntime()));
-  const result = RTGraph.parseImport(text);
+  const result = RTDocument.parseImport(text);
   assert.equal(result.ok, true);
   for (const node of result.tree.root.nodes) {
     assert.equal(Number.isFinite(node.position.x), true, node.id + '.x');
@@ -625,7 +661,7 @@ test('import fills missing positions with the DAG layout', () => {
   assert.ok(new Set(result.tree.root.nodes.map(node => node.position.x)).size > 1);
   assert.ok(new Set(result.tree.root.nodes.map(node => node.position.y)).size > 2);
 
-  const again = RTGraph.parseImport(text);
+  const again = RTDocument.parseImport(text);
   assert.deepEqual(
     again.tree.root.nodes.map(node => [node.id, node.position]),
     result.tree.root.nodes.map(node => [node.id, node.position]),
@@ -640,22 +676,22 @@ test('serialize and parseImport round-trip the complete envelope', () => {
     root: readExample(),
     runtime: exampleRuntime(),
   };
-  const text = RTGraph.serialize(tree);
+  const text = RTDocument.serialize(tree);
   const exported = JSON.parse(text);
   assert.equal(exported.kind, 'sr-routing-graph');
-  assert.equal(exported.version, 4);
+  assert.equal(exported.version, 7);
   assert.equal(exported.name, tree.name);
-  assert.deepEqual(exported.departments, []);
+  assert.equal(exported.root_token_id, 0);
   assert.equal(exported.enabled, false);
   assert.equal(exported.default, false);
   assert.equal(exported.timezone, tree.timezone);
   assert.deepEqual(exported.sticky, tree.sticky);
   assert.equal(exported.root.nodes.length, 14);
-  assert.equal(exported.root.edges.length, 14);
+  assert.equal(exported.root.edges.length, 16);
 
-  const result = RTGraph.parseImport(text);
+  const result = RTDocument.parseImport(text);
   assert.equal(result.ok, true);
-  assert.equal(RTGraph.behaviorCanonical(result.tree), RTGraph.behaviorCanonical(tree));
+  assert.equal(RTDocument.behaviorCanonical(result.tree), RTDocument.behaviorCanonical(tree));
   assert.equal(result.tree.name, tree.name);
   assert.equal(result.tree.timezone, tree.timezone);
   assert.deepEqual(result.tree.sticky, tree.sticky);
@@ -663,41 +699,47 @@ test('serialize and parseImport round-trip the complete envelope', () => {
   assert.equal(hardIssues(result.issues).length, 0);
   assert.equal(result.issues.filter(issue => issue.level === 'hint').length, 4);
 
-  const rewritten = RTGraph.parseImport(RTGraph.serialize(result.tree));
-  assert.equal(RTGraph.behaviorCanonical(rewritten.tree), RTGraph.behaviorCanonical(tree));
+  const rewritten = RTDocument.parseImport(RTDocument.serialize(result.tree));
+  assert.equal(RTDocument.behaviorCanonical(rewritten.tree), RTDocument.behaviorCanonical(tree));
 });
 
-test('legacy and version-2 imports are rejected with the fixed message', () => {
-  const expected = '只接受 sr-routing-graph v4（本期不做旧格式兼容与转换）';
+test('legacy, v5, v6 and version-2 imports are rejected with the fixed message', () => {
+  const expected = '只接受 sr-routing-graph v7（本期不做旧格式兼容与转换）';
   const payloads = [
+    JSON.stringify({ kind: 'sr-routing-graph', version: 5, name: 'v5 旧版本', root_token_id: 0,
+      root: { type: 'graph', nodes: [], edges: [] } }),
+    JSON.stringify({ kind: 'sr-routing-graph', version: 6, name: 'v6 旧版本', root_token_id: 0,
+      root: { type: 'graph', nodes: [], edges: [] } }),
     JSON.stringify({ kind: 'sr-routing-graph', version: 2, name: '旧版本', root: { type: 'graph', nodes: [], edges: [] } }),
     JSON.stringify({ kind: 'sr-routing-graph', version: '2', root: { type: 'graph', nodes: [], edges: [] } }),
     JSON.stringify({ version: 3, name: '没有 kind', root: { type: 'graph', nodes: [], edges: [] } }),
     JSON.stringify({ kind: 'jev', version: 3, root: { type: 'jev', branches: [] } }),
   ];
   for (const text of payloads) {
-    const result = RTGraph.parseImport(text);
+    const result = RTDocument.parseImport(text);
     assert.equal(result.ok, false, text);
     assert.equal(result.error, expected, text);
-    assert.deepEqual(result.issues, []);
+    /* 版本门既给固定文案也留一条 graph_parse_error：调用方（toast/QA）按码分流。 */
+    assert.deepEqual(result.issues.map(issue => issue.code), ['graph_parse_error'], text);
+    assert.equal(result.issues[0].zh, expected, text);
   }
 
-  const malformed = RTGraph.parseImport('{not json');
+  const malformed = RTDocument.parseImport('{not json');
   assert.equal(malformed.ok, false);
   assert.match(malformed.error, /JSON/);
-  assert.equal(RTGraph.parseImport('[]').ok, false);
+  assert.equal(RTDocument.parseImport('[]').ok, false);
 });
 
-test('kind/version-correct v4 documents with a malformed root report graph_parse_error', () => {
+test('kind/version-correct v7 documents with a malformed root report graph_parse_error', () => {
   const payloads = [
-    JSON.stringify({ kind: 'sr-routing-graph', version: 4, root: { type: 'jev', branches: [] } }),
-    JSON.stringify({ kind: 'sr-routing-graph', version: 4, root: { type: 'graph', nodes: {} } }),
-    JSON.stringify({ kind: 'sr-routing-graph', version: 4, name: '没有 root' }),
+    JSON.stringify({ kind: 'sr-routing-graph', version: 7, root: { type: 'jev', branches: [] } }),
+    JSON.stringify({ kind: 'sr-routing-graph', version: 7, root: { type: 'graph', nodes: {} } }),
+    JSON.stringify({ kind: 'sr-routing-graph', version: 7, name: '没有 root' }),
   ];
   for (const text of payloads) {
-    const result = RTGraph.parseImport(text);
+    const result = RTDocument.parseImport(text);
     assert.equal(result.ok, false, text);
-    assert.notEqual(result.error, RTGraph.REJECT_MESSAGE, text);
+    assert.notEqual(result.error, RTDocument.REJECT_MESSAGE, text);
     assert.equal(result.issues.length, 1, text);
     const issue = result.issues[0];
     assert.equal(issue.code, 'graph_parse_error', text);
@@ -713,9 +755,9 @@ test('kind/version-correct v4 documents with a malformed root report graph_parse
 /* ── 7. 新建 / 删除 / 选项级联 ──────────────────────────────────────── */
 
 test('otherwise_target import is rejected as an unknown field', () => {
-  const raw = JSON.parse(RTGraph.serialize(minimalTree()));
+  const raw = JSON.parse(RTDocument.serialize(minimalTree()));
   raw.root.otherwise_target = raw.root.error_fallback;
-  const result = RTGraph.parseImport(JSON.stringify(raw));
+  const result = RTDocument.parseImport(JSON.stringify(raw));
   assert.equal(result.ok, false);
   assert.match(result.error, /未知字段/);
   const issue = result.issues.find(item => item.code === 'graph_parse_error');
@@ -744,7 +786,7 @@ test('createMinimalTree builds a saveable start-to-target graph', () => {
   assert.equal(graph.edges[0].source_port, 'out');
   assert.equal(graph.edges[0].condition, null);
   assert.deepEqual(hardIssues(RTGraph.validate(graph)), []);
-  assert.equal(RTGraph.changeKind(tree, RTGraph.clone(tree)), 'clean');
+  assert.equal(RTDocument.changeKind(tree, RTSchema.clone(tree)), 'clean');
 });
 
 test('removeNode atomically removes the node, its edges and fallback references', () => {
@@ -829,7 +871,7 @@ test('renameOptionKey rewrites source ports and keeps edge identity and conditio
 
 test('renameOptionKey refuses conflicts and invalid keys without mutating the graph', () => {
   const { graph } = choiceGraph();
-  const snapshot = RTGraph.clone(graph);
+  const snapshot = RTSchema.clone(graph);
 
   const conflict = RTGraph.renameOptionKey(graph, 'capability', 'easy', 'standard');
   assert.equal(conflict.ok, false);
@@ -889,44 +931,44 @@ test('changeKind separates display fields from behavior fields', () => {
   const before = minimalTree();
   const cases = [];
 
-  const title = RTGraph.clone(before);
+  const title = RTSchema.clone(before);
   title.root.nodes[1].title = '兜底目标';
   cases.push([title, 'display']);
 
   /* 已下线的 target 字段不再参与任何 canonical：改它等同于没有改动。 */
-  const legacy = RTGraph.clone(before);
+  const legacy = RTSchema.clone(before);
   legacy.root.nodes[1].capability = '兜底说明';
   legacy.root.nodes[1].strategy = 'least_inflight';
   cases.push([legacy, 'clean']);
 
-  const renamed = RTGraph.clone(before);
+  const renamed = RTSchema.clone(before);
   renamed.name = '另一个名字';
   cases.push([renamed, 'display']);
 
-  const layout = RTGraph.clone(before);
+  const layout = RTSchema.clone(before);
   layout.root.nodes[1].position = { x: 640, y: 480 };
   cases.push([layout, 'layout']);
 
   // 节点/边数组重排 + 边 id 变化不是行为变化。
-  const reordered = RTGraph.clone(before);
+  const reordered = RTSchema.clone(before);
   reordered.root.nodes.reverse();
   reordered.root.edges[0].id = 'renamed-edge-id';
   cases.push([reordered, 'clean']);
 
-  const threshold = RTGraph.clone(before);
+  const threshold = RTSchema.clone(before);
   threshold.root.edges[0].condition = { op: 'is', value: true };
   cases.push([threshold, 'behavior']);
 
-  const sticky = RTGraph.clone(before);
+  const sticky = RTSchema.clone(before);
   sticky.sticky.enabled = true;
   cases.push([sticky, 'behavior']);
 
   for (const [after, expected] of cases) {
-    assert.equal(RTGraph.changeKind(before, after), expected);
+    assert.equal(RTDocument.changeKind(before, after), expected);
   }
-  assert.equal(RTGraph.changeKind(before, RTGraph.clone(before)), 'clean');
-  assert.equal(RTGraph.behaviorCanonical(before), RTGraph.behaviorCanonical(reordered));
-  assert.notEqual(RTGraph.behaviorCanonical(before), RTGraph.behaviorCanonical(threshold));
+  assert.equal(RTDocument.changeKind(before, RTSchema.clone(before)), 'clean');
+  assert.equal(RTDocument.behaviorCanonical(before), RTDocument.behaviorCanonical(reordered));
+  assert.notEqual(RTDocument.behaviorCanonical(before), RTDocument.behaviorCanonical(threshold));
 });
 
 test('behaviorCanonical orders nodes by id and edges by slot number', () => {
@@ -945,7 +987,7 @@ test('behaviorCanonical orders nodes by id and edges by slot number', () => {
     slot('target-1', 'in_2', 'e-target-1-in-2'),
     slot('target-0', 'in_1', 'e-target-0'),
   );
-  const canonical = RTGraph.behaviorCanonical(tree);
+  const canonical = RTDocument.behaviorCanonical(tree);
   assert.equal(typeof canonical, 'string');
   const payload = JSON.parse(canonical);
   assert.equal(payload.timezone, tree.timezone);
@@ -975,12 +1017,12 @@ test('parseImport output is behavior-stable across coordinate-only round trips',
     sticky: { enabled: true, ttl_seconds: 600 }, root: readExample(),
     runtime: exampleRuntime(),
   };
-  const imported = RTGraph.parseImport(RTGraph.serialize(tree));
+  const imported = RTDocument.parseImport(RTDocument.serialize(tree));
   assert.equal(imported.ok, true);
-  const moved = RTGraph.clone(imported.tree);
+  const moved = RTSchema.clone(imported.tree);
   moved.root.nodes.forEach((node, index) => { node.position = { x: index * 13, y: index * 7 }; });
-  assert.equal(RTGraph.changeKind(imported.tree, moved), 'layout');
-  assert.equal(RTGraph.behaviorCanonical(imported.tree), RTGraph.behaviorCanonical(moved));
+  assert.equal(RTDocument.changeKind(imported.tree, moved), 'layout');
+  assert.equal(RTDocument.behaviorCanonical(imported.tree), RTDocument.behaviorCanonical(moved));
 });
 
 /* ── 9. 健壮性回归（Task 9 fix round） ──────────────────────────────── */
@@ -991,13 +1033,13 @@ test('parseImport validates canvas coordinates instead of coercing null', () => 
   document.root.nodes.forEach(node => { delete node.position; });
 
   document.canvas = { start: { x: null, y: null } };
-  const rejected = RTGraph.parseImport(JSON.stringify(document));
+  const rejected = RTDocument.parseImport(JSON.stringify(document));
   assert.equal(rejected.ok, false, 'null canvas coordinates were accepted');
   assert.ok(rejected.issues.some(issue => issue.code === 'graph_parse_error'));
 
   /* 0 是合法坐标：不能被当成缺失而改写成自动布局。 */
   document.canvas = { start: { x: 0, y: 0 } };
-  const result = RTGraph.parseImport(JSON.stringify(document));
+  const result = RTDocument.parseImport(JSON.stringify(document));
   assert.equal(result.ok, true, JSON.stringify(result.issues));
   const start = result.tree.root.nodes.find(node => node.id === 'start');
   assert.deepEqual(start.position, { x: 0, y: 0 });
@@ -1013,7 +1055,7 @@ test('parseImport rejects non-object node and edge entries before applying', () 
   const tree = minimalTree();
   tree.root.nodes = [1];
   tree.root.edges = [1];
-  const result = RTGraph.parseImport(importText(tree));
+  const result = RTDocument.parseImport(importText(tree));
   assert.equal(result.ok, false, 'parseImport accepted non-object node/edge entries');
   assert.match(result.error, /图解析失败/, 'the rejection must use graph_parse_error copy');
   assert.ok(result.issues.some(issue => issue.code === 'graph_parse_error' &&
@@ -1031,7 +1073,7 @@ test('parseImport rejects non-array node fields (models/options/contains_any/per
   for (const mutate of cases) {
     const tree = minimalTree();
     mutate(tree);
-    const result = RTGraph.parseImport(importText(tree));
+    const result = RTDocument.parseImport(importText(tree));
     assert.equal(result.ok, false, 'parseImport accepted a non-array node field');
     assert.match(result.error, /图解析失败/, 'the rejection must use graph_parse_error copy');
     assert.ok(result.issues.some(issue => issue.code === 'graph_parse_error' &&
@@ -1062,8 +1104,8 @@ test('canonical comparison tolerates malformed draft fields', () => {
   });
   targetOf(tree.root).models = 5;
 
-  assert.doesNotThrow(() => RTGraph.behaviorCanonical(tree));
-  assert.equal(RTGraph.changeKind(tree, RTGraph.clone(tree)), 'clean');
+  assert.doesNotThrow(() => RTDocument.behaviorCanonical(tree));
+  assert.equal(RTDocument.changeKind(tree, RTSchema.clone(tree)), 'clean');
   assert.ok(RTGraph.validate(tree).some(issue => issue.code === 'score_criteria_invalid'));
 });
 
@@ -1119,7 +1161,7 @@ test('serialize round-trip preserves positions and titles, dropping removed targ
   target.capability = '兜底说明';
   target.position = { x: 611, y: 72 };
 
-  const result = RTGraph.parseImport(RTGraph.serialize(tree));
+  const result = RTDocument.parseImport(RTDocument.serialize(tree));
   assert.equal(result.ok, true);
   const importedStart = result.tree.root.nodes.find(node => node.id === 'start');
   const importedTarget = result.tree.root.nodes.find(node => node.id === 'target-1');
@@ -1129,7 +1171,7 @@ test('serialize round-trip preserves positions and titles, dropping removed targ
   assert.equal(importedTarget.title, '兜底目标');
   assert.equal('capability' in importedTarget, false);
   assert.equal('strategy' in importedTarget, false);
-  assert.equal(RTGraph.changeKind(tree, result.tree), 'clean');
+  assert.equal(RTDocument.changeKind(tree, result.tree), 'clean');
 });
 
 test('invalid but present positions are not accepted as coordinates', () => {
@@ -1138,13 +1180,13 @@ test('invalid but present positions are not accepted as coordinates', () => {
   start.position = { x: NaN, y: 5 };
   target.position = { x: '', y: '' };
 
-  const text = RTGraph.serialize(tree);
+  const text = RTDocument.serialize(tree);
   assert.equal(text.includes('NaN'), false);
   const exported = JSON.parse(text);
   assert.equal('position' in exported.root.nodes[0], false);
   assert.equal('position' in exported.root.nodes[1], false);
 
-  const result = RTGraph.parseImport(text);
+  const result = RTDocument.parseImport(text);
   assert.equal(result.ok, true);
   for (const node of result.tree.root.nodes) {
     assert.equal(Number.isFinite(node.position.x), true, node.id + '.x');
@@ -1296,8 +1338,12 @@ test('calculation log detail shows the process inline and keeps technical facts 
 test('decision log replay reads the event, not a graph snapshot', () => {
   const read = name => fs.readFileSync(new URL('../router/console/' + name, import.meta.url), 'utf8');
   const logs = read('logs.js');
-  /* 列表行只认决策事件投影里的 replay_url；旧 snapshot_url 语义必须消失。 */
-  assert.match(logs, /record\.replay_url/, 'logs does not link the decision replay');
+  /* v7：服务端 summary 不再下发 replay_url；列表行只认 can_replay，回放地址由
+     record.id 在客户端拼成 routing.html?request=<id>。旧 replay_url/snapshot_url
+     语义都必须消失。 */
+  assert.match(logs, /record\.can_replay/, 'logs does not gate the decision replay on can_replay');
+  assert.match(logs, /routing\.html\?request=/, 'logs does not build the client-side replay url');
+  assert.doesNotMatch(logs, /record\.replay_url/, 'logs still reads the removed replay_url');
   assert.doesNotMatch(logs, /snapshot_url/, 'logs still links the removed graph snapshot');
 
   const app = read('routing/app.js');
@@ -1313,15 +1359,18 @@ test('decision log replay reads the event, not a graph snapshot', () => {
   assert.doesNotMatch(app, /\/snapshot'/, 'app.js still calls the removed snapshot endpoint');
   assert.match(app, /controller\.loadTree\(tree, true\)/,
     'replay no longer reuses controller.loadTree()');
-  assert.match(app, /rebuildTryRun\(result\.trace \|\| \[\], store\.graph\)/,
-    'replay no longer reuses rebuildTryRun()');
+  assert.match(app, /import\s*\{[^}]*\brebuild\b[^}]*\}\s*from\s*['"]\.\/replay\.js['"]/,
+    'app.js does not import the pure replay rebuild');
+  assert.match(app, /rebuild\(result\.trace \|\| \[\], store\.graph, result\.request\)/,
+    'replay no longer reuses the same rebuild() with the event request metadata');
   assert.match(app, /document\.body\.classList\.add\('is-log-replay'\)/,
     'read-only replay body mode was not renamed');
 
   const i18n = read('i18n.js');
-  /* 用户可见文案改为“决策回放”；图编辑器的“运行配置快照”不受影响。 */
-  for (const copy of ["'logs.snapshot': '决策回放'", "'logs.snapshot': 'Decision replay'",
-    "'cv.snapshotBadge': '决策回放 · 只读'",
+  /* 用户可见文案改为“决策回放”；图编辑器的“运行配置快照”不受影响。
+     日志页的回放入口按钮文案已迁到 logs.js 的本地字典（logs.pathBtn「决策路径」），
+     主词典不再有 logs.snapshot 这条死键。 */
+  for (const copy of ["'cv.snapshotBadge': '决策回放 · 只读'",
     "'cv.snapshotBadge': 'Decision replay · read-only'",
     "'cv.snapshotLoadFail': '无法加载决策回放：{err}'",
     "'cv.snapshotLoadFail': 'Cannot load the decision replay: {err}'"]) {
@@ -1347,7 +1396,7 @@ function attachQuestion(tree, questionType) {
 test('review-import-rejects-unsupported-question-type', () => {
   const tree = minimalTree();
   attachQuestion(tree, 'unsupported');
-  const result = RTGraph.parseImport(importText(tree));
+  const result = RTDocument.parseImport(importText(tree));
   assert.equal(result.ok, false);
   assert.ok(result.issues.some(issue => issue.code === 'graph_parse_error'));
 });
@@ -1363,20 +1412,20 @@ test('review-import-rejects-unknown-fields-at-every-contract-layer', () => {
   for (const mutate of cases) {
     const tree = minimalTree();
     mutate(tree);
-    const result = RTGraph.parseImport(importText(tree));
+    const result = RTDocument.parseImport(importText(tree));
     assert.equal(result.ok, false);
     assert.ok(result.issues.some(issue => issue.code === 'graph_parse_error'));
   }
   /* 顶层 canvas 同样是契约层：未知坐标键必须拒绝。 */
   const withCanvas = JSON.parse(importText(minimalTree()));
   withCanvas.canvas.start.z = 3;
-  const canvasResult = RTGraph.parseImport(JSON.stringify(withCanvas));
+  const canvasResult = RTDocument.parseImport(JSON.stringify(withCanvas));
   assert.equal(canvasResult.ok, false);
   assert.ok(canvasResult.issues.some(issue => issue.code === 'graph_parse_error'));
   const text = importText(minimalTree());
   const envelope = JSON.parse(text);
   envelope.legacy = true;
-  const result = RTGraph.parseImport(JSON.stringify(envelope));
+  const result = RTDocument.parseImport(JSON.stringify(envelope));
   assert.equal(result.ok, false);
   assert.ok(result.issues.some(issue => issue.code === 'graph_parse_error'));
 });
@@ -1385,7 +1434,7 @@ test('review-import-rejects-missing-required-envelope-fields', () => {
   for (const field of ['name', 'timezone', 'sticky', 'root']) {
     const envelope = JSON.parse(importText(minimalTree()));
     delete envelope[field];
-    const result = RTGraph.parseImport(JSON.stringify(envelope));
+    const result = RTDocument.parseImport(JSON.stringify(envelope));
     assert.equal(result.ok, false, field);
     assert.equal(result.issues.length, 1, field);
     assert.equal(result.issues[0].code, 'graph_parse_error', field);
@@ -1397,14 +1446,14 @@ test('review-import-rejects-missing-required-envelope-fields', () => {
 test('review-import-rejects-invalid-envelope-timezone', () => {
   const tree = minimalTree();
   tree.timezone = 'Mars/Olympus';
-  const result = RTGraph.parseImport(importText(tree));
+  const result = RTDocument.parseImport(importText(tree));
   assert.equal(result.ok, false);
   assert.ok(result.issues.some(issue => issue.code === 'invalid_timezone'));
 });
 
-test('review-import-keeps-valid-v4-example-accepted', () => {
-  /* 示例文件本身就是完整 v4 文档（画布坐标在顶层 canvas），直接导入验证契约。 */
-  const result = RTGraph.parseImport(fs.readFileSync(EXAMPLE_URL, 'utf8'));
+test('review-import-keeps-valid-v7-example-accepted', () => {
+  /* 示例文件本身就是完整 v7 文档（画布坐标在顶层 canvas），直接导入验证契约。 */
+  const result = RTDocument.parseImport(fs.readFileSync(EXAMPLE_URL, 'utf8'));
   assert.equal(result.ok, true, JSON.stringify(result.issues));
   assert.equal(hardIssues(result.issues).length, 0);
 });
@@ -1454,7 +1503,7 @@ test('review-import-rejects-invalid-envelope-values-before-normalization', () =>
   for (const [name, mutate] of cases) {
     const tree = minimalTree();
     mutate(tree);
-    const result = RTGraph.parseImport(importText(tree));
+    const result = RTDocument.parseImport(importText(tree));
     assert.equal(result.ok, false, name + ' was accepted');
     assert.ok(result.issues.some(issue => issue.code === 'graph_parse_error'),
       name + ' did not return graph_parse_error: ' + JSON.stringify(result.issues));
@@ -1465,11 +1514,33 @@ test('review-import-rejects-invalid-envelope-values-before-normalization', () =>
   valid.name = '合法 envelope';
   valid.timezone = 'UTC';
   valid.sticky = { enabled: true, ttl_seconds: 60 };
-  const accepted = RTGraph.parseImport(importText(valid));
+  const accepted = RTDocument.parseImport(importText(valid));
   assert.equal(accepted.ok, true, JSON.stringify(accepted.issues));
   assert.equal(accepted.tree.name, '合法 envelope');
   assert.equal(accepted.tree.timezone, 'UTC');
   assert.deepEqual(accepted.tree.sticky, { enabled: true, ttl_seconds: 60 });
+});
+
+test('module boundary: graph.js never owns runtime schema or file document', () => {
+  const read = name => fs.readFileSync(new URL('../router/console/' + name, import.meta.url), 'utf8');
+  const graph = read('routing/graph.js');
+  /* 反向依赖守卫：graph 只能被 document 消费，绝不能回指 document。 */
+  assert.doesNotMatch(graph, /from\s*['"]\.\/document\.js['"]/,
+    'routing/graph.js must not import document.js (document consumes graph, not vice versa)');
+  /* 导出面守卫：runtime schema 与整份文件编解码的符号不得回到 graph.js。 */
+  const exportBlock = graph.match(/export\s*\{([^}]*)\}/);
+  assert.ok(exportBlock, 'routing/graph.js has no export block');
+  const moved = [
+    'RUNTIME_FIELDS', 'RUNTIME_DEFAULTS', 'RUNTIME_LIMITS', 'RUNTIME_SECRET_FIELDS',
+    'validateRuntime', 'runtimeOf', 'hasRuntime', 'runtimeBehaviorView',
+    'runtimeDocumentView', 'serialize', 'parseImport', 'createMinimalTree',
+    'createBlankTree', 'behaviorCanonical', 'changeKind', 'clone', 'stableStringify'
+  ];
+  moved.forEach(symbol => {
+    const exported = new RegExp('(?:^|[\\s,{])' + symbol + '(?:[\\s,}]|$)');
+    assert.doesNotMatch(exportBlock[1], exported,
+      'routing/graph.js re-exports ' + symbol + '; import it from its owning module');
+  });
 });
 
 test('review-chinese-node-names-contract', () => {
@@ -1581,11 +1652,363 @@ test('calculation log model distinguishes failed waves from normal no-candidate 
   assert.equal(otherwise.final.kind, 'otherwise');
 });
 
+/* ── 11b. 分支内 condition 的波次 ────────────────────────────────
+   v7 起 condition 是普通输入节点（in_1）：question → condition 在 question
+   所在波次求值，trace 事件自带 wave。回放 / 计算日志都必须按事件波次归组，
+   不能把 condition 固定成 phase 0（否则分支内条件会被排到它的上游之前）。 */
+
+test('calculation log keeps branch-local conditions in their own wave', () => {
+  const record = {
+    trace: [
+      { event: 'wave', wave: 1, questions: ['q'], duration_ms: 5, failed: false, error: null },
+      { event: 'question', wave: 1, node_id: 'q', ports: { yes: 0.9, no: 0.1 } },
+      { event: 'condition', wave: 1, node_id: 'cond-branch', source: 'text',
+        matched: ['抢修'], value: true },
+    ],
+    node_labels: {},
+  };
+  const model = SRTrace.build(record.trace, {});
+  assert.deepEqual(model.phases.map(phase => phase.wave), [1],
+    'branch-local condition must not create a phase-0 bucket');
+  assert.equal(model.phases[0].conditions.length, 1);
+  const host = { innerHTML: '' };
+  SRTrace.render(host, record);
+  assert.match(host.innerHTML, /data-wave="1"[\s\S]*cond-branch/,
+    'branch-local condition must render inside its own wave');
+});
+
+test('calculation log keeps legacy conditions without a wave field in phase 0', () => {
+  const model = SRTrace.build([
+    { event: 'condition', node_id: 'cond-legacy', source: 'text', matched: [], value: false },
+  ], {});
+  assert.deepEqual(model.phases.map(phase => phase.wave), [0]);
+  assert.equal(model.phases[0].conditions.length, 1);
+});
+
+/* ── 回放纯函数（replay.js）：trace → 回放模型，不依赖 DOM/API/全局状态 ── */
+
+test('trace replay keeps a partial trace without inventing final/fallback/error', () => {
+  const graph = {
+    nodes: [
+      { id: 'start', type: 'start' },
+      { id: 'q1', type: 'question' },
+      { id: 't1', type: 'target' },
+    ],
+    edges: [{ id: 'e1', source: 'q1', source_port: 'out', target: 't1', target_port: 'in_1' }],
+  };
+  const replay = RTReplay.rebuild([
+    { event: 'time', timezone: 'Asia/Shanghai', active_periods: ['work'] },
+    { event: 'window', tokens_before: 10, tokens_after: 9, truncated: false },
+    { event: 'wave', wave: 1, questions: ['q1'], duration_ms: 12, failed: false, error: null },
+    { event: 'question', wave: 1, node_id: 'q1', ports: { a: 1 }, duration_ms: 12 },
+  ], graph);
+  assert.equal(replay.final, null, 'a partial trace must not invent a final target');
+  assert.equal(replay.fallback, null);
+  assert.equal(replay.error, null);
+  assert.deepEqual(replay.candidates, []);
+  assert.equal(replay.nodeStates.q1.status, 'done');
+  assert.equal(replay.nodeStates.q1.wave, 1);
+  assert.equal(replay.nodeStates.t1.status, 'not-triggered');
+  assert.equal(replay.edgeStates.e1.status, 'unknown');
+  assert.equal(replay.meta.timezone, 'Asia/Shanghai');
+  assert.deepEqual(replay.meta.active_periods, ['work']);
+  assert.equal(replay.meta.tokens_before, 10);
+  assert.equal(replay.hasGraphEvents, true);
+});
+
+test('trace replay without graph events does not paint the canvas', () => {
+  const replay = RTReplay.rebuild([
+    { event: 'time', timezone: 'UTC', active_periods: [] },
+    { event: 'request_outcome', status: 200 },
+  ], { nodes: [{ id: 'q1', type: 'question' }], edges: [] });
+  assert.equal(replay.hasGraphEvents, false,
+    'metadata-only events must not turn the static graph into a replay');
+  assert.equal(replay.nodeStates.q1.status, 'not-triggered');
+});
+
+test('trace replay marks a failed wave and clears candidates', () => {
+  const graph = {
+    nodes: [
+      { id: 'q1', type: 'question' },
+      { id: 'q2', type: 'question' },
+      { id: 't1', type: 'target' },
+    ],
+    edges: [{ id: 'e1', source: 'q1', source_port: 'out', target: 't1', target_port: 'in_1' }],
+  };
+  const replay = RTReplay.rebuild([
+    { event: 'wave', wave: 1, questions: ['q1'], duration_ms: 10, failed: false, error: null },
+    { event: 'question', wave: 1, node_id: 'q1', ports: {}, duration_ms: 10 },
+    { event: 'activate', wave: 1, node_id: 't1', via_port: 'in_1' },
+    { event: 'wave', wave: 2, questions: ['q2'], duration_ms: 20, failed: true,
+      error: 'model down' },
+  ], graph);
+  assert.equal(replay.waves.length, 2);
+  assert.equal(replay.waves[1].failed, true);
+  assert.equal(replay.waves[1].error, 'model down');
+  assert.equal(replay.nodeStates.q2.status, 'failed');
+  assert.equal(replay.nodeStates.q2.wave, 2);
+  assert.equal(replay.nodeStates.q2.error, 'model down');
+  assert.equal(replay.nodeStates.t1.candidate, false,
+    'a failed wave must clear candidates collected earlier');
+  assert.deepEqual(replay.candidates, []);
+  assert.equal(replay.final, null);
+});
+
+test('trace replay derives final edges and wave colour steps across multiple waves', () => {
+  const graph = {
+    nodes: [
+      { id: 'q1', type: 'question' },
+      { id: 'q2', type: 'question' },
+      { id: 't1', type: 'target' },
+      { id: 't2', type: 'target' },
+    ],
+    edges: [
+      { id: 'e1', source: 'q1', source_port: 'out', target: 't1', target_port: 'in_1' },
+      { id: 'e2', source: 'q2', source_port: 'out', target: 't2', target_port: 'in_1' },
+    ],
+  };
+  const replay = RTReplay.rebuild([
+    { event: 'wave', wave: 1, questions: ['q1'], duration_ms: 10, failed: false, error: null },
+    { event: 'question', wave: 1, node_id: 'q1', ports: { a: 1 }, duration_ms: 10 },
+    { event: 'slot', wave: 1, node_id: 't2', port: 'in_1', edge_id: 'e2', source: 'q2',
+      source_port: 'out', raw: true, condition: null, status: 'false' },
+    { event: 'wave', wave: 2, questions: ['q2'], duration_ms: 20, failed: false, error: null },
+    { event: 'question', wave: 2, node_id: 'q2', ports: { a: 1 }, duration_ms: 20 },
+    { event: 'slot', wave: 2, node_id: 't2', port: 'in_1', edge_id: 'e2', source: 'q2',
+      source_port: 'out', raw: true, condition: null, status: 'true' },
+    { event: 'final', target_id: 't2', kind: 'target', priority: 1, candidates: [
+      { target_id: 't2', priority: 1, via_node: 'q2', via_port: 'in_1', wave: 2 },
+    ] },
+  ], graph);
+  assert.equal(replay.final.target_id, 't2');
+  assert.equal(replay.final.wave, 2);
+  assert.deepEqual(replay.final.waves.map(wave => wave.wave), [1, 2]);
+  assert.deepEqual(Object.keys(RTReplay.finalEdgeIds(replay, graph)), ['e2'],
+    'only the winning candidate edge is the final edge');
+  assert.deepEqual(RTReplay.errorPathEdges(replay), []);
+  assert.equal(RTReplay.edgeWaveOf(replay.edgeStates.e2), 2,
+    'the first true slot in history is the edge wave');
+  assert.equal(RTReplay.waveStepOf(replay, 0), 1);
+  assert.equal(RTReplay.waveStepOf(replay, 1), 2);
+  assert.equal(RTReplay.waveStepOf(replay, 2), 3);
+  assert.equal(RTReplay.waveStepOf(replay, 99), 1);
+});
+
+test('trace replay marks the whole error_fallback entry edge set', () => {
+  const graph = {
+    nodes: [
+      { id: 'q1', type: 'question' },
+      { id: 't1', type: 'target' },
+      { id: 'fb', type: 'target' },
+    ],
+    edges: [
+      { id: 'e-ok', source: 'q1', source_port: 'out', target: 't1', target_port: 'in_1' },
+      { id: 'e-fb', source: 'q1', source_port: 'out', target: 'fb', target_port: 'in_1' },
+      { id: 'e-other', source: 't1', source_port: 'out', target: 'fb', target_port: 'in_2' },
+    ],
+  };
+  const replay = RTReplay.rebuild([
+    { event: 'final', target_id: 'fb', kind: 'error_fallback', priority: 9, candidates: [] },
+  ], graph);
+  assert.equal(replay.final.kind, 'error_fallback');
+  assert.equal(replay.fallback.target_id, 'fb');
+  assert.deepEqual(replay.fallback.edge_ids, ['e-fb', 'e-other'],
+    'every entry edge of the fallback target is an error path, not only the last true slot');
+  assert.deepEqual(RTReplay.errorPathEdges(replay), ['e-fb', 'e-other']);
+  assert.deepEqual(Object.keys(RTReplay.finalEdgeIds(replay, graph)), [],
+    'an error fallback never paints a green final edge');
+});
+
+/* ── Task 3 · Agent 二值问题回放：只消费持久化事件，绝不从 request_facts 推断 ── */
+
+test('agent replay keeps persisted selected=no despite has_tool_history facts', () => {
+  const graph = {
+    nodes: [
+      { id: 'start', type: 'start' },
+      { id: 'q-agent', type: 'question', question_type: 'agent' },
+      { id: 't-agent', type: 'target' },
+      { id: 't-plain', type: 'target' },
+    ],
+    edges: [
+      { id: 'e-yes', source: 'q-agent', source_port: 'yes',
+        target: 't-agent', target_port: 'in_1' },
+      { id: 'e-no', source: 'q-agent', source_port: 'no',
+        target: 't-plain', target_port: 'in_1' },
+    ],
+  };
+  const trace = [
+    { event: 'wave', wave: 1, questions: ['q-agent'], duration_ms: 12,
+      failed: false, error: null },
+    { event: 'question', wave: 1, node_id: 'q-agent', question_type: 'agent',
+      ports: { yes: false, no: true }, selected: 'no', noul: 0.1, margin: -0.8,
+      duration_ms: 12, usage: {} },
+    { event: 'slot', wave: 1, node_id: 't-plain', port: 'in_1', edge_id: 'e-no',
+      source: 'q-agent', source_port: 'no', raw: true, condition: null,
+      status: 'true' },
+  ];
+  const request = {
+    analysis_input: '带工具历史的请求',
+    requested_model: 'auto',
+    session_hash: 'abc',
+    request_facts: { has_tool_history: true },
+  };
+  const replay = RTReplay.rebuild(trace, graph, request);
+  const state = replay.nodeStates['q-agent'];
+  assert.equal(state.selected, 'no', 'a persisted no must stay no');
+  assert.equal(state.question_type, 'agent',
+    'the agent question_type must ride along as replay metadata');
+  assert.equal(state.noul, 0.1);
+  assert.equal(state.margin, -0.8);
+  assert.deepEqual(state.ports, { yes: false, no: true });
+  /* 事实只是展示元数据：同一 trace 带/不带请求元数据得到完全相同的图状态，
+     has_tool_history=true 绝不能把持久化的 no 翻成 yes。 */
+  const withoutRequest = RTReplay.rebuild(trace, graph);
+  assert.deepEqual(withoutRequest.nodeStates['q-agent'], state,
+    'request facts changed agent node state derivation');
+  /* 没有 question 事件时 selected 保持 null：回放绝不从事实推断 Agent 答案。 */
+  const unanswered = RTReplay.rebuild([
+    { event: 'wave', wave: 1, questions: ['q-agent'], duration_ms: 12,
+      failed: false, error: null },
+  ], graph, request);
+  assert.equal(unanswered.nodeStates['q-agent'].selected, null);
+  assert.equal(unanswered.nodeStates['q-agent'].status, 'not-triggered');
+});
+
+test('failed agent wave replay carries no fabricated yes/no answer', () => {
+  const graph = {
+    nodes: [
+      { id: 'start', type: 'start' },
+      { id: 'q-agent', type: 'question', question_type: 'agent' },
+      { id: 'safe', type: 'target' },
+    ],
+    edges: [{ id: 'e-fb', source: 'q-agent', source_port: 'no',
+      target: 'safe', target_port: 'in_1' }],
+  };
+  const replay = RTReplay.rebuild([
+    { event: 'wave', wave: 1, questions: ['q-agent'], duration_ms: 12,
+      failed: true, error: 'JEV timeout' },
+    { event: 'fallback', target_id: 'safe', reason: 'JEV timeout' },
+    { event: 'final', target_id: 'safe', kind: 'error_fallback', priority: 0,
+      candidates: [] },
+  ], graph, { request_facts: { has_tool_history: true } });
+  const state = replay.nodeStates['q-agent'];
+  assert.equal(state.status, 'failed');
+  assert.equal(state.error, 'JEV timeout');
+  assert.equal(state.selected, null,
+    'a failed wave must never fabricate a yes/no agent answer');
+  assert.equal(state.ports, null);
+  assert.equal(replay.final.kind, 'error_fallback');
+  assert.equal(replay.fallback.target_id, 'safe');
+});
+
+test('replay.js stays pure and tryrun.js consumes it', () => {
+  const read = name => fs.readFileSync(new URL('../router/console/' + name, import.meta.url), 'utf8');
+  const replay = read('routing/replay.js');
+  assert.doesNotMatch(replay, /from\s+['"]\.\.\/api\.js['"]/,
+    'replay.js must not import the admin API client');
+  assert.doesNotMatch(replay, /\bwindow\s*(?:\.|\[)/, 'replay.js must not read window');
+  assert.doesNotMatch(replay, /\bdocument\s*[.(]/, 'replay.js must not touch the DOM');
+  assert.doesNotMatch(replay, /graphNow\s*\(|configureTryRun\s*\(|\bdeps\s*[.&|)]/,
+    'replay.js must not reach app/tryrun state through deps');
+  const tryrun = read('routing/tryrun.js');
+  assert.match(tryrun, /import\s*\{[^}]*\brebuild\b[^}]*\}\s*from\s*['"]\.\/replay\.js['"]/,
+    'tryrun.js does not import rebuild from the pure replay module');
+  for (const name of ['rebuild', 'errorPathEdges', 'finalEdgeIds', 'edgeWaveOf', 'waveStepOf']) {
+    assert.doesNotMatch(tryrun, new RegExp('function\\s+' + name + '\\s*\\('),
+      'tryrun.js still owns the moved replay function ' + name);
+  }
+});
+
+/* tryrun.js 的 DOM 回写需要 document；本组只验证纯状态/布局，给一个空壳即可。 */
+function installDocumentStub() {
+  const hadDocument = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+  const previous = globalThis.document;
+  const element = () => ({
+    classList: { add() {}, remove() {}, toggle() {} },
+    dataset: {}, style: {}, hidden: false, innerHTML: '', textContent: '', title: '',
+    parentNode: null, nextSibling: null,
+    querySelectorAll: () => [], appendChild() {}, insertBefore() {},
+    removeChild() {}, remove() {}, setAttribute() {}, addEventListener() {}, focus() {},
+  });
+  globalThis.document = {
+    getElementById: () => null,
+    createElement: () => element(),
+    querySelectorAll: () => [],
+    documentElement: {},
+    body: element(),
+    addEventListener() {},
+  };
+  return () => {
+    if (hadDocument) globalThis.document = previous;
+    else delete globalThis.document;
+  };
+}
+
+test('try-run replay keeps branch-local condition wave and lays it after the question', () => {
+  const graph = {
+    nodes: [
+      { id: 'start', type: 'start', position: { x: 30, y: 30 } },
+      { id: 'question-a', type: 'question', position: { x: 30, y: 30 } },
+      { id: 'condition-b', type: 'condition', position: { x: 30, y: 30 } },
+      { id: 'target-c', type: 'target', position: { x: 30, y: 30 } },
+    ],
+    edges: [],
+  };
+  const replay = RTReplay.rebuild([
+    { event: 'wave', wave: 1, questions: ['question-a'], duration_ms: 5, failed: false, error: null },
+    { event: 'question', wave: 1, node_id: 'question-a', ports: { yes: 1, no: 0 } },
+    { event: 'condition', wave: 1, node_id: 'condition-b', source: 'text',
+      matched: ['命中'], value: true },
+    { event: 'activate', wave: 1, node_id: 'target-c', via_port: 'in_1' },
+    { event: 'final', target_id: 'target-c', kind: 'target', priority: 1,
+      candidates: [{ target_id: 'target-c', priority: 1, via_node: 'condition-b',
+        via_port: 'out', wave: 1 }] },
+  ], graph);
+  assert.equal(replay.nodeStates['condition-b'].wave, 1,
+    'replay must take the condition wave from the trace event');
+
+  const restoreDocument = installDocumentStub();
+  const changes = [];
+  try {
+    RTTryRun.configureTryRun({
+      store: { graph, tree: { root: { nodes: graph.nodes } } },
+      change: (kind, mutate) => {
+        changes.push(kind);
+        mutate({ root: { nodes: graph.nodes } });
+        return true;
+      },
+      toast: () => {},
+      getKit: () => ({ fit: () => {} }),
+    });
+    RTTryRun.apply(replay);
+    assert.equal(RTTryRun.layoutByWaves(), true);
+  } finally {
+    RTTryRun.configureTryRun(null);
+    RTTryRun.apply(null);
+    restoreDocument();
+  }
+  const positions = Object.fromEntries(graph.nodes.map(node => [node.id, node.position]));
+  assert.deepEqual(changes, ['layout']);
+  assert.equal(positions.start.x, 30);
+  assert.ok(positions['condition-b'].x >= positions['question-a'].x,
+    'condition must not be laid out before its feeding question (condition x=' +
+    positions['condition-b'].x + ', question x=' + positions['question-a'].x + ')');
+  assert.ok(positions['condition-b'].x > positions.start.x,
+    'branch-local condition must leave the phase-0 column');
+});
+
+test('try-run replay keeps legacy condition events without a wave field at wave 0', () => {
+  const replay = RTReplay.rebuild([
+    { event: 'condition', node_id: 'condition-legacy', source: 'text', matched: [], value: false },
+  ], { nodes: [{ id: 'condition-legacy', type: 'condition' }], edges: [] });
+  assert.equal(replay.nodeStates['condition-legacy'].wave, 0);
+});
+
 /* ── 12. 画布坐标边界：顶层 canvas ⇄ 内部 node.position（Task 3） ──── */
 
 test('import dispatches top-level canvas into node positions', () => {
   const document = Object.assign({
-    kind: 'sr-routing-graph', version: 4, name: '导入', departments: [], enabled: false, default: false, timezone: 'Asia/Shanghai',
+    kind: 'sr-routing-graph', version: 7, name: '导入', root_token_id: 0, enabled: false, default: false, timezone: 'Asia/Shanghai',
     sticky: { enabled: false, ttl_seconds: 1800 },
     root: {
       id: 'root', type: 'graph', error_fallback: 't1',
@@ -1597,7 +2020,7 @@ test('import dispatches top-level canvas into node positions', () => {
     },
     canvas: { start: { x: 11, y: 22 } }
   }, documentRuntime(['fast']));
-  const result = RTGraph.parseImport(JSON.stringify(document));
+  const result = RTDocument.parseImport(JSON.stringify(document));
   assert.equal(result.ok, true, JSON.stringify(result.issues));
   const start = result.tree.root.nodes.find(node => node.id === 'start');
   assert.deepEqual(start.position, { x: 11, y: 22 });
@@ -1616,14 +2039,14 @@ test('export collects node positions into a top-level canvas', () => {
       edges: []
     }
   }, { runtime: documentRuntime(['fast']) });
-  const document = JSON.parse(RTGraph.serialize(tree));
+  const document = JSON.parse(RTDocument.serialize(tree));
   assert.deepEqual(document.canvas, { start: { x: 3, y: 4 } });
   for (const node of document.root.nodes) assert.equal('position' in node, false);
 });
 
 test('import rejects a node-level position field', () => {
   const document = Object.assign({
-    kind: 'sr-routing-graph', version: 4, name: '', departments: [], enabled: false, default: false, timezone: 'Asia/Shanghai',
+    kind: 'sr-routing-graph', version: 7, name: '', root_token_id: 0, enabled: false, default: false, timezone: 'Asia/Shanghai',
     sticky: { enabled: false, ttl_seconds: 1800 },
     root: {
       id: 'root', type: 'graph', error_fallback: null,
@@ -1631,20 +2054,20 @@ test('import rejects a node-level position field', () => {
       edges: []
     }
   }, documentRuntime(['qwen3-8b']));
-  const result = RTGraph.parseImport(JSON.stringify(document));
+  const result = RTDocument.parseImport(JSON.stringify(document));
   assert.equal(result.ok, false);
   assert.ok(result.issues.some(item => item.code === 'graph_parse_error'));
 });
 
 test('invalid canvas shapes are rejected on import', () => {
   const base = Object.assign({
-    kind: 'sr-routing-graph', version: 4, name: '', departments: [], enabled: false, default: false, timezone: 'Asia/Shanghai',
+    kind: 'sr-routing-graph', version: 7, name: '', root_token_id: 0, enabled: false, default: false, timezone: 'Asia/Shanghai',
     sticky: { enabled: false, ttl_seconds: 1800 },
     root: { id: 'root', type: 'graph', error_fallback: null,
       nodes: [{ id: 'start', type: 'start' }], edges: [] }
   }, documentRuntime(['qwen3-8b']));
   for (const canvas of [[], { ghost: { x: 1, y: 2 } }, { start: { x: 1 } }]) {
-    const result = RTGraph.parseImport(JSON.stringify(Object.assign({}, base, { canvas })));
+    const result = RTDocument.parseImport(JSON.stringify(Object.assign({}, base, { canvas })));
     assert.equal(result.ok, false, JSON.stringify(canvas));
   }
 });
@@ -1673,7 +2096,7 @@ function selfContainedGraph() {
    capability 带空白、profile 里放整数值数字（131072）与指数浮点（1e-5）。 */
 function selfContainedDocument() {
   return {
-    kind: 'sr-routing-graph', version: 4, name: '自包含决策组', departments: [], enabled: false, default: false, timezone: 'Asia/Shanghai',
+    kind: 'sr-routing-graph', version: 7, name: '自包含决策组', root_token_id: 0, enabled: false, default: false, timezone: 'Asia/Shanghai',
     sticky: { enabled: true, ttl_seconds: 600 },
     backends: {
       providers: [
@@ -1707,7 +2130,7 @@ function selfContainedDocument() {
 }
 
 function expectedRuntime() {
-  const defaults = RTGraph.RUNTIME_DEFAULTS;
+  const defaults = RTSchema.RUNTIME_DEFAULTS;
   return {
     backends: {
       providers: [
@@ -1728,7 +2151,7 @@ function expectedRuntime() {
     jev: {
       id: 'jev-test', base_url: 'http://jev.test/v1', model: 'jev-model', key_env: '',
       timeout_seconds: 10,
-      instructions: defaults.instructions, state_template: defaults.state_template
+      state_template: defaults.state_template
     },
     jev_window: { input_tokens: 1024, context_tokens: 4096 },
     time_periods: [
@@ -1739,7 +2162,7 @@ function expectedRuntime() {
 }
 
 function importSelfContained() {
-  const result = RTGraph.parseImport(JSON.stringify(selfContainedDocument()));
+  const result = RTDocument.parseImport(JSON.stringify(selfContainedDocument()));
   assert.equal(result.ok, true, JSON.stringify(result.issues));
   return result;
 }
@@ -1747,7 +2170,7 @@ function importSelfContained() {
 function assertRuntimeRejected(mutate, label) {
   const document = selfContainedDocument();
   mutate(document);
-  const result = RTGraph.parseImport(JSON.stringify(document));
+  const result = RTDocument.parseImport(JSON.stringify(document));
   assert.equal(result.ok, false, label + ' was accepted');
   assert.equal(result.tree, undefined, label + ' returned a partial tree');
   assert.ok(result.issues.some(item => item.code === 'graph_parse_error'),
@@ -1759,13 +2182,13 @@ test('self-contained documents import, normalize defaults and round-trip the run
   assert.deepEqual(result.tree.runtime, expectedRuntime());
   assert.equal(result.tree.name, '自包含决策组');
   assert.equal(hardIssues(result.issues).length, 0);
-  assert.equal(RTGraph.hasRuntime(result.tree), true);
+  assert.equal(RTSchema.hasRuntime(result.tree), true);
   /* 严格契约：新草稿同样携带完整运行快照，没有「无 runtime」的第二条路径。 */
-  assert.equal(RTGraph.hasRuntime(minimalTree()), true);
+  assert.equal(RTSchema.hasRuntime(minimalTree()), true);
   assert.deepEqual(Object.keys(minimalTree().runtime).sort(),
     ['backends', 'jev', 'jev_window', 'time_periods']);
 
-  const text = RTGraph.serialize(result.tree);
+  const text = RTDocument.serialize(result.tree);
   const document = JSON.parse(text);
   assert.equal(document.kind, 'sr-routing-graph');
   assert.deepEqual(document.backends, expectedRuntime().backends);
@@ -1777,31 +2200,31 @@ test('self-contained documents import, normalize defaults and round-trip the run
     assert.equal(text.includes(secret), false, 'serialize leaked ' + secret);
   }
 
-  const rewritten = RTGraph.parseImport(text);
+  const rewritten = RTDocument.parseImport(text);
   assert.equal(rewritten.ok, true, JSON.stringify(rewritten.issues));
   assert.deepEqual(rewritten.tree.runtime, expectedRuntime());
-  assert.equal(RTGraph.behaviorCanonical(rewritten.tree), RTGraph.behaviorCanonical(result.tree));
+  assert.equal(RTDocument.behaviorCanonical(rewritten.tree), RTDocument.behaviorCanonical(result.tree));
 
   /* 导出/保存 payload 用的投影：tree 与 runtime 对象两种入参等价。 */
-  assert.deepEqual(RTGraph.runtimeDocumentView(result.tree), expectedRuntime());
-  assert.deepEqual(RTGraph.runtimeDocumentView(result.tree.runtime), expectedRuntime());
-  assert.deepEqual(RTGraph.runtimeDocumentView(minimalTree()), minimalTree().runtime);
+  assert.deepEqual(RTSchema.runtimeDocumentView(result.tree), expectedRuntime());
+  assert.deepEqual(RTSchema.runtimeDocumentView(result.tree.runtime), expectedRuntime());
+  assert.deepEqual(RTSchema.runtimeDocumentView(minimalTree()), minimalTree().runtime);
 });
 
 test('serialize refuses tampered runtime secrets and never exports key material', () => {
   const imported = importSelfContained();
   /* 严格导出：运行配置里的密钥/派生密钥字段是解析非法态，serialize 直接拒绝，
      而不是把内部被污染的草稿「洗一遍」后继续导出（写路径同样会先被拒绝）。 */
-  const tampered = RTGraph.clone(imported.tree);
+  const tampered = RTSchema.clone(imported.tree);
   tampered.runtime.backends.providers[0].api_key = 'sk-should-not-be-exported';
   tampered.runtime.backends.providers[0].key_source = 'stored';
   tampered.runtime.jev.api_key = 'sk-should-not-be-exported';
   tampered.runtime.jev.key_present = true;
-  assert.throws(() => RTGraph.serialize(tampered),
+  assert.throws(() => RTDocument.serialize(tampered),
     /api_key|key_source|未知字段/, 'serialize exported a runtime carrying secret fields');
 
   /* 合法文档的导出文本只含四字段快照，不含任何密钥/派生字段键名。 */
-  const text = RTGraph.serialize(imported.tree);
+  const text = RTDocument.serialize(imported.tree);
   const runtime = JSON.parse(text);
   for (const secret of ['api_key', 'key_present', 'key_source', 'authorization']) {
     assert.equal(text.includes(secret), false, 'serialize leaked ' + secret);
@@ -1811,12 +2234,12 @@ test('serialize refuses tampered runtime secrets and never exports key material'
   assert.deepEqual(runtime.jev, expectedRuntime().jev);
 
   /* 保存/试算 payload 的投影边界仍然脱敏：profile 里嵌套的密钥元数据被剔除。 */
-  const metadata = RTGraph.clone(imported.tree);
+  const metadata = RTSchema.clone(imported.tree);
   metadata.runtime.backends.models[0].profile.metadata = {
     labels: [{ 'API-KEY': 'sk-should-not-be-exported', tier: 'keep-me' }],
     authorization: 'sk-should-not-be-exported'
   };
-  const view = RTGraph.runtimeDocumentView(metadata);
+  const view = RTSchema.runtimeDocumentView(metadata);
   assert.deepEqual(view.backends.models[0].profile.metadata, { labels: [{ tier: 'keep-me' }] });
   assert.equal(JSON.stringify(view).includes('sk-should-not-be-exported'), false);
 });
@@ -1824,13 +2247,13 @@ test('serialize refuses tampered runtime secrets and never exports key material'
 test('self-contained documents accept a null jev block', () => {
   const document = selfContainedDocument();
   document.jev = null;
-  const result = RTGraph.parseImport(JSON.stringify(document));
+  const result = RTDocument.parseImport(JSON.stringify(document));
   assert.equal(result.ok, true, JSON.stringify(result.issues));
   assert.equal(result.tree.runtime.jev, null);
-  const exported = JSON.parse(RTGraph.serialize(result.tree));
+  const exported = JSON.parse(RTDocument.serialize(result.tree));
   assert.equal(Object.prototype.hasOwnProperty.call(exported, 'jev'), true);
   assert.equal(exported.jev, null);
-  const rewritten = RTGraph.parseImport(RTGraph.serialize(result.tree));
+  const rewritten = RTDocument.parseImport(RTDocument.serialize(result.tree));
   assert.deepEqual(rewritten.tree.runtime, result.tree.runtime);
 });
 
@@ -1838,8 +2261,8 @@ test('legacy documents without the four runtime fields are rejected', () => {
   /* 旧文档（去掉四字段的同一份图）现在必须在 parseImport 阶段整体拒绝，
      不再有「无 runtime 文档 + 运行时从数据库补齐」的兼容分支。 */
   const legacyDocument = JSON.parse(fs.readFileSync(EXAMPLE_URL, 'utf8'));
-  for (const field of RTGraph.RUNTIME_FIELDS) delete legacyDocument[field];
-  const parsed = RTGraph.parseImport(JSON.stringify(legacyDocument));
+  for (const field of RTSchema.RUNTIME_FIELDS) delete legacyDocument[field];
+  const parsed = RTDocument.parseImport(JSON.stringify(legacyDocument));
   assert.equal(parsed.ok, false, 'a legacy document without runtime was accepted');
   assert.equal(parsed.tree, undefined);
   const issue = parsed.issues.find(item => item.code === 'graph_parse_error');
@@ -1850,21 +2273,21 @@ test('legacy documents without the four runtime fields are rejected', () => {
   /* 显式 runtime:null 同属被删除的控制契约：顶层 runtime 是未知 envelope 字段。 */
   const explicitNull = JSON.parse(fs.readFileSync(EXAMPLE_URL, 'utf8'));
   explicitNull.runtime = null;
-  assert.equal(RTGraph.parseImport(JSON.stringify(explicitNull)).ok, false);
+  assert.equal(RTDocument.parseImport(JSON.stringify(explicitNull)).ok, false);
 
   /* serialize 也不再输出旧文档形态：缺 runtime 的树导出必须失败。 */
   const broken = minimalTree();
   delete broken.runtime;
-  assert.throws(() => RTGraph.serialize(broken), /backends/);
+  assert.throws(() => RTDocument.serialize(broken), /backends/);
 });
 
 test('runtime fields must appear together and accept no sibling runtime key', () => {
-  for (const field of RTGraph.RUNTIME_FIELDS) {
+  for (const field of RTSchema.RUNTIME_FIELDS) {
     const document = selfContainedDocument();
-    for (const other of RTGraph.RUNTIME_FIELDS) {
+    for (const other of RTSchema.RUNTIME_FIELDS) {
       if (other !== field) delete document[other];
     }
-    const result = RTGraph.parseImport(JSON.stringify(document));
+    const result = RTDocument.parseImport(JSON.stringify(document));
     assert.equal(result.ok, false, 'only ' + field + ' was accepted');
     const hard = hardIssues(result.issues);
     assert.equal(hard.length > 0, true, field);
@@ -1878,15 +2301,15 @@ test('runtime fields must appear together and accept no sibling runtime key', ()
 
   const missingOne = selfContainedDocument();
   delete missingOne.time_periods;
-  assert.equal(RTGraph.parseImport(JSON.stringify(missingOne)).ok, false);
+  assert.equal(RTDocument.parseImport(JSON.stringify(missingOne)).ok, false);
 
   /* envelope 顶层只认这四个字段名：嵌套 runtime 或拼错的兄弟字段一律拒绝。 */
   const nested = selfContainedDocument();
   nested.runtime = {};
-  assert.equal(RTGraph.parseImport(JSON.stringify(nested)).ok, false);
+  assert.equal(RTDocument.parseImport(JSON.stringify(nested)).ok, false);
   const extraSibling = selfContainedDocument();
   extraSibling.jev_window_extra = { input_tokens: 1, context_tokens: 2 };
-  assert.equal(RTGraph.parseImport(JSON.stringify(extraSibling)).ok, false);
+  assert.equal(RTDocument.parseImport(JSON.stringify(extraSibling)).ok, false);
 });
 
 test('documents containing any secret or derived key field are rejected', () => {
@@ -1916,21 +2339,21 @@ test('secret detection normalizes case and separators without over-matching', ()
   /* 与 Python runtime._secret_key 同一规则：大小写/连字符/下划线无关。 */
   for (const key of ['api_key', 'API-KEY', 'ApiKey', 'authorization', 'AUTHORIZATION',
     'key_present', 'Key-Source']) {
-    assert.equal(RTGraph.isSecretField(key), true, key + ' must be treated as secret');
+    assert.equal(RTSchema.isSecretField(key), true, key + ' must be treated as secret');
   }
   /* 只包含 "key" 的正常元数据必须保留，不能被模糊匹配误伤。 */
   for (const key of ['monkey', 'key', 'keys', 'keychain', 'hot_key', 'keyed']) {
-    assert.equal(RTGraph.isSecretField(key), false, key + ' must stay a normal field');
+    assert.equal(RTSchema.isSecretField(key), false, key + ' must stay a normal field');
   }
-  assert.deepEqual(RTGraph.withoutSecretFields({
+  assert.deepEqual(RTSchema.withoutSecretFields({
     api_key: 'x', nested: [{ authorization: 'y', tier: 'keep' }], monkey: 1
   }), { nested: [{ tier: 'keep' }], monkey: 1 });
 });
 
 test('invalid backend catalogs are rejected', () => {
   const cases = [
-    ['duplicate provider', document => { document.backends.providers.push(RTGraph.clone(document.backends.providers[1])); }],
-    ['duplicate model', document => { document.backends.models.push(RTGraph.clone(document.backends.models[1])); }],
+    ['duplicate provider', document => { document.backends.providers.push(RTSchema.clone(document.backends.providers[1])); }],
+    ['duplicate model', document => { document.backends.models.push(RTSchema.clone(document.backends.models[1])); }],
     ['dangling provider', document => { document.backends.models[1].provider = 'missing'; }],
     ['invalid reasoning_format', document => { document.backends.providers[0].reasoning_format = 'chatml'; }],
     ['non-string reasoning_format', document => { document.backends.providers[0].reasoning_format = 7; }],
@@ -1962,7 +2385,6 @@ test('invalid jev, window and time period values are rejected', () => {
     ['jev timeout zero', document => { document.jev.timeout_seconds = 0; }],
     ['jev timeout too large', document => { document.jev.timeout_seconds = 121; }],
     ['jev timeout string', document => { document.jev.timeout_seconds = '10'; }],
-    ['jev instructions empty', document => { document.jev.instructions = '   '; }],
     ['jev state_template without request', document => { document.jev.state_template = 'no placeholder'; }],
     ['jev state_template with extra field', document => { document.jev.state_template = '{request}{other}'; }],
     ['window input below minimum', document => { document.jev_window.input_tokens = 255; }],
@@ -1990,26 +2412,26 @@ test('invalid jev, window and time period values are rejected', () => {
 test('strict runtime contract rejects missing fields, jev.id and runtime:null', () => {
   const imported = importSelfContained();
   /* 缺任一运行字段：整体拒绝并点名缺失字段。 */
-  for (const field of RTGraph.RUNTIME_FIELDS) {
-    const document = JSON.parse(RTGraph.serialize(imported.tree));
+  for (const field of RTSchema.RUNTIME_FIELDS) {
+    const document = JSON.parse(RTDocument.serialize(imported.tree));
     delete document[field];
-    const result = RTGraph.parseImport(JSON.stringify(document));
+    const result = RTDocument.parseImport(JSON.stringify(document));
     assert.equal(result.ok, false, 'import accepted a document without ' + field);
     const issue = result.issues.find(item => item.code === 'graph_parse_error');
     assert.ok(issue && issue.zh.includes(field),
       'missing ' + field + ' did not produce a field-specific graph_parse_error');
   }
   /* JEV 快照必须带服务 id（Python runtime._jev 同规则）。 */
-  const withoutId = JSON.parse(RTGraph.serialize(imported.tree));
+  const withoutId = JSON.parse(RTDocument.serialize(imported.tree));
   delete withoutId.jev.id;
-  const rejected = RTGraph.parseImport(JSON.stringify(withoutId));
+  const rejected = RTDocument.parseImport(JSON.stringify(withoutId));
   assert.equal(rejected.ok, false);
   assert.ok(rejected.issues.some(item => item.code === 'graph_parse_error' && /jev\.id/.test(item.zh)));
   /* runtime 控制字段（嵌套对象 / null）不是文档契约。 */
   for (const control of [null, { backends: withoutId.backends }]) {
-    const document = JSON.parse(RTGraph.serialize(imported.tree));
+    const document = JSON.parse(RTDocument.serialize(imported.tree));
     document.runtime = control;
-    assert.equal(RTGraph.parseImport(JSON.stringify(document)).ok, false,
+    assert.equal(RTDocument.parseImport(JSON.stringify(document)).ok, false,
       'a runtime control field was accepted: ' + JSON.stringify(control));
   }
 });
@@ -2020,25 +2442,25 @@ test('complete round-trip preserves the four runtime fields and canvas coordinat
   imported.tree.root.nodes.forEach((node, index) => {
     node.position = { x: 13 * index + 1, y: 7 * index + 2 };
   });
-  const document = JSON.parse(RTGraph.serialize(imported.tree));
+  const document = JSON.parse(RTDocument.serialize(imported.tree));
   assert.deepEqual(Object.keys(document).sort(), [
-    'backends', 'canvas', 'default', 'departments', 'enabled', 'jev', 'jev_window',
+    'backends', 'canvas', 'default', 'root_token_id', 'enabled', 'jev', 'jev_window',
     'kind', 'name', 'root', 'sticky', 'time_periods', 'timezone', 'version'
   ].sort());
   assert.equal(document.runtime, undefined);
-  const parsedBack = RTGraph.parseImport(JSON.stringify(document));
+  const parsedBack = RTDocument.parseImport(JSON.stringify(document));
   assert.equal(parsedBack.ok, true, JSON.stringify(parsedBack.issues));
   assert.deepEqual(parsedBack.tree.runtime, imported.tree.runtime);
   assert.deepEqual(parsedBack.tree.root.nodes.map(node => node.position),
     imported.tree.root.nodes.map(node => node.position),
     'the top-level canvas coordinates did not survive the round-trip');
-  assert.equal(RTGraph.behaviorCanonical(parsedBack.tree),
-    RTGraph.behaviorCanonical(imported.tree));
+  assert.equal(RTDocument.behaviorCanonical(parsedBack.tree),
+    RTDocument.behaviorCanonical(imported.tree));
 });
 
 test('runtime canonical keeps declared order and normalizes integral numbers', () => {
   const imported = importSelfContained();
-  const canonical = RTGraph.behaviorCanonical(imported.tree);
+  const canonical = RTDocument.behaviorCanonical(imported.tree);
   assert.ok(canonical.includes('"timeout_seconds":10'), canonical);
   assert.ok(canonical.includes('"context_window":131072'), canonical);
   /* 非整数浮点必须走 Python repr（1e-05），否则与 tree_revision_of 不一致。 */
@@ -2053,35 +2475,35 @@ test('runtime canonical keeps declared order and normalizes integral numbers', (
     .replace('"timeout_seconds":10', '"timeout_seconds":10.0')
     .replace('"context_window":131072', '"context_window":131072.0');
   assert.notEqual(integerText, floatText);
-  const integerImport = RTGraph.parseImport(integerText);
-  const floatImport = RTGraph.parseImport(floatText);
+  const integerImport = RTDocument.parseImport(integerText);
+  const floatImport = RTDocument.parseImport(floatText);
   assert.equal(integerImport.ok, true, JSON.stringify(integerImport.issues));
   assert.equal(floatImport.ok, true, JSON.stringify(floatImport.issues));
-  assert.equal(RTGraph.behaviorCanonical(integerImport.tree), RTGraph.behaviorCanonical(floatImport.tree));
+  assert.equal(RTDocument.behaviorCanonical(integerImport.tree), RTDocument.behaviorCanonical(floatImport.tree));
 
   /* providers / models / time_periods 保持输入顺序，不排序。 */
   const reversedProviders = selfContainedDocument();
   reversedProviders.backends.providers.reverse();
-  const reversedImport = RTGraph.parseImport(JSON.stringify(reversedProviders));
+  const reversedImport = RTDocument.parseImport(JSON.stringify(reversedProviders));
   assert.equal(reversedImport.ok, true, JSON.stringify(reversedImport.issues));
-  assert.notEqual(RTGraph.behaviorCanonical(reversedImport.tree), canonical);
+  assert.notEqual(RTDocument.behaviorCanonical(reversedImport.tree), canonical);
 
   const reversedPeriods = selfContainedDocument();
   reversedPeriods.time_periods.reverse();
-  const reversedPeriodsImport = RTGraph.parseImport(JSON.stringify(reversedPeriods));
+  const reversedPeriodsImport = RTDocument.parseImport(JSON.stringify(reversedPeriods));
   assert.equal(reversedPeriodsImport.ok, true);
-  assert.notEqual(RTGraph.behaviorCanonical(reversedPeriodsImport.tree), canonical);
+  assert.notEqual(RTDocument.behaviorCanonical(reversedPeriodsImport.tree), canonical);
 
   const reversedModels = selfContainedDocument();
   reversedModels.backends.models.reverse();
-  const reversedModelsImport = RTGraph.parseImport(JSON.stringify(reversedModels));
+  const reversedModelsImport = RTDocument.parseImport(JSON.stringify(reversedModels));
   assert.equal(reversedModelsImport.ok, true);
-  assert.notEqual(RTGraph.behaviorCanonical(reversedModelsImport.tree), canonical);
+  assert.notEqual(RTDocument.behaviorCanonical(reversedModelsImport.tree), canonical);
 });
 
 test('runtimeBehaviorView projects only the Python behavior shape', () => {
   const imported = importSelfContained();
-  const view = RTGraph.runtimeBehaviorView(imported.tree);
+  const view = RTSchema.runtimeBehaviorView(imported.tree);
   assert.deepEqual(Object.keys(view).sort(), ['backends', 'jev', 'jev_window', 'time_periods']);
   assert.deepEqual(Object.keys(view.backends).sort(), ['models', 'providers']);
   assert.deepEqual(view.backends.providers[1],
@@ -2091,21 +2513,21 @@ test('runtimeBehaviorView projects only the Python behavior shape', () => {
   assert.deepEqual(view.time_periods[0], { name: 'peak', days: [0, 1, 2, 3, 4], start: '09:00', end: '18:00' });
 
   /* tree / runtime 对象 / flat envelope 三种入参都要能读取。 */
-  assert.deepEqual(RTGraph.runtimeBehaviorView(imported.tree.runtime), view);
+  assert.deepEqual(RTSchema.runtimeBehaviorView(imported.tree.runtime), view);
   const flat = Object.assign({}, imported.tree.runtime, { name: 'envelope' });
-  assert.deepEqual(RTGraph.runtimeBehaviorView(flat), view);
-  const minimalView = RTGraph.runtimeBehaviorView(minimalTree());
+  assert.deepEqual(RTSchema.runtimeBehaviorView(flat), view);
+  const minimalView = RTSchema.runtimeBehaviorView(minimalTree());
   assert.deepEqual(Object.keys(minimalView).sort(), ['backends', 'jev', 'jev_window', 'time_periods']);
   assert.equal(minimalView.jev, null);
   /* 投影函数对「完全没有 runtime」保持返回 null（内部草稿兜底）；解析入口已严格拒绝。 */
-  assert.equal(RTGraph.runtimeBehaviorView({ runtime: null }), null);
+  assert.equal(RTSchema.runtimeBehaviorView({ runtime: null }), null);
 
   /* 派生/未知字段不进 canonical：即使调用方污染了 runtime。 */
-  const tampered = RTGraph.clone(imported.tree);
+  const tampered = RTSchema.clone(imported.tree);
   tampered.runtime.backends.providers[0].api_key = 'sk-should-not-be-hashed';
   tampered.runtime.backends.providers[0].key_source = 'stored';
   tampered.runtime.jev.key_present = true;
-  const tamperedView = RTGraph.runtimeBehaviorView(tampered);
+  const tamperedView = RTSchema.runtimeBehaviorView(tampered);
   const serialized = JSON.stringify(tamperedView);
   assert.equal(serialized.includes('sk-should-not-be-hashed'), false);
   assert.equal(serialized.includes('key_source'), false);
@@ -2115,64 +2537,64 @@ test('runtimeBehaviorView projects only the Python behavior shape', () => {
 test('runtime edits classify as behavior changes, not display or layout', () => {
   const imported = importSelfContained();
   const tree = imported.tree;
-  assert.equal(RTGraph.changeKind(tree, RTGraph.clone(tree)), 'clean');
+  assert.equal(RTDocument.changeKind(tree, RTSchema.clone(tree)), 'clean');
 
-  const jevChanged = RTGraph.clone(tree);
+  const jevChanged = RTSchema.clone(tree);
   jevChanged.runtime.jev.model = 'jev-model-2';
-  assert.equal(RTGraph.changeKind(tree, jevChanged), 'behavior');
+  assert.equal(RTDocument.changeKind(tree, jevChanged), 'behavior');
 
-  const timeoutChanged = RTGraph.clone(tree);
+  const timeoutChanged = RTSchema.clone(tree);
   timeoutChanged.runtime.jev.timeout_seconds = 12.5;
-  assert.equal(RTGraph.changeKind(tree, timeoutChanged), 'behavior');
+  assert.equal(RTDocument.changeKind(tree, timeoutChanged), 'behavior');
 
-  const providerChanged = RTGraph.clone(tree);
+  const providerChanged = RTSchema.clone(tree);
   providerChanged.runtime.backends.providers[1].base_url = 'https://backup.test/v2';
-  assert.equal(RTGraph.changeKind(tree, providerChanged), 'behavior');
+  assert.equal(RTDocument.changeKind(tree, providerChanged), 'behavior');
 
-  const modelChanged = RTGraph.clone(tree);
+  const modelChanged = RTSchema.clone(tree);
   modelChanged.runtime.backends.models[1].profile = {};
-  assert.equal(RTGraph.changeKind(tree, modelChanged), 'behavior');
+  assert.equal(RTDocument.changeKind(tree, modelChanged), 'behavior');
 
-  const periodsChanged = RTGraph.clone(tree);
+  const periodsChanged = RTSchema.clone(tree);
   periodsChanged.runtime.time_periods[0].start = '08:00';
-  assert.equal(RTGraph.changeKind(tree, periodsChanged), 'behavior');
+  assert.equal(RTDocument.changeKind(tree, periodsChanged), 'behavior');
 
-  const runtimeRemoved = RTGraph.clone(tree);
+  const runtimeRemoved = RTSchema.clone(tree);
   runtimeRemoved.runtime = null;
-  assert.equal(RTGraph.changeKind(tree, runtimeRemoved), 'behavior');
+  assert.equal(RTDocument.changeKind(tree, runtimeRemoved), 'behavior');
 
-  const renamed = RTGraph.clone(tree);
+  const renamed = RTSchema.clone(tree);
   renamed.name = '改名';
-  assert.equal(RTGraph.changeKind(tree, renamed), 'display');
+  assert.equal(RTDocument.changeKind(tree, renamed), 'display');
 
-  const moved = RTGraph.clone(tree);
+  const moved = RTSchema.clone(tree);
   moved.root.nodes[0].position = { x: 1, y: 2 };
-  assert.equal(RTGraph.changeKind(tree, moved), 'layout');
+  assert.equal(RTDocument.changeKind(tree, moved), 'layout');
 
   /* 严格契约下草稿必须自带完整 runtime（没有「保存时再从数据库物化」的路径）；
      整组换成另一份 runtime 快照仍是行为变更。 */
-  const otherRuntime = RTGraph.clone(minimalTree());
-  otherRuntime.runtime = RTGraph.clone(tree.runtime);
-  assert.equal(RTGraph.changeKind(minimalTree(), otherRuntime), 'behavior');
+  const otherRuntime = RTSchema.clone(minimalTree());
+  otherRuntime.runtime = RTSchema.clone(tree.runtime);
+  assert.equal(RTDocument.changeKind(minimalTree(), otherRuntime), 'behavior');
 });
 
 test('validateRuntime requires a complete runtime and reports graph_parse_error otherwise', () => {
   const imported = importSelfContained();
-  assert.deepEqual(RTGraph.validateRuntime(imported.tree), []);
-  assert.deepEqual(RTGraph.validateRuntime(imported.tree.runtime), []);
+  assert.deepEqual(RTSchema.validateRuntime(imported.tree), []);
+  assert.deepEqual(RTSchema.validateRuntime(imported.tree.runtime), []);
   /* 严格契约：没有 runtime / runtime:null 都是硬错误（保存前本地也会拦住）。 */
   for (const empty of [null, undefined, { runtime: null }, {}]) {
-    const emptyIssues = RTGraph.validateRuntime(empty);
+    const emptyIssues = RTSchema.validateRuntime(empty);
     assert.ok(emptyIssues.length > 0, 'missing runtime was accepted: ' + JSON.stringify(empty));
     assert.ok(emptyIssues.every(item => item.code === 'graph_parse_error' && item.level !== 'hint'));
   }
-  assert.deepEqual(RTGraph.validateRuntime(minimalTree()), []);
+  assert.deepEqual(RTSchema.validateRuntime(minimalTree()), []);
 
-  const broken = RTGraph.clone(imported.tree.runtime);
+  const broken = RTSchema.clone(imported.tree.runtime);
   broken.jev_window.input_tokens = 4096;
   broken.jev_window.context_tokens = 1024;
   broken.time_periods[0].days = [9];
-  const issues = RTGraph.validateRuntime(broken);
+  const issues = RTSchema.validateRuntime(broken);
   assert.ok(issues.length >= 2, JSON.stringify(issues));
   for (const item of issues) {
     assert.equal(item.code, 'graph_parse_error');
@@ -2185,14 +2607,14 @@ test('validateRuntime requires a complete runtime and reports graph_parse_error 
   }
 
   /* 嵌套 runtime 缺字段属于「成组出现」错误。 */
-  const partial = RTGraph.clone(imported.tree);
+  const partial = RTSchema.clone(imported.tree);
   delete partial.runtime.jev_window;
-  const partialIssues = RTGraph.validateRuntime(partial);
+  const partialIssues = RTSchema.validateRuntime(partial);
   assert.ok(partialIssues.some(item => item.code === 'graph_parse_error'));
 
-  const flatPartial = RTGraph.clone(imported.tree.runtime);
+  const flatPartial = RTSchema.clone(imported.tree.runtime);
   delete flatPartial.time_periods;
-  assert.ok(RTGraph.validateRuntime(flatPartial).some(item => item.code === 'graph_parse_error'));
+  assert.ok(RTSchema.validateRuntime(flatPartial).some(item => item.code === 'graph_parse_error'));
 });
 
 test('parseImport keeps runtime on the tree and validate covers envelope runtime fields', () => {
@@ -2206,23 +2628,23 @@ test('parseImport keeps runtime on the tree and validate covers envelope runtime
     name: imported.tree.name,
     timezone: imported.tree.timezone,
     sticky: imported.tree.sticky,
-    root: RTGraph.clone(imported.tree.root)
+    root: RTSchema.clone(imported.tree.root)
   };
-  Object.assign(envelope, RTGraph.clone(imported.tree.runtime));
+  Object.assign(envelope, RTSchema.clone(imported.tree.runtime));
   assert.deepEqual(hardIssues(RTGraph.validate(envelope)), []);
 
-  const badEnvelope = RTGraph.clone(envelope);
+  const badEnvelope = RTSchema.clone(envelope);
   badEnvelope.backends.providers[0].api_key = 'sk-must-not-persist';
   const badEnvelopeIssues = hardIssues(RTGraph.validate(badEnvelope));
   assert.ok(badEnvelopeIssues.some(item => item.code === 'graph_parse_error'),
     JSON.stringify(badEnvelopeIssues));
 });
 
-/* ── 14. v4 文档契约：departments / enabled / default ──────────────── */
+/* ── 14. v7 文档契约：root_token_id / enabled / default ─────────────── */
 
-function v4Document(overrides) {
+function minimalTreeDocument(overrides) {
   /* 导入文档的坐标只能来自顶层 canvas：把内部 position 收集到 canvas。 */
-  const root = RTGraph.clone(minimalTree().root);
+  const root = RTSchema.clone(minimalTree().root);
   const canvas = {};
   root.nodes.forEach(node => {
     if (!node || !node.position) return;
@@ -2230,7 +2652,7 @@ function v4Document(overrides) {
     delete node.position;
   });
   const document = Object.assign({
-    kind: 'sr-routing-graph', version: 4, name: 'v4', departments: [],
+    kind: 'sr-routing-graph', version: 7, name: 'v7', root_token_id: 0,
     enabled: false, default: false, timezone: 'Asia/Shanghai',
     sticky: { enabled: false, ttl_seconds: 1800 },
     root: root,
@@ -2239,12 +2661,53 @@ function v4Document(overrides) {
   return document;
 }
 
-test('v4 documents require departments, enabled and default', () => {
-  for (const field of ['departments', 'enabled', 'default']) {
-    const document = v4Document();
+test('normalizeRootTokenId validates the v7 binding', () => {
+  assert.equal(RTGraph.normalizeRootTokenId(undefined), 0);
+  assert.equal(RTGraph.normalizeRootTokenId(null), 0);
+  assert.equal(RTGraph.normalizeRootTokenId(0), 0);
+  assert.equal(RTGraph.normalizeRootTokenId(2), 2);
+  assert.equal(RTGraph.normalizeRootTokenId(2147483647), 2147483647);
+  for (const value of [-1, 1.5, '2', true, false, 2147483648, [2], {}]) {
+    assert.throws(() => RTGraph.normalizeRootTokenId(value), /root_token_id/,
+      'accepted illegal root_token_id ' + JSON.stringify(value));
+  }
+});
+
+test('v7 envelope carries root_token_id and rejects token_ids', () => {
+  const raw = minimalTreeDocument();
+  raw.root_token_id = 2;
+  const parsed = RTDocument.parseImport(JSON.stringify(raw));
+  assert.equal(parsed.ok, true, JSON.stringify(parsed.issues));
+  assert.equal(parsed.tree.root_token_id, 2);
+
+  /* v7 文档里出现 v5 的 token_ids：未知字段，整体拒绝（不迁移、不降级）。 */
+  const legacy = minimalTreeDocument();
+  delete legacy.root_token_id;
+  legacy.token_ids = [2];
+  const rejected = RTDocument.parseImport(JSON.stringify(legacy));
+  assert.equal(rejected.ok, false, 'a v7 document with token_ids was accepted');
+  assert.equal(rejected.tree, undefined);
+  const issue = (rejected.issues || []).find(item => item.code === 'graph_parse_error');
+  assert.ok(issue, 'token_ids did not produce graph_parse_error');
+  assert.match(issue.zh, /token_ids/);
+  assert.match(issue.en, /token_ids/);
+
+  /* API envelope（内部树形态）同样只认 root_token_id：token_ids 是未知字段。 */
+  assert.deepEqual(hardIssues(RTGraph.validate(parsed.tree)), []);
+  const legacyEnvelope = RTSchema.clone(parsed.tree);
+  delete legacyEnvelope.root_token_id;
+  legacyEnvelope.token_ids = [2];
+  const envelopeIssues = hardIssues(RTGraph.validate(legacyEnvelope));
+  assert.ok(envelopeIssues.some(item => item.code === 'graph_parse_error'),
+    JSON.stringify(envelopeIssues));
+});
+
+test('v7 documents require root_token_id, enabled and default', () => {
+  for (const field of ['root_token_id', 'enabled', 'default']) {
+    const document = minimalTreeDocument();
     delete document[field];
-    const result = RTGraph.parseImport(JSON.stringify(document));
-    assert.equal(result.ok, false, 'import accepted a v4 document without ' + field);
+    const result = RTDocument.parseImport(JSON.stringify(document));
+    assert.equal(result.ok, false, 'import accepted a v7 document without ' + field);
     assert.equal(result.tree, undefined);
     const issue = (result.issues || []).find(item => item.code === 'graph_parse_error');
     assert.ok(issue, 'missing ' + field + ' did not report graph_parse_error');
@@ -2252,101 +2715,490 @@ test('v4 documents require departments, enabled and default', () => {
   }
 });
 
-test('v4 import normalizes and sorts departments', () => {
-  const result = RTGraph.parseImport(JSON.stringify(
-    v4Document({ departments: [' 法务部 ', '财务部'] })));
+test('v7 import carries the single root token id', () => {
+  const result = RTDocument.parseImport(JSON.stringify(
+    minimalTreeDocument({ root_token_id: 7 })));
   assert.equal(result.ok, true, JSON.stringify(result.issues));
-  assert.deepEqual(result.tree.departments, ['法务部', '财务部']);
+  assert.equal(result.tree.root_token_id, 7);
   /* 内部树固定 lifecycle off：导入永远不产生启用/默认图。 */
   assert.equal(result.tree.enabled, false);
   assert.equal(result.tree.default, false);
 });
 
-test('v4 rejects duplicate, empty, control-character and non-string departments', () => {
-  for (const departments of [['a', 'a'], ['  '], [1], 'x', ['a'.repeat(65)], ['a\u0001']]) {
-    const result = RTGraph.parseImport(JSON.stringify(v4Document({ departments })));
-    assert.equal(result.ok, false, 'import accepted departments ' + JSON.stringify(departments));
+test('v7 rejects non-integer, negative and out-of-range root token ids', () => {
+  for (const rootTokenId of [-1, 1.5, '2', true, false, 2 ** 31, [2], {}]) {
+    const result = RTDocument.parseImport(JSON.stringify(
+      minimalTreeDocument({ root_token_id: rootTokenId })));
+    assert.equal(result.ok, false, 'import accepted root_token_id ' + JSON.stringify(rootTokenId));
     assert.ok((result.issues || []).some(item => item.code === 'graph_parse_error'),
-      'invalid departments did not report graph_parse_error');
+      'invalid root_token_id did not report graph_parse_error');
   }
+  /* null/缺省按 0：与服务端 _root_token_id_from_dict 对齐（0 = 草稿未绑定）。 */
+  const nullable = RTDocument.parseImport(JSON.stringify(
+    minimalTreeDocument({ root_token_id: null })));
+  assert.equal(nullable.ok, true, JSON.stringify(nullable.issues));
+  assert.equal(nullable.tree.root_token_id, 0);
 });
 
-test('v4 rejects a default graph that is not enabled', () => {
-  const result = RTGraph.parseImport(JSON.stringify(
-    v4Document({ enabled: false, default: true })));
+test('v7 rejects a default graph that is not enabled', () => {
+  const result = RTDocument.parseImport(JSON.stringify(
+    minimalTreeDocument({ enabled: false, default: true })));
   assert.equal(result.ok, false);
   assert.ok(result.issues.some(item =>
     item.code === 'graph_parse_error' && /default graph must be enabled/.test(item.en)));
   for (const enabled of ['yes', 1, null]) {
-    const rejected = RTGraph.parseImport(JSON.stringify(v4Document({ enabled })));
+    const rejected = RTDocument.parseImport(JSON.stringify(minimalTreeDocument({ enabled })));
     assert.equal(rejected.ok, false, 'non-boolean enabled was accepted: ' + String(enabled));
   }
 });
 
-test('v4 serialize writes lifecycle/departments and behavior canonical excludes lifecycle', () => {
-  const imported = RTGraph.parseImport(JSON.stringify(
-    v4Document({ departments: ['财务部'] })));
+test('v7 serialize writes lifecycle/root_token_id and behavior canonical excludes lifecycle', () => {
+  const imported = RTDocument.parseImport(JSON.stringify(
+    minimalTreeDocument({ root_token_id: 2 })));
   assert.equal(imported.ok, true, JSON.stringify(imported.issues));
-  const exported = JSON.parse(RTGraph.serialize(imported.tree));
-  assert.equal(exported.version, 4);
-  assert.deepEqual(exported.departments, ['财务部']);
+  assert.equal(RTGraph.VERSION, 7);
+  const exported = JSON.parse(RTDocument.serialize(imported.tree));
+  assert.equal(exported.version, 7);
+  assert.equal(exported.root_token_id, 2);
   assert.equal(exported.enabled, false);
   assert.equal(exported.default, false);
 
-  const canonical = RTGraph.behaviorCanonical(imported.tree);
-  assert.ok(canonical.includes('"departments":["财务部"]'), canonical);
-  /* 生命周期不参与行为 canonical；部门参与。 */
-  const enabled = Object.assign(RTGraph.clone(imported.tree), { enabled: true, default: true });
-  assert.equal(RTGraph.behaviorCanonical(enabled), canonical);
-  const other = Object.assign(RTGraph.clone(imported.tree), {
-    departments: ['财务部', '法务部'],
-  });
-  assert.notEqual(RTGraph.behaviorCanonical(other), canonical);
+  const canonical = RTDocument.behaviorCanonical(imported.tree);
+  assert.ok(canonical.includes('"root_token_id":2'), canonical);
+  /* 生命周期不参与行为 canonical；主 KEY 绑定参与。 */
+  const enabled = Object.assign(RTSchema.clone(imported.tree), { enabled: true, default: true });
+  assert.equal(RTDocument.behaviorCanonical(enabled), canonical);
+  const rebound = Object.assign(RTSchema.clone(imported.tree), { root_token_id: 3 });
+  assert.notEqual(RTDocument.behaviorCanonical(rebound), canonical);
 });
 
-test('lifecycle flags are outside behavior canonical and changeKind; departments are inside', () => {
-  const imported = RTGraph.parseImport(JSON.stringify(v4Document({ departments: ['财务部'] })));
+test('lifecycle flags are outside behavior canonical and changeKind; root binding is inside', () => {
+  const imported = RTDocument.parseImport(JSON.stringify(
+    minimalTreeDocument({ root_token_id: 2 })));
   assert.equal(imported.ok, true, JSON.stringify(imported.issues));
   const tree = imported.tree;
   /* 启停/默认切换是服务端生命周期写：不得进入 behavior 或 editable canonical，
-     否则一次 lifecycle 回包就会把干净草稿判脏、或把部门编辑当成生命周期丢弃。 */
-  const enabled = Object.assign(RTGraph.clone(tree), { enabled: true, default: true });
-  const disabled = Object.assign(RTGraph.clone(tree), { enabled: false, default: false });
-  assert.equal(RTGraph.changeKind(tree, enabled), 'clean',
+     否则一次 lifecycle 回包就会把干净草稿判脏、或把主 KEY 编辑当成生命周期丢弃。 */
+  const enabled = Object.assign(RTSchema.clone(tree), { enabled: true, default: true });
+  const disabled = Object.assign(RTSchema.clone(tree), { enabled: false, default: false });
+  assert.equal(RTDocument.changeKind(tree, enabled), 'clean',
     'enabled/default leaked into the editable canonical');
-  assert.equal(RTGraph.changeKind(enabled, disabled), 'clean');
-  assert.equal(RTGraph.behaviorCanonical(enabled), RTGraph.behaviorCanonical(disabled));
-  /* departments 是行为（参与 tree_revision）：必须判 behavior，不能只判 display。 */
-  const department = Object.assign(RTGraph.clone(tree), { departments: ['财务部', '法务部'] });
-  assert.equal(RTGraph.changeKind(tree, department), 'behavior',
-    'a department edit must be a behavior change');
-  const renamed = Object.assign(RTGraph.clone(tree), { name: '改名' });
-  assert.equal(RTGraph.changeKind(tree, renamed), 'display',
+  assert.equal(RTDocument.changeKind(enabled, disabled), 'clean');
+  assert.equal(RTDocument.behaviorCanonical(enabled), RTDocument.behaviorCanonical(disabled));
+  /* root_token_id 是行为（参与 tree_revision）：必须判 behavior，不能只判 display。 */
+  const rebound = Object.assign(RTSchema.clone(tree), { root_token_id: 3 });
+  assert.equal(RTDocument.changeKind(tree, rebound), 'behavior',
+    'a root token binding edit must be a behavior change');
+  const renamed = Object.assign(RTSchema.clone(tree), { name: '改名' });
+  assert.equal(RTDocument.changeKind(tree, renamed), 'display',
     'a name edit must stay a display change');
 });
 
-test('createMinimalTree returns v4 lifecycle defaults', () => {
-  const tree = RTGraph.createMinimalTree('qwen3-8b', minimalRuntime('qwen3-8b'));
-  assert.deepEqual(tree.departments, []);
+test('createMinimalTree returns v7 lifecycle defaults', () => {
+  const tree = RTDocument.createMinimalTree('qwen3-8b', minimalRuntime('qwen3-8b'));
+  assert.equal(tree.root_token_id, 0);
   assert.equal(tree.enabled, false);
   assert.equal(tree.default, false);
-  assert.deepEqual(RTGraph.normalizeDepartments(undefined), []);
-  assert.deepEqual(RTGraph.normalizeDepartments(['财务部', '法务部']), ['法务部', '财务部']);
-  assert.throws(() => RTGraph.normalizeDepartments(['a', 'a']), /duplicate department/);
-  assert.throws(() => RTGraph.normalizeDepartments('x'), /list of strings/);
+  /* chips 投影容错：缺失/非法一律按 0，绝不抛错。 */
+  assert.equal(RTGraph.rootTokenIdOf(tree), 0);
+  assert.equal(RTGraph.rootTokenIdOf({ root_token_id: 7 }), 7);
+  assert.equal(RTGraph.rootTokenIdOf({ root_token_id: '7' }), 0);
+  assert.equal(RTGraph.rootTokenIdOf({ root_token_id: -1 }), 0);
+  assert.equal(RTGraph.rootTokenIdOf({}), 0);
+  assert.equal(RTGraph.rootTokenIdOf(null), 0);
 });
 
-/* Python 侧 len()/sorted() 按 Unicode 码点计数与排序；非 BMP 字符（emoji）在
-   UTF-16 下是代理对，用 .length / 默认 sort() 会与 Python 分歧，进而导致
-   behavior_sha256 跨运行时不一致。此用例锁定码点口径。 */
-test('v4 departments use Python code-point length and ordering', () => {
-  assert.deepEqual(
-    RTGraph.normalizeDepartments(['😀', 'Ａ', '财务部']),
-    ['财务部', 'Ａ', '😀'],
-    'departments must sort in code-point order (Python sorted), not UTF-16 order');
-  const sixtyFour = '😀'.repeat(64);
-  assert.deepEqual(RTGraph.normalizeDepartments([sixtyFour]), [sixtyFour],
-    '64 code points must be accepted even though they are 128 UTF-16 code units');
-  assert.throws(() => RTGraph.normalizeDepartments(['😀'.repeat(65)]),
-    /department is empty, too long, or contains control characters/);
+/* ── 15. v7 单根流程：版本门 / condition 输入槽 / node_unreachable ───── */
+
+function minimalGraph() {
+  return minimalTree().root;
+}
+
+function floatingConditionGraph() {
+  /* 浮空 condition：零入边 → v7 报 node_unreachable（kind=condition）。 */
+  const graph = minimalGraph();
+  graph.nodes.push({ id: 'cond-x', type: 'condition', source: 'text', contains_any: ['命中'] });
+  return graph;
+}
+
+function fallbackOnlyTargetGraph() {
+  /* 只靠 error_fallback 激活的 target：零入边但豁免可达性检查。 */
+  const graph = minimalGraph();
+  graph.nodes.push({
+    id: 'fallback-only', type: 'target', models: [{ model: 'qwen3-8b' }], priority: 2,
+  });
+  graph.error_fallback = 'fallback-only';
+  return graph;
+}
+
+test('v7 envelope gate accepts version 7 and rejects v6', () => {
+  const raw = minimalTreeDocument();
+  raw.version = 7;
+  const parsed = RTDocument.parseImport(JSON.stringify(raw));
+  assert.equal(parsed.ok, true, JSON.stringify(parsed.issues));
+  assert.equal(hardIssues(parsed.issues).length, 0);
+  raw.version = 6;
+  const rejected = RTDocument.parseImport(JSON.stringify(raw));
+  assert.equal(rejected.ok, false);
+  assert.ok(rejected.issues.some(i => i.code === 'graph_parse_error'));
+});
+
+test('condition nodes expose input slots and accept connections', () => {
+  const graph = minimalGraph();
+  graph.nodes.push({ id: 'cond-x', type: 'condition', source: 'text', contains_any: ['命中'] });
+  const ports = RTGraph.portsOf(graph.nodes.find(n => n.id === 'cond-x'), graph);
+  assert.ok(ports.some(p => p.id === 'out' && p.dir === 'out'));
+  assert.ok(RTGraph.nextSlot(graph, 'cond-x') === 'in_1');
+  const check = RTGraph.canConnect(graph, { source: 'start', source_port: 'out',
+                                             target: 'cond-x', target_port: 'in_1' });
+  assert.equal(check.ok, true);
+});
+
+test('unreachable nodes report node_unreachable with kind', () => {
+  const issues = RTGraph.validate(floatingConditionGraph());
+  const hit = issues.find(i => i.code === 'node_unreachable');
+  assert.ok(hit && hit.params.kind === 'condition');
+  assert.ok(String(hit.zh).includes('不可达'));
+});
+
+test('error_fallback target is exempt from reachability', () => {
+  const issues = RTGraph.validate(fallbackOnlyTargetGraph());
+  assert.ok(!issues.some(i => i.code === 'node_unreachable'));
+});
+
+test('condition cards render input slots and the out port', () => {
+  /* v7：condition 的输入槽必须有 DOM 锚点（canvas 的 portAnchor / findInputPort /
+     highlightCompatible 都按 [data-port][data-port-dir="in"] 查），否则
+     start→condition 边在画布上被静默丢掉。 */
+  const graph = minimalGraph();
+  graph.nodes.push({ id: 'cond-x', type: 'condition', source: 'text', contains_any: ['抢修'] });
+  graph.edges.push({
+    id: 'e-start-cond-x', source: 'start', source_port: 'out',
+    target: 'cond-x', target_port: 'in_1', condition: null,
+  });
+  const html = RTCards.nodeCard(graph, graph.nodes.find(node => node.id === 'cond-x'));
+  assert.match(html, /data-port-id="in_1" data-port-dir="in"/,
+    'the condition card lost its input-slot port anchor');
+  assert.match(html, /data-slot="in_1" data-edge="e-start-cond-x"/,
+    'the condition card does not render the occupied slot row');
+  assert.match(html, /data-port-id="out" data-port-dir="out"/,
+    'the condition card lost its out port');
+});
+
+/* ── 12. 请求事实条件已下线（v7） ───────────────
+   condition source 是封闭枚举（text / periods），节点字段不含 fact：
+   遗留 source=request 文档在解析层被拒绝（见文件顶部的 TDD 断言），
+   控制台不再提供任何事实编辑/展示入口；试算只发送注册表生成的中性向量。 */
+
+function textConditionTree(extra) {
+  const tree = minimalTree();
+  tree.root.nodes.push(Object.assign({
+    id: 'c-text', type: 'condition', source: 'text',
+    contains_any: ['抢修'], position: { x: 100, y: 100 },
+  }, extra || {}));
+  tree.root.edges.push({
+    id: 'e-text', source: 'start', source_port: 'out',
+    target: 'c-text', target_port: 'in_1', condition: null,
+  });
+  return tree;
+}
+
+function periodsConditionTree(extra) {
+  const tree = minimalTree();
+  tree.root.nodes.push(Object.assign({
+    id: 'c-periods', type: 'condition', source: 'periods',
+    periods: ['peak'], position: { x: 100, y: 100 },
+  }, extra || {}));
+  tree.root.edges.push({
+    id: 'e-periods', source: 'start', source_port: 'out',
+    target: 'c-periods', target_port: 'in_1', condition: null,
+  });
+  return tree;
+}
+
+test('text and period conditions never grow a default fact key', () => {
+  for (const build of [textConditionTree, periodsConditionTree]) {
+    const parsed = RTDocument.parseImport(importText(build()));
+    assert.equal(parsed.ok, true, JSON.stringify(parsed.issues));
+    const node = parsed.tree.root.nodes.find(item => item.type === 'condition');
+    assert.equal(Object.prototype.hasOwnProperty.call(node, 'fact'), false,
+      node.source + ' condition grew a fact key on import');
+    const exported = JSON.parse(RTDocument.serialize(parsed.tree));
+    const exportedNode = exported.root.nodes.find(item => item.type === 'condition');
+    assert.equal(Object.prototype.hasOwnProperty.call(exportedNode, 'fact'), false,
+      node.source + ' condition grew a fact key on export');
+    assert.doesNotMatch(RTDocument.behaviorCanonical(parsed.tree), /"fact"/,
+      node.source + ' condition leaked a fact into the behavior canonical');
+  }
+});
+
+test('condition cards never expose request facts', () => {
+  const graph = minimalGraph();
+  graph.nodes.push({ id: 'c-text', type: 'condition', source: 'text',
+    contains_any: ['抢修'] });
+  graph.edges.push({
+    id: 'e-start-c-text', source: 'start', source_port: 'out',
+    target: 'c-text', target_port: 'in_1', condition: null,
+  });
+  const html = RTCards.nodeCard(graph, graph.nodes.find(node => node.id === 'c-text'));
+  assert.doesNotMatch(html, /data-fact=/,
+    'the condition card exposes a retired request fact');
+  assert.match(html, /data-kw="抢修"/,
+    'the text condition card lost its keyword chip');
+  assert.match(html, /data-port-id="out" data-port-dir="out"/,
+    'the condition card lost its out port');
+  /* 遗留 request 节点只可能来自被拒绝的导入：卡片走通用条件回退，
+     绝不再渲染事实标题/说明/fact 属性。 */
+  graph.nodes.push({ id: 'c-legacy', type: 'condition', source: 'request',
+    fact: 'has_tool_history' });
+  const legacyHtml = RTCards.nodeCard(graph, graph.nodes.find(node => node.id === 'c-legacy'));
+  assert.doesNotMatch(legacyHtml, /data-fact=/,
+    'a legacy request node card still exposes its fact');
+  assert.doesNotMatch(legacyHtml, /工具历史|role=tool/,
+    'a legacy request node card still renders the retired fact copy');
+});
+
+/* ── Task 9 · 试算 DTO 的请求事实向量（v7 收口） ───────────────
+   请求事实条件已下线，控制台不再采集事实；严格 /admin/try DTO 仍要求
+   request_facts 是完整成员，试算固定发送注册表生成的中性（全 false）向量。 */
+test('the try DTO fact vector is the complete neutral vector from the registry', () => {
+  const facts = RTRequestFacts.neutralRequestFacts();
+  assert.deepEqual(facts, { has_tool_history: false });
+  assert.deepEqual(Object.keys(facts).sort(),
+    RTRequestFacts.REQUEST_FACT_IDS.slice().sort(),
+    'the vector must be driven by the registry, not a hand-written list');
+  /* 纯函数：每次返回新对象，调用方修改不会污染后续向量。 */
+  const again = RTRequestFacts.neutralRequestFacts();
+  assert.notEqual(again, facts, 'neutralRequestFacts returned a shared object');
+  facts.has_tool_history = true;
+  assert.equal(RTRequestFacts.neutralRequestFacts().has_tool_history, false,
+    'a caller mutation leaked into the neutral fact vector');
+});
+
+test('replay rebuild carries request metadata without deriving graph state', () => {
+  const graph = {
+    nodes: [
+      { id: 'start', type: 'start', position: { x: 0, y: 0 } },
+      { id: 'cond-text', type: 'condition', source: 'text', contains_any: ['抢修'] },
+      { id: 'target-a', type: 'target', position: { x: 0, y: 0 } },
+    ],
+    edges: [],
+  };
+  const request = {
+    analysis_input: '带工具历史的请求',
+    requested_model: 'auto',
+    session_hash: 'abc',
+    request_facts: { has_tool_history: true },
+  };
+  /* 同一份 trace 下，带/不带请求元数据必须得到完全相同的图状态：
+     事实是决策事件（schema 5/6）携带的请求溯源，绝不参与节点/边推导。 */
+  const trace = [
+    { event: 'condition', node_id: 'cond-text', value: false, matched: [], source: 'text' },
+  ];
+  const withoutRequest = RTReplay.rebuild(trace, graph);
+  const withRequest = RTReplay.rebuild(trace, graph, request);
+  assert.deepEqual(withRequest.nodeStates, withoutRequest.nodeStates,
+    'request facts changed node state derivation');
+  assert.deepEqual(withRequest.edgeStates, withoutRequest.edgeStates);
+  assert.deepEqual(withRequest.waves, withoutRequest.waves);
+  assert.equal(withRequest.nodeStates['cond-text'].ports.out, false,
+    'the request fact overrode the trace condition value');
+  assert.equal(withRequest.hasGraphEvents, true);
+  assert.deepEqual(withRequest.request, request,
+    'rebuild must carry the persisted request metadata for read-only display');
+  assert.equal(withRequest.request.request_facts.has_tool_history, true);
+  /* 无请求时字段保持 null（旧 trace / 空回放不伪造事实）。 */
+  assert.equal(withoutRequest.request, null);
+  /* 搬运必须是副本：页面侧改请求对象不能改到调用方持有的原始对象。 */
+  withRequest.request.request_facts.has_tool_history = false;
+  assert.equal(request.request_facts.has_tool_history, true,
+    'rebuild leaked the caller request object into the replay');
+});
+
+/* ── Task 4 · Agent 请求判断（实验）：图契约与文档投影 ───────────────────
+   spec §4.1（文档形状）/ §6.1（布尔端口）/ §8.1（节点库）。现有 noul 数值
+   端口与 choice / score 分支必须逐字不变。 */
+
+/* start → q-agent →（yes → target-1.in_1，no → target-1.in_2）：Agent 的
+   两条出边都用布尔默认条件（condition=null），不需要用户写 is true。 */
+function agentQuestionTree(extra) {
+  const tree = minimalTree();
+  tree.root.nodes.push(Object.assign({
+    id: 'q-agent', type: 'question', question_type: 'agent',
+    position: { x: 100, y: 100 },
+  }, extra || {}));
+  tree.root.edges = tree.root.edges.filter(edge => edge.target !== 'target-1');
+  tree.root.edges.push(
+    { id: 'e-start-q-agent', source: 'start', source_port: 'out',
+      target: 'q-agent', target_port: 'in_1', condition: null },
+    { id: 'e-agent-yes', source: 'q-agent', source_port: 'yes',
+      target: 'target-1', target_port: 'in_1', condition: null },
+    { id: 'e-agent-no', source: 'q-agent', source_port: 'no',
+      target: 'target-1', target_port: 'in_2', condition: null }
+  );
+  return tree;
+}
+
+function agentIssueOf(issues, kind) {
+  return issues.find(issue => issue.code === 'question_incomplete' &&
+    issue.params && issue.params.kind === kind) || null;
+}
+
+test('Agent ports are boolean while existing noul ports remain numeric', () => {
+  const outs = node => RTGraph.portsOf(node)
+    .filter(port => port.dir === 'out')
+    .map(port => [port.id, port.type]);
+  assert.deepEqual(outs({ id: 'a', type: 'question', question_type: 'agent' }), [
+    ['yes', 'boolean'], ['no', 'boolean'],
+  ]);
+  assert.deepEqual(outs({ id: 'n', type: 'question', question_type: 'noul' }), [
+    ['yes', 'number'], ['no', 'number'],
+  ]);
+  /* 输入槽位与输出端口分开计数：Agent 恰好两个布尔输出端口。 */
+  const agent = RTGraph.portsOf({ id: 'a', type: 'question', question_type: 'agent' });
+  assert.deepEqual(agent.filter(port => port.dir === 'in').map(port => [port.id, port.type]),
+    [['in_1', 'boolean']]);
+});
+
+test('agent question nodes satisfy the graph contract with boolean default edges', () => {
+  const parsed = RTDocument.parseImport(importText(agentQuestionTree()));
+  assert.equal(parsed.ok, true, JSON.stringify(parsed.issues));
+  assert.deepEqual(hardIssues(RTGraph.validate(parsed.tree)), []);
+  /* 布尔端口上的 condition=null 是合法的默认直通；数值比较条件才是非法。 */
+  const numeric = agentQuestionTree();
+  numeric.root.edges.find(edge => edge.id === 'e-agent-yes').condition = { op: 'gt', value: 0.6 };
+  const rejected = RTDocument.parseImport(importText(numeric));
+  assert.equal(rejected.ok, false);
+  assert.ok(rejected.issues.some(issue => issue.code === 'boolean_edge_condition_invalid'),
+    'an agent port must keep boolean default semantics: ' + JSON.stringify(rejected.issues));
+});
+
+test('agent yes/no edges cannot be negated (server-guard parity)', () => {
+  const graph = minimalTree().root;
+  graph.nodes.push({
+    id: 'q-agent', type: 'question', question_type: 'agent', position: { x: 0, y: 0 },
+  });
+  graph.edges.push(
+    { id: 'e-start-agent', source: 'start', source_port: 'out',
+      target: 'q-agent', target_port: 'in_1', condition: null },
+  );
+  const negated = { op: 'is', value: false };
+  const agentEdge = (port, condition) => ({
+    id: 'e-x', source: 'q-agent', source_port: port,
+    target: 'target-1', target_port: 'in_3', condition,
+  });
+  for (const port of ['yes', 'no']) {
+    const reason = RTGraph.conditionInvalidReason(agentEdge(port, negated), graph);
+    assert.ok(reason && /Agent/.test(reason), port + ': ' + reason);
+    assert.equal(RTGraph.evaluateCondition(agentEdge(port, negated), graph, true).status, 'invalid');
+  }
+  /* is true / 无条件在 Agent 端口上仍然合法；非 Agent 布尔源的取反不受影响。 */
+  assert.equal(RTGraph.conditionInvalidReason(agentEdge('yes', { op: 'is', value: true }), graph), null);
+  assert.equal(RTGraph.conditionInvalidReason(agentEdge('no', null), graph), null);
+  assert.equal(RTGraph.conditionInvalidReason(
+    { id: 'e-x', source: 'start', source_port: 'out',
+      target: 'target-1', target_port: 'in_3', condition: negated }, graph), null);
+});
+
+test('validate flags negated agent edges with the dedicated issue code', () => {
+  const yesTree = agentQuestionTree();
+  yesTree.root.edges.find(edge => edge.id === 'e-agent-yes').condition = { op: 'is', value: false };
+  const flagged = hardIssues(RTGraph.validate(yesTree.root))
+    .filter(issue => issue.code === 'agent_edge_condition_negated');
+  assert.equal(flagged.length, 1);
+  assert.equal(flagged[0].edge_id, 'e-agent-yes');
+  assert.ok(flagged[0].zh && flagged[0].en, 'Issue must stay bilingual');
+
+  const noTree = agentQuestionTree();
+  noTree.root.edges.find(edge => edge.id === 'e-agent-no').condition = { op: 'is', value: false };
+  assert.ok(hardIssues(RTGraph.validate(noTree.root))
+    .some(issue => issue.code === 'agent_edge_condition_negated' && issue.edge_id === 'e-agent-no'),
+    'no-port negation must be rejected too');
+
+  /* 对照：start.out（非 Agent 源）的 is false 取反仍然合法。 */
+  const startTree = agentQuestionTree();
+  startTree.root.edges.find(edge => edge.id === 'e-start-q-agent').condition = { op: 'is', value: false };
+  assert.ok(!hardIssues(RTGraph.validate(startTree.root))
+    .some(issue => issue.code === 'agent_edge_condition_negated'));
+
+  /* 导入路径同拒：parseImport 的 Issue 数组携带专属码。 */
+  const rejected = RTDocument.parseImport(importText(yesTree));
+  assert.equal(rejected.ok, false);
+  assert.ok(rejected.issues.some(issue => issue.code === 'agent_edge_condition_negated'),
+    JSON.stringify(rejected.issues));
+});
+
+test('agent questions reject custom instructions, options and criteria', () => {
+  const cases = [
+    { label: 'instructions', tree: agentQuestionTree({ instructions: '只判断工具调用。' }),
+      kind: 'agent_instructions_forbidden' },
+    { label: 'blank-instructions', tree: agentQuestionTree({ instructions: '   ' }),
+      kind: null },
+    { label: 'options', tree: agentQuestionTree({
+      options: [{ key: 'a', label: 'A', capability: '简单。' }] }),
+      kind: 'agent_fields_forbidden' },
+    { label: 'criteria', tree: agentQuestionTree({ criteria: [1, 10] }),
+      kind: 'agent_fields_forbidden' },
+  ];
+  for (const item of cases) {
+    const direct = RTGraph.validate(item.tree.root);
+    if (item.kind) {
+      const found = agentIssueOf(direct, item.kind);
+      assert.ok(found, item.label + ' validate missed the Issue: ' + JSON.stringify(codesOf(direct)));
+      assert.equal(found.params.kind, item.kind);
+      assert.ok(found.zh && found.en, item.label + ' Issue must stay bilingual');
+    } else {
+      /* 服务端固定指令：空白 instructions 不算自定义，不得报错。 */
+      assert.deepEqual(hardIssues(direct), [],
+        item.label + ' must be accepted: ' + JSON.stringify(codesOf(direct)));
+    }
+  }
+  /* 干净 Agent 节点没有 question_incomplete：与 Python 的四类语义码一一对齐。 */
+  assert.deepEqual(hardIssues(RTGraph.validate(agentQuestionTree().root)), []);
+});
+
+test('agent question survives import, export and behavior canonical without instructions', () => {
+  const tree = agentQuestionTree();
+  const parsed = RTDocument.parseImport(importText(tree));
+  assert.equal(parsed.ok, true, JSON.stringify(parsed.issues));
+  const node = parsed.tree.root.nodes.find(item => item.id === 'q-agent');
+  assert.equal(node.question_type, 'agent');
+  /* 导入不补 instructions：文档形状只有 id / type / question_type（+ 通用 title）。 */
+  for (const field of ['instructions', 'options', 'criteria']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(node, field), false,
+      'agent node grew an ' + field + ' key on import');
+  }
+  /* 导出与行为 canonical 同样不投影这三个字段（服务端固定指令不参与行为哈希）。 */
+  const exported = JSON.parse(RTDocument.serialize(parsed.tree));
+  const exportedNode = exported.root.nodes.find(item => item.id === 'q-agent');
+  for (const field of ['instructions', 'options', 'criteria']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(exportedNode, field), false,
+      'agent node leaked ' + field + ' into the exported document');
+  }
+  const canonical = RTDocument.behaviorCanonical(parsed.tree);
+  assert.match(canonical, /"question_type":"agent"/);
+  assert.doesNotMatch(canonical, /"instructions"/,
+    'the agent instruction leaked into the behavior canonical');
+  assert.doesNotMatch(canonical, /"options"|"criteria"/,
+    'agent options/criteria leaked into the behavior canonical');
+  /* 只有坐标变化：行为不变，属于 layout。 */
+  const moved = RTSchema.clone(parsed.tree);
+  moved.root.nodes.find(item => item.id === 'q-agent').position = { x: 5, y: 6 };
+  assert.equal(RTDocument.behaviorCanonical(moved), canonical);
+  assert.equal(RTDocument.changeKind(parsed.tree, moved), 'layout');
+  /* 往返：重新导入仍是合法的 agent 节点。 */
+  const rewritten = RTDocument.parseImport(RTDocument.serialize(parsed.tree));
+  assert.equal(rewritten.ok, true, JSON.stringify(rewritten.issues));
+  assert.equal(rewritten.tree.root.nodes.find(item => item.id === 'q-agent').question_type,
+    'agent');
+});
+
+test('agent node name resolves the localized display name', () => {
+  const graph = { nodes: [agentQuestionTree().root.nodes.find(item => item.id === 'q-agent')] };
+  const node = graph.nodes[0];
+  setLang('zh');
+  assert.equal(RTCards.nodeName(node, graph), 'Agent 请求判断');
+  setLang('en');
+  assert.equal(RTCards.nodeName(node, graph), 'Agent request check');
+  setLang('zh');
 });

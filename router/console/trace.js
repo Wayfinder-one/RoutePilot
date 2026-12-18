@@ -104,7 +104,7 @@ function inputHtml(record, model) {
     ? DASH
     : `${esc(text(win.tokens_before))} → ${esc(text(win.tokens_after))}` +
       (win.truncated ? ` · ${esc(t('logs.f.truncated'))}` : '');
-  const prompt = String(record.text || '');
+  const prompt = String(record.analysis_input || '');
   return `<section class="lg-input"><div class="lg-sec-h">${esc(t('logs.input'))}</div>
     <div class="lg-judgments">
       ${judgment(t('logs.f.periods'), esc(periods))}
@@ -239,7 +239,8 @@ function phaseHtml(phase, labels) {
   const title = phase.wave === 0 ? esc(t('logs.initial')) : esc(tf('logs.wave', { n: phase.wave }));
   const failed = !!(phase.waveEvent && phase.waveEvent.failed);
   const error = failed && phase.waveEvent.error ? esc(stringify(phase.waveEvent.error)) : '';
-  /* 引擎真实顺序：初始为条件→门→槽位→激活，JEV 轮次为问题→门→槽位→激活。 */
+  /* 引擎真实顺序：初始为条件→门→槽位→激活；JEV 轮次为问题→条件→门→槽位→激活
+     （v7 的 condition 可由 question 的真入边在同一轮到达）。 */
   const items = (phase.wave === 0 ? [
     phase.conditions.map(event => conditionHtml(event, labels)).join(''),
     phase.gates.map(event => gateHtml(event, labels)).join(''),
@@ -247,6 +248,7 @@ function phaseHtml(phase, labels) {
     phase.activations.map(event => activateHtml(event, labels)).join(''),
   ] : [
     phase.questions.map(event => questionHtml(event, labels)).join(''),
+    phase.conditions.map(event => conditionHtml(event, labels)).join(''),
     phase.gates.map(event => gateHtml(event, labels)).join(''),
     slotGroupHtml(phase, labels),
     phase.activations.map(event => activateHtml(event, labels)).join(''),
@@ -389,7 +391,11 @@ function build(trace, nodeLabels) {
     switch (event.event) {
       case 'time': model.input.time = event; break;
       case 'window': model.input.window = event; break;
-      case 'condition': current = ensurePhase(0); current.conditions.push(event); break;
+      /* v7 单根流程：condition 由真入边到达，事件自带求值波次（旧 trace 无字段才归 0）。 */
+      case 'condition':
+        current = ensurePhase(Number.isInteger(event.wave) ? event.wave : 0);
+        current.conditions.push(event);
+        break;
       case 'gate': current = ensurePhase(event.wave); current.gates.push(event); break;
       case 'slot': current = ensurePhase(event.wave); current.slots.push(event); break;
       case 'activate': current = ensurePhase(event.wave); current.activations.push(event); break;

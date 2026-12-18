@@ -3,24 +3,43 @@
 The peripheral owns everything user-facing and execution-related:
 
 * the console static mount, personnel/session login and the ``/admin`` APIs that
-  read or write peripheral SQLite (people, providers, model catalog, non-secret
-  JEV catalog, time periods, changes);
+  read or write peripheral SQLite (people, providers, model catalog, time
+  periods, changes);
 * the graph-management **proxy** (``routes_core_proxy``): every graph request is
   authenticated here and executed by the kernel — the peripheral has no graph
-  repository, publisher or routing service of its own;
-* the standalone data plane (``/v1/chat/completions``): ask the kernel for a
-  decision, resolve the Provider Key from peripheral SQLite and execute the
-  model request; fixed-model admin test chat resolves the catalog directly;
-* the volatile 20-event memory log (``/admin/requests/*``).  The kernel's
-  decision-event receiver is NOT mounted here: it lives on the separate internal
-  listener (``router.api.internal_app``) so external console clients can never
-  inject or poison decision logs (I5).
+  repository, publisher or routing service of its own; the read-only token
+  catalog (``routes_token_factory``) and the managed-JEV proxy
+  (``routes_jev``) are mounted here as well;
+* the standalone data plane (``/v1/chat/completions`` and both
+  ``/v1/images/generations``): ask the kernel for a decision, resolve the
+  Provider Key from peripheral SQLite (``sqlite_backend_for_decision``) and
+  execute the model request; fixed-model admin test chat resolves the catalog
+  directly; the trusted internal entries (``/internal/v1/chat/completions`` and
+  ``/internal/v1/images/generations``) use only ``X-RoutePilot-Authorization``
+  (``backend_for_decision`` + the global JSON catalog); the two credential
+  channels never fall back to each other (spec §6.3);
+* the decision-log read API (``/admin/requests/*``) over the one cache every
+  backend uses: an in-process full-event cache (two budgets) is the only page
+  read source.  ``logging.store=victorialogs`` additionally enables background
+  delivery to that external service and one-shot startup recovery into the
+  cache; the kernel's decision-event receiver is NOT mounted here: it lives on
+  the separate internal listener (``router.api.internal_app``) so external
+  console clients can never inject or poison decision logs (I5).
+
+Enterprise assembly merged on top of the preserved open-source one (spec §5.2):
+the token catalog/identity caches (``app.state.token_*``), the bound-root cache,
+the global JSON catalog projection (``app.state.catalog`` from ``core.json``,
+used by the internal entries and the ``/try`` drift hints) and the decision-log
+store lifecycle.  The in-process JEV catalog seeding is gone with the SQLite JEV
+table (JEV administration is Core-managed; the peripheral only proxies it).
 
 Deliberately absent (kernel-owned): graph JSON, routing/JEV execution, decision
 events production and model upstream calls during a decision.  The peripheral
 also keeps no request-log database and no graph snapshots any more: the only
-decision log is the volatile in-memory event ring.  The only kernel boundary is
-``app.state.core`` (CoreClient).
+decision log is the volatile in-memory event ring; ``logging.store=victorialogs``
+additionally mirrors new events to that external service and merges its latest
+visible window back once at startup (never a page read source).  The only kernel
+boundary is ``app.state.core`` (CoreClient).
 
 Readiness reflects peripheral state only (SQLite migrated).  An unreachable
 kernel is a data-plane/management error, never a readiness failure: the
@@ -53,28 +72,37 @@ from fastapi.staticfiles import StaticFiles
 
 from router import password_policy
 from router.api.issue_presenter import issues_payload
+from router.api.request_facts import validate_extractor_registry
 from router.api.routes_core_proxy import router as core_proxy_router
 from router.config import (
     LOOPBACK_HOSTS,
     Settings,
 )
+from router.config_catalog import PeripheralCatalog, load_peripheral_catalog
 from router.control.errors import (
     AlreadyExists,
     DefaultGraphRequired,
     MissingError,
-    ReferencedByError,
     ValidationFailed,
 )
+# ``ReferencedByError``  lives in ``router.control.impacts`` (the JEV/model
+# impact-confirmation module); importing it from ``control.errors`` would make
+# the 409 handler catch the wrong class and silently turn 409 into 500.
+from router.control.impacts import ReferencedByError
 from router.control.remote_catalog_sync import (
     CatalogSyncDiverged,
     CatalogWriteNotApplied,
     RemoteCatalogSyncService,
 )
 from router.core_client import CoreClient, CoreGraphError
-from router.decision_log_store import DecisionLogStore
-from router.jev.service import JevService
+from router.decision_log_store import (
+    DecisionLogStore,
+    DecisionLogStoreUnavailable,
+    MemoryDecisionLogStore,
+)
+from router.decision_log_store_victoria import VictoriaLogsDecisionLogStore
+from router.decision_log_delivery import CachedDecisionLogStore, VictoriaLogsSender
 from router.store.db import connect, migrate
-from router.store.jev_services import JevServiceRepo
 from router.store.repositories import (
     SessionRepo,
     SettingsRepo,
@@ -451,44 +479,30 @@ def _install_admin_auth(app: FastAPI, settings: Settings) -> None:
         return _unauthorized()
 
 
-#: ``settings`` 表里的「JEV 目录已用环境种子初始化过」标记。
-#: 与 ``seed_default`` 使用的 ``catalog_seeded``（provider/model 种子）分开：
-#: 该标记只在**确实写入**环境 JEV 时设置，用于保证环境种子只发生一次。
-JEV_SEEDED_SETTING = "jev_catalog_seeded"
+def _decision_log_store(catalog: PeripheralCatalog, settings: Settings) -> DecisionLogStore:
+    """Always cache; logging.store optionally enables background remote delivery.
 
-
-def _seed_jev(conn, settings: Settings) -> None:
-    """boot 种子：环境配置只在整个生命周期内创建一次 ``default`` 服务。
-
-    种子只写非密钥目录字段：JEV 密钥由内核从 ``ROUTER_JEV_API_KEY`` 读取，
-    v7 起不再写入 SQLite；外围进程也没有任何 JEV 密钥或密钥通道（I6）。
-
-    - 目录里已有任何服务就完全跳过（数据库目录是事实源，不覆盖管理结果）。
-    - 只有从未用环境种子初始化过（``settings`` 表的 ``jev_catalog_seeded``
-      标记缺失）且目录为空时才播种：因此「首启无环境、之后补环境」仍会播种一次，而「全部删除
-      后重启」不会把 ``default`` 复活。
-    - 没有配置环境 URL/model 时不写标记，留给之后带环境启动的机会。
-    - 不读取任何画布、不触发任何图同步：启动路由集只由启用图 JSON 决定。
-    - 环境只配置 URL/model 之一时仍是配置错误（保持原启动失败语义）。
+    VictoriaLogs credentials come only from ``Settings`` (Secret/environment),
+    never from ``core.json``; invalid URL/timeout already failed fast while
+    loading the catalog. ``victorialogs.level`` only projects the remote copy
+    (schema 6 little or full schema 5); the cache always keeps complete events.
     """
-    repo = JevServiceRepo(conn)
-    if repo.list():
-        return
-    if SettingsRepo(conn).get(JEV_SEEDED_SETTING) is not None:
-        return
-    if not settings.jev_url and not settings.jev_model:
-        return
-    if not settings.jev_url or not settings.jev_model:
-        raise RuntimeError("ROUTER_JEV_URL and ROUTER_JEV_MODEL must be configured together")
-    service = JevService(
-        id="default",
-        base_url=settings.jev_url,
-        model=settings.jev_model,
-        timeout_seconds=settings.jev_timeout,
-    )
-    with transaction(conn):
-        repo.save(service)
-        SettingsRepo(conn).set(JEV_SEEDED_SETTING, "1")
+    if catalog.logging.store == "victorialogs":
+        remote = VictoriaLogsDecisionLogStore(
+            catalog.logging.victorialogs_url,
+            timeout_ms=catalog.logging.victorialogs_timeout_ms,
+            username=settings.victorialogs_username,
+            password=settings.victorialogs_password,
+        )
+        return CachedDecisionLogStore(
+            cache_limit=catalog.logging.cache_limit,
+            cache_bytes_limit=catalog.logging.cache_bytes_limit,
+            sender=VictoriaLogsSender(
+                remote, level=catalog.logging.victorialogs_level,
+                max_line_size_bytes=catalog.logging.victorialogs_max_line_size_bytes))
+    return MemoryDecisionLogStore(
+        cache_limit=catalog.logging.cache_limit,
+        cache_bytes_limit=catalog.logging.cache_bytes_limit)
 
 
 def create_app(
@@ -500,10 +514,10 @@ def create_app(
 ) -> FastAPI:
     """Build the peripheral service: no graph ownership, no local routing.
 
-    ``decision_logs`` lets :func:`router.api.internal_app.create_service_apps`
-    share one memory store between the public console app and the internal
-    receiver app; standalone callers (and tests) may omit it and get a fresh
-    store.
+    ``decision_logs`` overrides the store built from ``core.json``: tests inject a
+    mock-backed backend, and :func:`router.api.internal_app.create_service_apps`
+    no longer passes it because the internal receiver shares
+    ``app.state.decision_logs`` of the public app instead.
     """
     # C1 first: a start must never accept an unusable (blank/short) admin
     # password; the built-in default is a legal first-deployment value.
@@ -513,6 +527,9 @@ def create_app(
     # The scan is strictly read-only, cache-aware and a no-op for loopback /
     # user_auth=False; its result is reused below so no hash is scanned twice.
     stale_admin_users = _guard_stale_admin_credentials(settings)
+    # 请求事实抽取器必须与内核的事实注册表逐键一致：装配时一次性校验并在
+    # 漂移时立即失败，绝不在每个请求上重复校验。
+    validate_extractor_registry()
     conn = connect(settings.db_path)
     try:
         migrate(conn)
@@ -525,21 +542,27 @@ def create_app(
         # touch users; seed_admin only writes the validated env password).
         _remediate_stale_admin_credentials(
             conn, settings, stale=stale_admin_users)
-        _seed_jev(conn, settings)
     finally:
         conn.close()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         try:
+            await app.state.decision_logs.start()
             yield
         finally:
-            # The kernel boundary first, then the model-upstream client: no
-            # background worker or SQLite connection is owned by this app.
+            # Drain the delivery worker before closing its owned HTTP client.
+            # The internal listener shares this store but never owns its worker.
+            await app.state.decision_logs.aclose()
             await app.state.core.aclose()
             await app.state.http.aclose()
 
     app = FastAPI(title="RoutePilot", lifespan=lifespan)
+    # 外围全局 JSON 目录（与内核同一份 core.json 的 providers/时段/日志段）：
+    # 非法即启动失败（fail-fast），缺失为空目录 + warning。内部可信入口的
+    # provider 解析与 /try 目录漂移提示读它；公开 /v1 与固定模型测试对话的执行
+    # 目录仍是开源 SQLite（spec §4.3.2/§5.2）。
+    app.state.catalog = load_peripheral_catalog(settings.config_path)
     app.state.settings = settings
     #: SQLite migrated at construction: readiness does not depend on the kernel.
     app.state.db_ready = True
@@ -551,16 +574,44 @@ def create_app(
             timeout=settings.core_timeout_seconds, transport=core_transport),
         timeout_seconds=settings.core_timeout_seconds,
     )
+    #: 令牌可用模型的内存缓存（token_id -> (monotonic, models)）；只缓存模型名，
+    #: 永不缓存令牌明文 key（见 routes_token_factory）。
+    app.state.token_model_cache = {}
+    #: 令牌目录缓存（routes_token_factory.token_catalog；不缓存明文 key）。
+    app.state.token_catalog_cache = {}
+    #: 原用户 KEY → 主/子 KEY 身份缓存（routes_v1 内部入口；键是 SHA-256 摘要，
+    #: 值只有 {token_id, root_id, token_name}，永不含明文 key）。
+    app.state.token_identity_cache = {}
+    #: 同一 Key 摘要的冷解析共享一个在途任务，避免并发请求放大管理面调用。
+    app.state.token_identity_inflight = {}
+    #: 未绑定 KEY 的短 TTL 负缓存（10s，最多 1024 项）：未绑定的 KEY 不会让每个
+    #: 请求都重新扫一遍令牌目录。
+    app.state.token_identity_miss_cache = {}
+    #: 「已启用且绑定 root」的图集合缓存（15s；避免数据面热路径每次读内核文档）。
+    app.state.bound_roots_cache = {}
+    #: 身份解析失败后的负缓存截止时刻（monotonic；10s 窗口避免重试风暴）。
+    app.state.token_identity_failed_until = 0.0
     # 目录写（模型 / provider / JEV / 时段）的跨服务事务：SQLite 单写事务 +
     # 内核条件图批次 + 反向补偿。路由只做 DTO 与影响预览。
     app.state.catalog_sync_factory = _catalog_sync_factory(app.state.core)
     # 外围执行层的上游熔断（只记录本进程的上游执行结果，不参与内核调度）。
     # JEV 调用（含连接测试）只属于内核：外围没有 JEV 客户端，也没有密钥。
     app.state.breaker = CircuitBreaker()
-    # 决策日志只保存在内存：完整事件来自内核事件接收口，重启即清空（Global Constraint 5）。
-    # 生产进程通过 create_service_apps 传入与内部监听共享的 store；独立使用时自建。
+    # 决策日志始终读内存缓存；store=victorialogs 只额外启用后台发送与一次性
+    # 启动恢复（恢复只并入缓存，不重复投递，也不阻塞 readiness）。
+    # 完整事件来自内核接收口。注入只用于测试与显式装配；生产进程由
+    # create_service_apps 从公开 app 取出共享给内部监听。
     app.state.decision_logs = (
-        decision_logs if decision_logs is not None else DecisionLogStore())
+        decision_logs if decision_logs is not None
+        else _decision_log_store(app.state.catalog, settings))
+
+    @app.exception_handler(DecisionLogStoreUnavailable)
+    async def decision_log_store_unavailable_handler(
+            request: Request, exc: DecisionLogStoreUnavailable):
+        """外部日志存储不可用：503，绝不返回空列表或伪造 404（spec §7）。"""
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "decision_log_store_unavailable"})
 
     @app.exception_handler(GraphConflictError)
     async def graph_conflict_handler(request: Request, exc: GraphConflictError):
@@ -671,11 +722,15 @@ def create_app(
     if CONSOLE_DIR.is_dir():
         app.mount("/console", StaticFiles(directory=CONSOLE_DIR, html=True), name="console")
 
+    from router.api.routes_images import internal_router as internal_images_router
+    from router.api.routes_images import router as images_router
+    from router.api.routes_internal_chat import router as internal_chat_router
     from router.api.routes_jev import router as jev_router
     from router.api.routes_logs import router as logs_router
     from router.api.routes_models import router as models_router
     from router.api.routes_test import router as test_router
     from router.api.routes_time import router as time_router
+    from router.api.routes_token_factory import router as token_factory_router
     from router.api.routes_users import router as users_router
     from router.api.routes_v1 import router as v1_router
 
@@ -683,13 +738,23 @@ def create_app(
     app.include_router(time_router, prefix="/admin")
     # 图管理经内核执行：外围只保留 /admin/trees、/admin/try 的鉴权与代理契约。
     app.include_router(core_proxy_router, prefix="/admin")
+    # 托管 JEV 目录（Core 事实源）：外围只代理 + SystemOne 凭据守卫。
     app.include_router(jev_router, prefix="/admin")
     app.include_router(logs_router, prefix="/admin")
     app.include_router(users_router, prefix="/admin")
     app.include_router(test_router, prefix="/admin")
+    # 令牌目录（只读）：后端代持 token-factory 管理凭据，浏览器只拿非密钥投影。
+    app.include_router(token_factory_router, prefix="/admin")
     # I5：内核事件接收口刻意不挂在这里。它只存在于独立内部监听
     # （router.api.internal_app），公开控制台监听上该路径是 404。
     # 决策端点（/internal/v1/route-decision）只属于内核：外围不挂载它；
-    # 外围与内核的 HTTP 边界是 app.state.core（CoreClient）。
+    # 外围与内核的 HTTP 边界是 app.state.core（CoreClient）。内部 Auto 执行入口
+    # 不做用户请求鉴权（边界是网络策略/Service），公开 /v1 仍然拒绝部门头与
+    # 客户端选图头。
+    app.include_router(internal_chat_router, prefix="/internal/v1")
+    # 同步图片生成：公开 /v1 与内部可信入口共用同一个执行器与端点描述；
+    # 两者只在凭据通道（SQLite Provider vs X-RoutePilot-Authorization）上不同。
+    app.include_router(internal_images_router, prefix="/internal/v1")
     app.include_router(v1_router, prefix="/v1")
+    app.include_router(images_router, prefix="/v1")
     return app

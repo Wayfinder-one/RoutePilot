@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import math
+import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -9,11 +11,62 @@ import httpx
 
 from router.jev.config import JevSettings
 
+#: wire 级问题类型词表（/v1/systemone 协议）：图内实验 `question_type=agent` 节点
+#: 在 `router/routing/agent.py` 已适配为 noul 才到达本客户端，wire 类型恒为三者之一。
 QUESTION_TYPES = ("choice", "noul", "score")
+
+#: 下游错误原文最多保留的字符数（页面展示与错误消息抽取共用）。
+UPSTREAM_BODY_LIMIT = 2048
+#: 抽进 ``str(exc)`` 的 message 上限，避免决策日志与应用日志被撑大。
+UPSTREAM_MESSAGE_LIMIT = 300
+
+_SK_PATTERN = re.compile(r"sk-[A-Za-z0-9_-]{6,}")
+_BEARER_PATTERN = re.compile(r"Bearer\s+[^\s\"',}]+")
 
 
 class JevError(RuntimeError):
-    pass
+    """JEV 调用/解析失败；下游有响应时附带状态码与脱敏后的原文。
+
+    ``message`` 位置参数保持不变，现有 ``JevError("...")`` 调用无需修改；
+    ``upstream_body`` 只用于控制台展示，运行时只消费 ``str(exc)``。
+    """
+
+    def __init__(self, message, *, status_code=None, upstream_message=None,
+                 upstream_body=None, request_id=None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.upstream_message = upstream_message
+        self.upstream_body = upstream_body
+        self.request_id = request_id
+
+
+def _redact_body(text: str) -> str:
+    """脱敏并截断下游响应体：抹掉密钥串、去掉控制字符，最多 2048 字符。"""
+    cleaned = _SK_PATTERN.sub("sk-***", text or "")
+    cleaned = _BEARER_PATTERN.sub("Bearer ***", cleaned)
+    cleaned = "".join(ch for ch in cleaned if ch in "\n\t" or ord(ch) >= 32)
+    return cleaned[:UPSTREAM_BODY_LIMIT]
+
+
+def _extract_upstream_error(body: str) -> tuple[str, str]:
+    """从响应体抽 ``(message, request_id)``；不是 JSON 时用原文兜底。"""
+    try:
+        payload = json.loads(body)
+    except (TypeError, ValueError):
+        payload = None
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        message = error.get("message") if isinstance(error, dict) else None
+        if not isinstance(message, str) or not message:
+            fallback = payload.get("message")
+            message = fallback if isinstance(fallback, str) else ""
+        request_id = payload.get("request_id")
+        if not isinstance(request_id, str):
+            request_id = ""
+        if message:
+            return message[:UPSTREAM_MESSAGE_LIMIT], request_id
+        return body[:UPSTREAM_MESSAGE_LIMIT], request_id
+    return body[:UPSTREAM_MESSAGE_LIMIT], ""
 
 
 @dataclass(frozen=True)
@@ -119,7 +172,7 @@ class ScoreAnswer:
 JevAnswer = ChoiceAnswer | NoulAnswer | ScoreAnswer
 
 
-def _wire_question(question: DecisionQuestion) -> dict:
+def wire_question(question: DecisionQuestion) -> dict:
     if question.question_type == "choice":
         return {
             "type": "choice",
@@ -129,6 +182,16 @@ def _wire_question(question: DecisionQuestion) -> dict:
     if question.question_type == "noul":
         return {"type": "noul", "instructions": question.instructions}
     return {"type": "score", "instructions": question.instructions, "criteria": list(question.criteria)}
+
+
+def build_payload(settings: JevSettings, text: str,
+                  questions: Mapping[str, DecisionQuestion]) -> dict:
+    """构造一次 ``/v1/systemone`` 请求体；试连回显与真实发送共用这一处。"""
+    return {
+        "model": settings.model,
+        "state": settings.state_template.format(request=text),
+        "questions": {key: wire_question(question) for key, question in questions.items()},
+    }
 
 
 def _usage(body) -> dict:
@@ -241,11 +304,7 @@ class JevClient:
     ) -> dict[str, JevAnswer]:
         if not isinstance(questions, Mapping) or not questions:
             raise JevError("JEV needs at least one question")
-        payload = {
-            "model": settings.model,
-            "state": settings.state_template.format(request=text),
-            "questions": {key: _wire_question(question) for key, question in questions.items()},
-        }
+        payload = build_payload(settings, text, questions)
         # 密钥来源唯一：JevSettings.api_key（由内核装配显式注入），不再隐式读取环境变量。
         headers = {"Authorization": f"Bearer {settings.api_key}"} if settings.api_key else {}
         started = time.monotonic()
@@ -260,7 +319,18 @@ class JevClient:
             raise JevError("JEV transport failed: " + type(exc).__name__) from exc
         duration_ms = (time.monotonic() - started) * 1000
         if response.status_code != 200:
-            raise JevError(f"JEV returned HTTP {response.status_code}")
+            upstream_body = _redact_body(response.text)
+            upstream_message, request_id = _extract_upstream_error(upstream_body)
+            message = f"JEV returned HTTP {response.status_code}"
+            if upstream_message:
+                message = f"{message}: {upstream_message}"
+            raise JevError(
+                message,
+                status_code=response.status_code,
+                upstream_message=upstream_message,
+                upstream_body=upstream_body,
+                request_id=request_id,
+            )
         try:
             body = response.json()
             answers = {key: parse_answer(key, questions[key], body, duration_ms) for key in questions}

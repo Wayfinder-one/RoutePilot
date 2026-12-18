@@ -6,13 +6,12 @@ from fastapi.testclient import TestClient
 
 from router.api.app import create_app
 from router.api.internal_app import create_internal_app
-from router.jev.service import JevService
 from router.routing.tree import tree_from_dict
 from router.store.db import connect, migrate
-from router.store.jev_services import JevServiceRepo
 from router.store.routing_trees import RoutingTreeRepo
 from tests.decision_fixtures import valid_event
 from tests.routing_fixtures import (
+    admin_session,
     core_app,
     core_app_for,
     deliver_decision_events,
@@ -34,7 +33,10 @@ def app(tmp_path):
 
 @pytest.fixture
 def client(app):
-    return TestClient(app)
+    c = TestClient(app)
+    # 合并后的外围保留开源账号门（spec §4.3.4/§8）：/admin 需要会话。
+    admin_session(c)
+    return c
 
 
 def _question_root():
@@ -72,7 +74,7 @@ def test_overview_and_request_stats_use_current_log_contract(client):
     assert overview["routes"] == []
     stats = client.get("/admin/requests/stats").json()
     assert stats["ring_size"] == 0
-    assert stats["ring_limit"] == 20
+    assert stats["ring_limit"] == 100
 
 
 @pytest.mark.parametrize("path", [
@@ -91,12 +93,13 @@ def test_time_periods_roundtrip_is_catalog_only(client):
     body = client.get("/admin/time-periods").json()
     assert body["periods"][0]["name"] == "值班"
     assert "now" in body
-    assert kernel_state(client.app).snapshot_set.snapshots == {}
+    assert kernel_state(client.app).publisher.current.snapshots == {}
 
 
 def test_request_recent_returns_memory_ring(client):
     body = client.get("/admin/requests/recent").json()
-    assert body == {"requests": []}
+    assert body["requests"] == []
+    assert body["window"]["ring_limit"] == 100
 
 
 def test_restart_never_restores_decision_logs_from_sqlite(tmp_path):
@@ -113,7 +116,8 @@ def test_restart_never_restores_decision_logs_from_sqlite(tmp_path):
 
     app = create_app(settings)
     with TestClient(app) as client:
-        assert client.get("/admin/requests/recent").json() == {"requests": []}
+        admin_session(client)
+        assert client.get("/admin/requests/recent").json()["requests"] == []
         assert client.get("/admin/requests/legacy-row/replay").status_code == 404
         assert client.get("/admin/requests/stats").json()["ring_size"] == 0
     conn = connect(settings.db_path)
@@ -138,14 +142,17 @@ def test_recent_decision_log_links_replay_and_serves_the_events_own_graph(tmp_pa
     event = valid_event(id="logged-event")
     event["graph"]["name"] = "日志里的旧图"
     with TestClient(app) as client:
+        admin_session(client)
         assert _receive_event(app, event).status_code == 200
         listed = client.get("/admin/requests/recent").json()["requests"][0]
-        # 列表只给摘要与回放入口：不再有 snapshot_url / graph_snapshot_id。
+        # v7 列表只给摘要投影：不再有 snapshot_url / graph_snapshot_id，也没有
+        # replay_url（summary_payload 随企业版控制台移除；开源控制台的回放入口
+        # 适配属于 Task 7/9）。回放本身经 /admin/requests/{id}/replay 仍可用。
         assert listed["id"] == "logged-event"
-        assert listed["replay_url"] == "/console/routing.html?request=logged-event"
         assert "snapshot_url" not in listed
         assert "graph_snapshot_id" not in listed
         assert "graph" not in listed
+        assert "replay_url" not in listed
         # presenter 字段仍由服务端生成，页面不需要旧日志适配器。
         assert listed["route_label"] == {"zh": "目标命中", "en": "Target selected"}
         assert [pair[0]["en"] for pair in listed["metrics"]] == [
@@ -156,39 +163,39 @@ def test_recent_decision_log_links_replay_and_serves_the_events_own_graph(tmp_pa
         replay = client.get("/admin/requests/logged-event/replay").json()
         assert replay["request_id"] == "logged-event"
         # tree/trace/request 全部来自同一条事件，不读当前图或快照表。
+        # v7 schema 5 的请求体只携带 analysis_input（不再有原始 text/messages）。
         assert replay["tree"]["name"] == "日志里的旧图"
         assert replay["trace"] == event["trace"]
-        assert replay["request"]["text"] == event["request"]["text"]
+        assert replay["request"]["analysis_input"] == event["request"]["analysis_input"]
         assert replay["decision"] == event["decision"]
         assert "graph_snapshot_id" not in replay
         assert "snapshot_revision" not in replay["request"]
 
 
-def test_replay_url_encodes_decision_id(tmp_path):
+def test_replay_endpoint_handles_encoded_decision_id(tmp_path):
     app = create_app(test_settings(tmp_path))
     event = valid_event(id="id with/space?")
     with TestClient(app) as client:
+        admin_session(client)
         assert _receive_event(app, event).status_code == 200
+        # v7 列表不再携带 replay_url；回放端点本身仍按 URL 编码的 decision id 解析。
         listed = client.get("/admin/requests/recent").json()["requests"][0]
-        assert listed["replay_url"] == "/console/routing.html?request=id%20with%2Fspace%3F"
+        assert listed["id"] == "id with/space?"
+        assert "replay_url" not in listed
         assert client.get("/admin/requests/id%20with%2Fspace%3F/replay").status_code == 200
 
 
 def test_live_decision_events_keep_request_secrets_out_of_the_memory_log(tmp_path):
     """Upstream Authorization / caller key / raw session never enter the decision event."""
     settings = test_settings(tmp_path)
-    conn = connect(settings.db_path)
-    try:
-        migrate(conn)
-        JevServiceRepo(conn).save(
-            JevService("default", "http://jev.test", "NeoHorse-Jev-4B",
-                       timeout_seconds=5.0))
-    finally:
-        conn.close()
+    # v7：JEV 目录由 Core 托管（jev-services.json + token-factory 取 Key），
+    # 外围不再播种 SQLite JEV；图声明的 jev.id="default" 与内核托管目录的默认
+    # 服务一致，内核经 token-factory mock 解析 Key 后调用 jev.test（下方 handler）。
     repo = RoutingTreeRepo(settings.graph_dir)
     repo.initialize()
+    # v7：启用图必须绑定正整数主 KEY（root_token_id_required）。
     repo.create(tree_from_dict(tree_dict(
-        root=_question_root(), enabled=True, default=True)))
+        root=_question_root(), enabled=True, default=True, root_token_id=5)))
 
     upstream_secret = "upstream-secret-value"
     session_secret = "raw-session-secret-value"
@@ -219,6 +226,7 @@ def test_live_decision_events_keep_request_secrets_out_of_the_memory_log(tmp_pat
         settings, transport=httpx.MockTransport(handler),
         core_transport=core_app_for(graph_dir=settings.graph_dir, app=kernel))
     with TestClient(app) as client:
+        admin_session(client)
         provider_payload = {
             "base_url": "http://upstream.test/v1", "key_env": "",
             "api_key": upstream_secret,
@@ -245,13 +253,14 @@ def test_live_decision_events_keep_request_secrets_out_of_the_memory_log(tmp_pat
         assert len(sink.events) == 1
         kernel_event_text = json.dumps(sink.events[0], ensure_ascii=False)
         deliver_decision_events(app, sink)
-        event = app.state.decision_logs.recent(1)[0]
-        request_id = event["id"]
+        # v7 store API 没有 recent()：从列表投影取回这条事件的 id。
+        request_id = client.get("/admin/requests/recent").json()["requests"][0]["id"]
         replay = client.get(f"/admin/requests/{request_id}/replay")
         assert replay.status_code == 200, replay.text
         body = replay.json()
-        # 决策事件完整保留请求正文与 trace；四类密钥都不在其中。
-        assert body["request"]["text"] == body_text
+        # 决策事件完整保留分析输入（最新一条用户文本）与 trace；四类密钥都不在其中。
+        # v7 schema 5 的请求体只携带 analysis_input，不再有原始 messages/text。
+        assert body["request"]["analysis_input"] == body_text
         assert body["tree"]["root"]["type"] == "graph"
         assert any(event["event"] == "final" for event in body["trace"])
         assert isinstance(body["request"].get("session_hash"), str)
@@ -264,5 +273,6 @@ def test_live_decision_events_keep_request_secrets_out_of_the_memory_log(tmp_pat
         settings, transport=httpx.MockTransport(handler),
         core_transport=core_app_for(graph_dir=settings.graph_dir, app=kernel))
     with TestClient(restarted) as client:
+        admin_session(client)
         assert client.get(f"/admin/requests/{request_id}/replay").status_code == 404
-        assert client.get("/admin/requests/recent").json() == {"requests": []}
+        assert client.get("/admin/requests/recent").json()["requests"] == []

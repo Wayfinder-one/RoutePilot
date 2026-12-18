@@ -1,3 +1,11 @@
+"""外围执行数据面的推理能力注入：内核决策 → 外围上游请求。
+
+Task 6 起执行目录来自全局 JSON（``app.state.catalog.providers``），推理能力仍由
+内核决策携带（画布运行配置里的 provider ``reasoning_format`` + 模型 profile），
+外围只按决策的 provider 名/URL 找目录并注入 ``Authorization``。本文件因此改为
+「core.json providers 段 + 画布 runtime 里的推理声明」播种，不再调用已删除的
+目录写端点（``PUT /admin/providers`` / ``PUT /admin/models``）。
+"""
 import json
 from types import SimpleNamespace
 
@@ -5,19 +13,28 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from router.store.db import connect
 from router.upstream.runtime_keys import tree_scope
+from router.store.db import connect
 from tests.routing_fixtures import (
+    DEFAULT_INPUT_TOKENS,
+    default_graph_dir,
+    DEFAULT_CONTEXT_TOKENS,
+    DEFAULT_PERIODS,
+    default_jev_dict,
     deliver_decision_events,
     kernel_state,
     recording_core_app,
+    admin_session,
+    seed_execution_catalog,
     split_app,
-    runtime_from_catalog,
     test_settings,
     tree_dict,
 )
 
 TEXT = "今天天气怎么样"
+PROVIDER_BASE_URL = "http://upstream.test/v1"
+PROVIDER_KEY_ENV = "REASONING_PROVIDER_API_KEY"
+PROVIDER_SECRET = "reasoning-provider-secret"
 
 
 class Chunks(httpx.AsyncByteStream):
@@ -34,6 +51,21 @@ class StreamingTransport(httpx.AsyncBaseTransport):
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Chunks())
 
 
+def core_config(tmp_path):
+    """全局 JSON 目录：只声明 provider 的非密钥事实（Key 走环境变量）。"""
+    path = tmp_path / "core.json"
+    path.write_text(json.dumps({"providers": [{
+        "name": "local", "base_url": PROVIDER_BASE_URL,
+        "key_env": PROVIDER_KEY_ENV, "reasoning_format": "openai",
+    }]}), encoding="utf-8")
+    return path
+
+
+@pytest.fixture(autouse=True)
+def _provider_key(monkeypatch):
+    monkeypatch.setenv(PROVIDER_KEY_ENV, PROVIDER_SECRET)
+
+
 def harness(tmp_path, *, streaming=False):
     """Peripheral app + in-process kernel; the kernel only decides, the
     peripheral performs the (mock) upstream call and its execution is observed."""
@@ -44,22 +76,46 @@ def harness(tmp_path, *, streaming=False):
         return httpx.Response(200, json={"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
 
     transport = StreamingTransport() if streaming else httpx.MockTransport(handler)
-    settings = test_settings(tmp_path)
-    kernel, sink = recording_core_app(graph_dir=settings.graph_dir)
-    app = split_app(settings=settings, kernel=kernel, transport=transport)
+    settings = test_settings(
+        tmp_path, config_path=str(core_config(tmp_path)))
+    graph_dir = default_graph_dir(tmp_path)
+    kernel, sink = recording_core_app(graph_dir=graph_dir)
+    app = split_app(
+        settings=settings, kernel=kernel, transport=transport, graph_dir=graph_dir)
+    # 开源保留（spec §4.3.2）：公开 /v1 的执行目录是外围 SQLite。把画布运行配置
+    # 声明的 provider/base_url 与逻辑模型（qwen3-8b）种进去，公开入口的
+    # sqlite_backend_for_decision 才能解析；Key 走 core.json 声明的 key_env。
+    conn = connect(settings.db_path)
+    try:
+        seed_execution_catalog(
+            conn, provider="local", base_url=PROVIDER_BASE_URL,
+            key_env=PROVIDER_KEY_ENV,
+            models=[("qwen3-8b", "qwen3-8b", "{}")])
+    finally:
+        conn.close()
+    client = TestClient(app)
+    # 合并后的外围保留开源账号门（spec §4.3.4/§8）：/admin 调用携带会话。
+    admin_session(client)
     return SimpleNamespace(
-        app=app, client=TestClient(app), sink=sink,
+        app=app, client=client, sink=sink,
         requests=transport.requests if streaming else requests)
 
 
-def direct_graph(reasoning=None):
-    """start → target（qwen3-8b）；直连图不激活问题节点。"""
+def direct_graph(reasoning=None, *, omit_reasoning=False):
+    """start → target（qwen3-8b）；直连图不激活问题节点。
+
+    ``omit_reasoning=True`` 模拟控制台保存后的真实产物：目标模型只有 ``model``，
+    不带 ``reasoning`` 键（与显式 ``null`` 语义相同，都必须完全透传）。
+    """
+    model = {"model": "qwen3-8b"}
+    if not omit_reasoning:
+        model["reasoning"] = reasoning
     return {
         "id": "root", "type": "graph",
         "nodes": [
             {"id": "start", "type": "start"},
             {"id": "direct", "type": "target", "priority": 1,
-             "models": [{"model": "qwen3-8b", "reasoning": reasoning}]},
+             "models": [model]},
         ],
         "edges": [{
             "id": "e-start-direct", "source": "start", "source_port": "out",
@@ -69,22 +125,35 @@ def direct_graph(reasoning=None):
     }
 
 
-def activate(h, level=None):
-    """保存并启用一棵画布：运行配置从当前数据库目录显式物化。
-
-    严格自包含语义下目录写不再回写画布，所以这里模拟「按当前目录刷新画布」
-    的显式动作，而不是依赖已删除的全局同步。
-    """
-    raw = tree_dict("default-tree", root=direct_graph(level))
-    conn = connect(h.app.state.settings.db_path)
-    try:
-        runtime = runtime_from_catalog(conn)
-    finally:
-        conn.close()
-    body = {
-        "id": raw["id"], "name": raw["name"], "root": raw["root"],
-        "sticky": raw["sticky"], "timezone": raw["timezone"], **runtime,
+def runtime(reasoning=None, *, provider_format="openai"):
+    """画布运行配置：provider 声明 + 唯一模型的推理 profile（无密钥）。"""
+    profile = {} if reasoning is None else {"reasoning": reasoning}
+    return {
+        "backends": {
+            "providers": [{
+                "name": "local", "base_url": PROVIDER_BASE_URL, "key_env": "",
+                "reasoning_format": provider_format,
+            }],
+            "models": [{
+                "id": "qwen3-8b", "upstream": "qwen3-8b",
+                "provider": "local", "profile": profile,
+            }],
+        },
+        "jev": default_jev_dict(),
+        "jev_window": {"input_tokens": DEFAULT_INPUT_TOKENS,
+                       "context_tokens": DEFAULT_CONTEXT_TOKENS},
+        "time_periods": DEFAULT_PERIODS,
     }
+
+
+def activate(h, *, reasoning=None, provider_format="openai", level=None,
+             omit_level=False):
+    """保存并启用一棵画布：运行配置（含推理声明）随画布显式提交。"""
+    body = tree_dict("default-tree", root=direct_graph(level, omit_reasoning=omit_level))
+    body.update(runtime(reasoning, provider_format=provider_format))
+    body["root_token_id"] = 5
+    body.pop("enabled", None)
+    body.pop("default", None)
     client = h.client
     existing = client.get("/admin/trees/default-tree")
     if existing.status_code == 200:
@@ -96,54 +165,43 @@ def activate(h, level=None):
     assert client.post("/admin/trees/default-tree/enable").status_code == 200
 
 
-def _confirmation_from(response):
-    """409 影响预览 → 携带当前画布哈希的确认载荷。"""
-    assert response.status_code == 409, response.text
-    detail = response.json()["detail"]
-    assert detail["code"] == "impact_confirmation_required", response.text
-    return {"trees": [
-        {"id": item["id"], "document_sha256": item["document_sha256"]}
-        for item in detail["affected_trees"]
-    ]}
-
-
-def _put_with_confirmation(client, path, payload):
-    """目录写两阶段：未确认的 409 预览用当前哈希确认重试。"""
-    preview = client.put(path, json=payload)
-    if preview.status_code != 409:
-        return preview
-    return client.put(path, json={
-        **payload, "impact_confirmation": _confirmation_from(preview)})
-
-
-def declare(client, reasoning, *, provider_format=None):
-    if provider_format:
-        response = _put_with_confirmation(client, "/admin/providers/local", {
-            "base_url": "http://upstream.test/v1",
-            "reasoning_format": provider_format,
-        })
-        assert response.status_code == 200, response.text
-    response = _put_with_confirmation(
-        client, "/admin/models/qwen3-8b",
-        {"profile": {"reasoning": reasoning}})
-    assert response.status_code == 200, response.text
-
-
 def chat(client, **body):
     return client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": TEXT}], **body})
 
 
-def test_null_reasoning_is_full_passthrough(tmp_path):
+@pytest.mark.parametrize("omit_level", [False, True], ids=["tier-null", "tier-omitted"])
+@pytest.mark.parametrize("fields", [
+    {
+        "reasoning_effort": "client",
+        "reasoning": {"effort": "client"},
+        "thinking": {"type": "enabled"},
+        "enable_thinking": True,
+    },
+    {
+        "reasoning_effort": None,
+        "reasoning": None,
+        "thinking": None,
+        "enable_thinking": None,
+        "chat_template_kwargs": {"enable_thinking": None, "keep": 1},
+    },
+    {},
+])
+def test_null_reasoning_is_full_passthrough(tmp_path, fields, omit_level):
     h = harness(tmp_path)
-    activate(h)
-    declare(h.client, {"efforts": {"off": None, "high": "high"}})
-    fields = {"reasoning_effort": "client", "reasoning": {"effort": "client"}, "thinking": {"type": "enabled"}, "enable_thinking": True}
+    activate(h, omit_level=omit_level)
     response = chat(h.client, **fields)
     assert response.status_code == 200
     assert "x-sr-reasoning" not in response.headers
     sent = h.requests[-1]["body"]
-    for key, value in fields.items():
-        assert sent[key] == value
+    assert sent["model"] == "qwen3-8b"
+    for key in (
+        "reasoning_effort", "reasoning", "thinking", "enable_thinking",
+        "chat_template_kwargs",
+    ):
+        if key in fields:
+            assert sent[key] == fields[key]
+        else:
+            assert key not in sent
 
 
 FORMAT_CASES = [
@@ -162,9 +220,7 @@ FORMAT_CASES = [
 @pytest.mark.parametrize("fmt,efforts,level,expected", FORMAT_CASES)
 def test_reasoning_injection_per_format(tmp_path, fmt, efforts, level, expected):
     h = harness(tmp_path)
-    activate(h)
-    declare(h.client, {"format": fmt, "efforts": efforts})
-    activate(h, level)
+    activate(h, reasoning={"format": fmt, "efforts": efforts}, level=level)
     response = chat(h.client, reasoning_effort="client", thinking="client", enable_thinking=False, chat_template_kwargs={"keep": 1})
     assert response.status_code == 200, response.text
     assert response.headers["x-sr-reasoning"] == level
@@ -180,22 +236,22 @@ def test_reasoning_injection_per_format(tmp_path, fmt, efforts, level, expected)
 
 def test_provider_format_inheritance_and_model_override(tmp_path):
     h = harness(tmp_path)
-    activate(h)
-    declare(h.client, {"format": "qwen", "efforts": {"off": None, "on": None}}, provider_format="deepseek")
-    activate(h, "on")
+    activate(h, reasoning={"format": "qwen", "efforts": {"off": None, "on": None}},
+             provider_format="deepseek", level="on")
     assert chat(h.client).status_code == 200
     assert h.requests[-1]["body"]["enable_thinking"] is True
 
 
 def test_streaming_request_injects_reasoning_and_releases(tmp_path):
     h = harness(tmp_path, streaming=True)
-    activate(h)
-    declare(h.client, {"efforts": {"off": None, "high": "high"}})
-    activate(h, "high")
+    activate(h, reasoning={"efforts": {"off": None, "high": "high"}}, level="high")
     response = chat(h.client, stream=True)
     assert response.status_code == 200
     assert response.headers["x-sr-reasoning"] == "high"
-    assert response.text == "data: hi\n\n"
+    # 正文首帧是决策元数据 chunk；上游 SSE 内容原样跟在后面。
+    metadata_frame, _, payload_frame = response.text.partition("\n\n")
+    assert '"system_fingerprint":"routepilot.v1.' in metadata_frame
+    assert payload_frame == "data: hi\n\n"
     assert h.requests[-1]["body"]["reasoning_effort"] == "high"
     # 公开 /v1 是 Auto 路由：活动图的 tree.id 为 default-tree。
     assert kernel_state(h.app).balancer.inflight(

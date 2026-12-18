@@ -1,17 +1,23 @@
-"""上游目录：models ⋈ providers 的模型目录与推理能力归一化。
+"""上游目录：内核快照装配与外围执行共用的非密钥 ``Backend`` 定义。
 
-本模块是 frozen ``Backend`` 的定义处，并提供「从 SQLite 目录装配
-``model_id -> Backend``」的唯一入口 :func:`load_backends`。拆分后它服务两条
-外围执行路径：**固定模型直连**（管理端测试对话、``/admin/test``）与 Auto 的
-执行映射（``router.upstream.execution.backend_for_decision`` 会调用
-:func:`load_backends`，用内核决策的逻辑模型在此解析 Provider Key/URL，目录与
-内核决策不一致时拒绝执行）。内核决策本身不读 SQLite：决策只来自启用图发布的
-路由快照。
+Provider 凭据只在外围执行时注入（``router.upstream.execution``）：本定义只承载
+URL / 上游模型名 / 推理能力 / provider 名等非密钥事实，内核快照与外围执行都
+复制它，但任何密钥值都不进入快照。
+
+本模块同时拥有「上游模型名合法性」的唯一判定：空模型会向上游发送空
+``model``，``auto`` 会让请求递归回到路由器本身，两者都必须在启用校验、内核
+决策与外围执行三处一致地拒绝（design §10.1.1）。
+
+开源保留（spec §4.3.2）：外围 SQLite 目录（models ⋈ providers）仍是公开
+``/v1`` 与固定模型测试对话的执行目录，:func:`load_backends` 是它的唯一装配
+入口；内核决策本身不读 SQLite。:func:`sqlite_backend_for_decision`
+（``router.upstream.execution``）在公开入口把一次内核决策解析成这里的
+``Backend``；内部可信入口则走全局 JSON 目录（``backend_for_decision``）。
+两个凭据通道互不回退。
 
 ``Backend`` 是 frozen dataclass：快照构造时复制 ``headers``/``reasoning``，
 发布后的 MappingProxy 里不再包着可被写者顺手改掉的可变对象。
 """
-
 from __future__ import annotations
 
 import json
@@ -20,6 +26,31 @@ import sqlite3
 from dataclasses import dataclass
 
 from router.reasoning import normalize_reasoning
+
+#: 逻辑模型选路用的哨兵值；真实上游模型绝不能等于它（大小写不敏感）。
+AUTO_MODEL = "auto"
+
+
+class InvalidUpstreamModel(RuntimeError):
+    """The decision/backend names a blank or ``auto`` upstream model.
+
+    Such a request must never reach a provider: an empty ``model`` is a
+    protocol error and ``auto`` would recurse into the router.  The enable gate
+    rejects these documents; this is the runtime-side defense (design §10.1.1).
+    """
+
+
+def is_valid_upstream_model(name) -> bool:
+    """Whether ``name`` is a concrete upstream model id.
+
+    Invalid means: not a string, blank after ``strip()``, or the ``auto``
+    sentinel in any case/whitespace spelling.  Callers reject rather than
+    rewrite so an abnormal decision can never reach a provider.
+    """
+    if not isinstance(name, str):
+        return False
+    stripped = name.strip()
+    return bool(stripped) and stripped.casefold() != AUTO_MODEL
 
 
 @dataclass(frozen=True)
@@ -42,11 +73,10 @@ def _reasoning_capability(profile_text: str | None,
                           provider_format: str) -> dict | None:
     """Parse profile JSON + normalize; unusable/illegal declarations -> None.
 
-    仅由 :func:`load_backends` 在装配外围 SQLite 目录时调用：固定模型直连需要
-    完整的 Backend（含 ``reasoning``）；Auto 路径由
-    ``router.upstream.execution.backend_for_decision`` 解析内核决策的
-    ``logical_model`` 时同样经该目录取 Provider 与推理能力，不在决策热路径上
-    重复解析。损坏/非法的旧声明绝不能阻止服务启动，因此回退为「未声明」。
+    仅由 :func:`load_backends` / :func:`sqlite_backend_for_decision` 在装配外围
+    SQLite 目录时调用：固定模型直连需要完整的 Backend（含 ``reasoning``）；
+    公开 Auto 路径同样经该目录取 Provider 与推理能力，不在决策热路径上重复
+    解析。损坏/非法的旧声明绝不能阻止服务启动，因此回退为「未声明」。
     """
     if not profile_text:
         return None
@@ -66,11 +96,10 @@ def load_backends(conn: sqlite3.Connection) -> dict[str, Backend]:
 
     The peripheral uses it for fixed-model direct requests (a missing model or
     provider row simply makes the key absent, and the direct handler answers 404
-    ``unknown_model``) and for Auto execution: ``backend_for_decision`` resolves
-    the kernel decision's ``logical_model`` here to fetch the Provider key/URL
-    and reasoning profile, rejecting a catalog that disagrees with the decision.
-    The kernel never calls this; decisions read the published canvas snapshot
-    only.
+    ``unknown_model``); the public Auto execution path resolves the decision's
+    logical model through :func:`router.upstream.execution.sqlite_backend_for_decision`,
+    which applies the same models ⋈ providers join.  The kernel never calls
+    this; decisions read the published canvas snapshot only.
     """
     rows = conn.execute(
         "SELECT m.id AS id, m.upstream AS upstream, m.provider AS provider, "

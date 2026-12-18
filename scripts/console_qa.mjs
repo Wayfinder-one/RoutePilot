@@ -1,21 +1,31 @@
-/* RoutePilot 控制台 QA 基座（Task 10 拆分后）
+/* RoutePilot 控制台 QA 基座（登录必需 / 双服务版）
    ------------------------------------------------------------------
-   本文件只保留：服务启动（Node mock + `python -m router` 子进程）、浏览器、
-   管理面 API、用例注册器/执行器、共享断言助手与 teardown。页面用例分别位于
-   scripts/console_qa/{canvas,inspector,tryrun,logs,models,testchat,jev}.mjs，各模块只调用
-   本文件的 test(name, fn) 注册用例，不复制启动逻辑、不持有页面状态。
+   本文件只保留：服务启动（Node mock + `python -m router core/peripheral` 子进程）、
+   浏览器、管理面 API、用例注册器/执行器、共享断言助手与 teardown。页面用例分别位于
+   scripts/console_qa/{canvas,inspector,tryrun,logs,jev,models,testchat,overview,
+   decisions,embed}.mjs，各模块只调用本文件的 test(name, fn) 注册用例，不复制启动
+   逻辑、不持有页面状态。
 
-   console_qa.mjs 顶部保留的 9 条用例是基座自检（健康检查 / 原生 ESM / 单模块入口 /
-   登录页语言开关 / mock wire shape / mock 故障注入 / mock 上游 OpenAI 格式 /
-   bootstrap 目录与初始图 / 真实 /admin/try），不属于任何页面模块；首页「测试」
-   对话页的对话、渲染与附件用例注册在 testchat.mjs。
+   鉴权契约（9a 控制台界面）：只有 /admin/login 公开，其余 /admin/* 一律要求
+   Bearer 会话。基座在 bootstrap 前经 POST /admin/login 登录一次（qaToken，api()
+   的每个 /admin/* 调用都携带），并把同一 token 种进浏览器 localStorage
+   （sr_admin_token）；首条鉴权基座用例验证匿名 bounce / 失效 token fail-closed，
+   并完成一次真实 UI 登录。外围 SQLite（用户/会话 + 开源执行目录）隔离在临时目录
+   （ROUTER_DB），仓库自带 router.db 必须保持原样。
+
+   双服务契约：图 / 托管 JEV 目录 / 决策事件属于内核（core.json + jev-services.json）；
+   外围投影只读端点，并保留开源 SQLite 执行目录（providers / models / time_periods，
+   公开 /v1 与固定模型测试对话的执行目录）。
+
+   console_qa.mjs 顶部保留的基座自检：健康检查 / 原生 ESM / 单模块入口 /
+   登录必需 bounce + 真实 UI 登录 / 账号页面可达 / mock wire shape / mock 故障注入 /
+   mock 上游 OpenAI 格式 / bootstrap 目录与初始图 / 真实 /admin/try，不属于任何页面模块。
 
    Usage: node scripts/console_qa.mjs            # 全量（= npm run check:console）
           QA_ONLY=<regex> node scripts/console_qa.mjs
           node scripts/console_qa/canvas.mjs      # 只跑单个页面模块
-   Exports: 72 个具名导出，这里只列常用入口（test / runChecks / runIfMain / api /
-            page / mockBase / routerBase / screenshot / BASELINE / FIXTURE），
-            完整清单见本文件下方的 export 声明。
+   Exports: 具名导出以文件下方 export 声明为准（test / runChecks / runIfMain / api /
+            page / mockBase / routerBase / screenshot / BASELINE / FIXTURE 等）。
    ------------------------------------------------------------------ */
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -46,7 +56,7 @@ export const S1_NOW = '2026-11-02T12:00:00+08:00';
 const API_TIMEOUT_MS = 15000;
 /* Screenshot writes are opt-in: a plain `npm run check:console` must not dirty
    the committed evidence PNGs. Regenerate with QA_SCREENSHOTS=1. */
-const WRITE_SHOTS = process.env.QA_SCREENSHOTS === '1';
+export const WRITE_SHOTS = process.env.QA_SCREENSHOTS === '1';
 
 /* 共享示例图是节点/边数、start 坐标、兜底目标的唯一来源，
    避免 QA 里散落 20 / 20,150 / standard-target 这类字面量。 */
@@ -98,9 +108,9 @@ export async function runChecks() {
   }
   try {
     assertRepoDbUnchanged();
-} catch (error) {
+  } catch (error) {
     failures.push(String(error && error.message ? error.message : error));
-}
+  }
   if (pageErrors.length) {
     failures.push('browser pageerror/console error:\n' + pageErrors.join('\n'));
 }
@@ -116,6 +126,30 @@ export async function runChecks() {
 export let page = null;
 export let mockBase = '';
 export let routerBase = '';
+
+/* ── QA 会话（登录必需的界面）─────────────────────────────────────────
+   外围在回环绑定上种子内置的首次部署管理员（router/config.py 的
+   DEFAULT_ADMIN_EMAIL / DEFAULT_ADMIN_PASSWORD）。基座在 bootstrap 前登录一次：
+   api() 的每个 /admin/* 调用都带 Bearer token；浏览器会话由 seedBrowserSession()
+   种入同一个 token（login.js / api.js 使用 sr_admin_token 这个键）。 */
+export const QA_ADMIN_EMAIL = 'admin@test.com';
+export const QA_ADMIN_PASSWORD = '1qaz@WSX';
+export let qaToken = '';
+
+export async function qaLogin(email = QA_ADMIN_EMAIL, password = QA_ADMIN_PASSWORD) {
+  const response = await fetch(routerBase + '/admin/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  });
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(`POST /admin/login → HTTP ${response.status}: ${text}`);
+  }
+  const body = text ? JSON.parse(text) : {};
+  if (!body.token) throw new Error('POST /admin/login did not return a session token');
+  return body.token;
+}
 
 let browser = null;
 let routerChild = null;
@@ -141,7 +175,23 @@ export function expectHttpStatusError(matcher) {
 export function resetExpectedHttpStatusErrors() {
   expectedHttpStatusErrors.length = 0;
 }
-export const mockState = { systemoneCalls: [], chatCalls: [], scenarioCalls: {} };
+export const mockState = {
+  systemoneCalls: [],
+  chatCalls: [],
+  scenarioCalls: {},
+  /* token-factory 管理面：取 Key 的调用（只记 token_id，绝不记 Key 明文）。 */
+  tokenKeyCalls: [],
+  /* 指定模型名 → HTTP 状态：用于「SystemOne 调用失败」的失败态用例。 */
+  systemoneFailModels: {},
+  /* 非空时 ``/v1/models`` 返回该状态码：用于「模型来源不可用」的降级用例。 */
+  modelsFailStatus: null,
+  /* ``/v1/systemone`` 的人工延迟（毫秒）：用于「试连在途时切换服务」的竞态用例。 */
+  systemoneDelayMs: 0,
+  /* 按节点 id 指定 P(yes)：实验 Agent 节点（question_type=agent）在 wire 上仍是
+     noul 问题，而 fixture 只覆盖示例图的节点 id（缺省 0.5 → 平票取否）。用例用
+     这张表跑通「是 / 否」两条直出路径；未列出的节点答案完全不变。 */
+  noulOverrides: {},
+};
 
 export async function screenshot(name) {
   if (!WRITE_SHOTS) return;
@@ -149,7 +199,8 @@ export async function screenshot(name) {
   await page.screenshot({ path: path.join(SHOT_DIR, name) });
 }
 
-/* 仓库里的 router.db 必须与运行前完全一致：QA 只能写临时库。 */
+/* 仓库里的 router.db 必须与运行前完全一致：QA 只能写临时库（ROUTER_DB 指向
+   tempDir）。指纹在 runRegisteredCases 启动任何服务之前捕获。 */
 function repoDbSignature() {
   const repoDb = path.join(ROOT, 'router.db');
   if (!fs.existsSync(repoDb)) return null;
@@ -199,6 +250,10 @@ function readJsonBody(request) {
 });
     request.on('error', reject);
 });
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 function sendJson(response, status, body) {
@@ -256,8 +311,11 @@ function choiceAnswer(nodeId, question, fixture) {
 };
 }
 
-function noulAnswer(fixture) {
-  const yes = fixture && typeof fixture.yes === 'number' ? fixture.yes : 0.5;
+function noulAnswer(fixture, nodeId) {
+  const override = mockState.noulOverrides[nodeId];
+  const yes = typeof override === 'number'
+    ? override
+    : (fixture && typeof fixture.yes === 'number' ? fixture.yes : 0.5);
   return { type: 'noul', noul: yes };
 }
 
@@ -297,7 +355,7 @@ function answerFor(nodeId, question, scenario) {
   const type = question && question.type;
   const fixture = (scenario.answers || {})[nodeId] || null;
   if (type === 'choice') return choiceAnswer(nodeId, question, fixture);
-  if (type === 'noul') return noulAnswer(fixture);
+  if (type === 'noul') return noulAnswer(fixture, nodeId);
   if (type === 'score') return scoreAnswer(question, fixture);
   throw new Error(`mock does not support question type ${type} (${nodeId})`);
 }
@@ -351,13 +409,62 @@ function startMock() {
     const server = http.createServer(async (request, response) => {
       try {
         const url = new URL(request.url || '/', 'http://127.0.0.1');
+        if (request.method === 'GET' && url.pathname === '/api/v1/api-gateway/token/') {
+          /* token-factory 令牌目录：root #2（子 KEY #3）+ root #5。
+             total 只数顶层：GET /admin/token-factory/tokens 的翻页契约与真实
+             上游一致（子 KEY 只是顶层行的内嵌数据）。 */
+          const rows = qaTokenRows();
+          sendJson(response, 200, { success: true, data: {
+            page: 1, page_size: 100, total: rows.length, items: rows,
+          } });
+          return;
+        }
+        if (request.method === 'POST' &&
+            /^\/api\/v1\/api-gateway\/token\/\d+\/key$/.test(url.pathname)) {
+          const tokenId = Number(url.pathname.split('/')[5]);
+          if (!Number.isInteger(tokenId) || tokenId <= 0) {
+            sendJson(response, 404, { message: 'not found' });
+            return;
+          }
+          mockState.tokenKeyCalls.push({ token_id: tokenId });
+          sendJson(response, 200, { success: true, data: { key: QA_TOKEN_KEY(tokenId) } });
+          return;
+        }
+        if (request.method === 'GET' && url.pathname === '/v1/models') {
+          if (mockState.modelsFailStatus) {
+            sendJson(response, mockState.modelsFailStatus, { message: 'mock models failure' });
+            return;
+          }
+          /* 按 Bearer 区分令牌：QA Key 形如 qa-jev-key-<id>。root 令牌同时
+             声明 auto 与目标模型（openai），JEV 服务只声明 SystemOne 模型。 */
+          const auth = String(request.headers.authorization || '');
+          const match = /qa-jev-key-(\d+)$/.exec(auth);
+          const tokenId = match ? Number(match[1]) : 0;
+          sendJson(response, 200, {
+            object: 'list', data: qaModelsForToken(tokenId) });
+          return;
+        }
         if (request.method === 'POST' && url.pathname === '/v1/systemone') {
+          if (mockState.systemoneDelayMs) await sleep(mockState.systemoneDelayMs);
           const body = await readJsonBody(request);
           const state = typeof body.state === 'string' ? body.state : '';
           const scenario = pickScenario(state);
           const questionKeys = Object.keys(body.questions || {});
+          /* 一次真实 JEV 调用：Authorization（只验证用的是哪个 Key）、模型、
+             state 与问题键。Key 明文由 mock 自己生成，页面/目录永不出现。 */
+          mockState.systemoneCalls.push({
+            authorization: request.headers.authorization || '',
+            model: body.model || '',
+            state,
+            keys: questionKeys,
+            scenario: scenario.id,
+          });
+          const failure = mockState.systemoneFailModels[body.model];
+          if (failure) {
+            sendJson(response, failure, { detail: 'mock systemone failure' });
+            return;
+          }
           mockState.scenarioCalls[scenario.id] = (mockState.scenarioCalls[scenario.id] || 0) + 1;
-          mockState.systemoneCalls.push({ scenario: scenario.id, keys: questionKeys });
 
           /* s5「决策服务超时」：第 1 波整波失败（504）；后续波（例如只问 clarify）
              不在场景 answers 里，仍可正常应答，便于验证「整波作废」后的兜底路径。 */
@@ -470,6 +577,10 @@ function startMock() {
 });
           return;
 }
+        /* /v1/models 的模拟在上面的 token 分支：按 Bearer 令牌返回模型列表。
+           开源模型页的渠道发现（POST /admin/fetch-models → provider /v1/models，
+           QA 里 provider local 无 Key → 空列表）与 token-factory 目录都会打到它。
+           其余未模拟路径仍然 404。 */
         if (request.method === 'GET' && (url.pathname === '/healthz' || url.pathname === '/')) {
           sendJson(response, 200, { ok: true, mock: true });
           return;
@@ -506,19 +617,26 @@ function captureKernel(child) {
   if (child.stderr) child.stderr.on('data', append);
 }
 
-/* 决策内核子进程：图 JSON 的唯一写者。外围目录写（模型/provider/JEV/时段）
-   通过 /internal/v1/graph-batches 提交，决策事件由内核 best-effort POST 到
-   外围独立内部监听上的 /internal/v1/decision-logs（Task 8 的完整双服务调用链），
-   因此 QA 必须同时起内核、并为外围分配一个与公开端口不同的内部端口。 */
+/* 决策内核子进程：图 JSON 的唯一写者。图管理请求由外围代理转发到内核的
+   /internal/v1/trees*，决策事件由内核 best-effort POST 到外围独立内部监听上的
+   /internal/v1/decision-logs（完整双服务调用链），因此 QA 必须同时起内核、
+   并为外围分配一个与公开端口不同的内部端口。 */
 function kernelConfigPath() {
   return path.join(tempDir, 'core.json');
 }
 
+function managedCatalogPath() {
+  return path.join(tempDir, 'routing-graph', 'jev-services.json');
+}
+
 function writeKernelConfig(port) {
+  /* provider/时段进内核 core.json；JEV 目录单独写在图目录根（与图同 PVC），
+     内核启动时只读取它。core.json 里不再允许出现 jev 段。 */
   fs.writeFileSync(kernelConfigPath(), JSON.stringify({
     server: { host: '127.0.0.1', port },
     graphs: { directory: path.join(tempDir, 'routing-graph') },
-    jev: { api_key_env: 'ROUTER_JEV_API_KEY' },
+    providers: qaProviders(),
+    time_periods: FIXTURE.periods,
     /* 决策事件 → 外围内存日志（最近 20 条回放来自这里）。内部接收口与
        公开控制台监听分离：事件只投递到 internalPort，公开端口上 404。 */
     logging: {
@@ -527,6 +645,135 @@ function writeKernelConfig(port) {
       timeout_ms: 1000
     }
   }));
+  /* 目录必须在**启动 Core 之前**准备好：图引用的服务要能解析到 Key。 */
+  fs.mkdirSync(path.dirname(managedCatalogPath()), { recursive: true });
+  fs.writeFileSync(managedCatalogPath(), JSON.stringify({
+    kind: 'routepilot-jev-services',
+    version: 1,
+    services: qaManagedServices(),
+  }, null, 2) + '\n');
+}
+
+/* token-factory 令牌目录（mock）。主 KEY 是画布/决策服务可绑定的令牌；子 KEY
+   与孤儿子 KEY 只证明「主 KEY 选择器不会列出它们」。QA 画布会绑定 7/8/9/10/101+
+   等测试主 KEY，因此它们必须都是主 KEY（启用守卫会做真实资格校验）。 */
+export const QA_ROOT_TOKEN_ID = 5;
+export const QA_JEV_TOKEN_ID = 2;
+export const QA_SUB_TOKEN_ID = 4;
+export const QA_ORPHAN_TOKEN_ID = 6;
+export const QA_MAIN_TOKEN_IDS = [2, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+function qaTokenRow(id, { name, parent_id = 0, token_type = 0, sub_tokens } = {}) {
+  const row = {
+    id, user_id: 1, key: `qa-masked-${id}-xxxxxxxx`, token_type,
+    status: 1, name: name || `token-${id}`, expired_time: -1,
+    unlimited_quota: true, model_limits_enabled: false, model_limits: '',
+    department: '', parent_id, is_system: false,
+  };
+  if (sub_tokens) row.sub_tokens = sub_tokens;
+  return row;
+}
+
+function qaTokenRows() {
+  const rows = QA_MAIN_TOKEN_IDS.map(id => qaTokenRow(id, {
+    name: id === QA_JEV_TOKEN_ID ? 'routepilot-jev'
+      : id === QA_ROOT_TOKEN_ID ? 'routepilot-root' : `qa-main-${id}`,
+  }));
+  /* 备用主 KEY 池（101..112）：换绑端点做真实资格校验，这些行必须存在。 */
+  for (let id = 101; id <= 112; id += 1) rows.push(qaTokenRow(id, { name: `qa-spare-${id}` }));
+  /* 子 KEY 与孤儿子 KEY 挂在第一条主 KEY 下：目录会展开它们，但都不是主 KEY。 */
+  rows[0].sub_tokens = [
+    qaTokenRow(QA_SUB_TOKEN_ID, {
+      name: 'jev-child', parent_id: QA_JEV_TOKEN_ID, token_type: 4,
+    }),
+    qaTokenRow(QA_ORPHAN_TOKEN_ID, {
+      name: 'orphan-child', parent_id: 0, token_type: 4,
+    }),
+  ];
+  return rows;
+}
+
+/* 主 KEY 选择器应当列出的 id（顺序与目录一致）：QA 用例用它做精确断言。 */
+export function qaRootTokenIds() {
+  return [...QA_MAIN_TOKEN_IDS,
+    ...Array.from({ length: 12 }, (_, index) => 101 + index)];
+}
+
+/* QA token-factory 的 Key：形如 ``qa-jev-key-<id>``，只由 mock 生成。
+   页面/目录/图/事件都不应出现它（QA 用例逐处扫描）。 */
+export function QA_TOKEN_KEY(tokenId) {
+  return `qa-jev-key-${tokenId}`;
+}
+
+/* 每个令牌的 ``/v1/models``：画布目标模型（openai）+ SystemOne 模型 + auto。 */
+function qaModelsForToken(tokenId) {
+  /* mock 对任何正整数令牌都「存在且有权限」：画布用例会绑定任意测试主 KEY
+     （5、7、8、9、101…），启用守卫只要求该 KEY 具备 auto 与画布模型。 */
+  if (Number.isInteger(tokenId) && tokenId > 0) {
+    const data = [
+      { id: 'auto', object: 'model', supported_endpoint_types: ['openai'] },
+      { id: JEV_MODEL, object: 'model', supported_endpoint_types: ['systemone'] },
+      { id: 'd1-2b', object: 'model', supported_endpoint_types: ['systemone'] },
+    ];
+    /* 画布用例会自建 target 模型（fast / gpt-fast / qa-target-* …）：mock 把它们
+       都视为该主 KEY 可用，避免资格守卫把用例自己的模型判成 model_not_allowed。 */
+    const ids = new Set([
+      ...EXAMPLE.backends.models.map(model => model.id),
+      'fast', 'standard', 'strong', 'weak', 'gpt-fast', 'plain-model',
+      'qwen3.8-27b', 'deepseek-v3-r1',
+      ...Array.from({ length: 6 }, (_, index) =>
+        `qa-target-${String.fromCharCode(97 + index)}`),
+    ]);
+    for (const id of ids) {
+      data.push({ id, object: 'model', supported_endpoint_types: ['openai'] });
+    }
+    return data;
+  }
+  return [];
+}
+
+/* QA 托管 JEV 目录：与基线画布快照逐字段同源（base_url/model/timeout/
+   instructions/state_template + 窗口），因此 /admin/try 的 runtime_mismatch 为 0。 */
+function qaManagedServices() {
+  return [
+    {
+      id: 'default',
+      token_id: QA_JEV_TOKEN_ID,
+      base_url: mockBase,
+      model: EXAMPLE.jev.model,
+      timeout_seconds: EXAMPLE.jev.timeout_seconds,
+      state_template: EXAMPLE.jev.state_template,
+      input_tokens: EXAMPLE.jev_window.input_tokens,
+      context_tokens: EXAMPLE.jev_window.context_tokens,
+    },
+    {
+      id: SECONDARY_JEV_ID,
+      token_id: QA_SUB_TOKEN_ID,
+      base_url: mockBase,
+      model: JEV_MODEL,
+      timeout_seconds: 5,
+      state_template: EXAMPLE.jev.state_template,
+      input_tokens: 2048,
+      context_tokens: 8192,
+    },
+    /* 探针失败态样本：服务地址始终来自 Core 的 token-factory 配置，因此失败
+       由 mock 的「指定模型返回 502」注入（见 mockState.systemoneFailModels），
+       只服务页面试连用例，不参与任何基线画布运行时快照。 */
+    {
+      id: UNREACHABLE_JEV_ID,
+      token_id: QA_ROOT_TOKEN_ID,
+      base_url: mockBase,
+      model: 'd1-2b',
+      timeout_seconds: 1,
+      state_template: EXAMPLE.jev.state_template,
+      input_tokens: 1024,
+      context_tokens: 4096,
+    },
+  ];
+}
+
+function qaProviders() {
+  return [{ name: 'local', base_url: mockBase + '/v1', key_env: '', reasoning_format: 'openai' }];
 }
 
 async function startKernel(port) {
@@ -537,6 +784,11 @@ async function startKernel(port) {
     env: {
       ...process.env,
       ROUTER_CONFIG: kernelConfigPath(),
+      /* Core 与 Console 必须用**同一份** token-factory 管理配置：Core 在快照
+         构建时按目录 token_id 取 JEV Key，Console 做目录/模型校验。 */
+      ROUTER_TOKEN_FACTORY_BASE_URL: mockBase,
+      ROUTER_TOKEN_FACTORY_ADMIN_TOKEN: 'qa-admin-token',
+      ROUTER_TOKEN_FACTORY_ADMIN_USER_ID: '18',
       PYTHONUNBUFFERED: '1'
     },
     stdio: ['ignore', 'pipe', 'pipe']
@@ -584,24 +836,29 @@ async function stopKernel() {
 }
 
 async function startRouter(port) {
+  const env = {
+    ...process.env,
+    /* 双服务外围：图/托管 JEV 目录来自与内核同一份 core.json + jev-services.json；
+       开源 SQLite 执行目录（用户/会话 + providers/models/time_periods）隔离在临时目录，
+       仓库自带 router.db 绝不触碰。 */
+    ROUTER_CONFIG: kernelConfigPath(),
+    ROUTER_DB: path.join(tempDir, 'router.db'),
+    ROUTER_HOST: '127.0.0.1',
+    ROUTER_PORT: String(port),
+    /* 内核事件接收专用内部监听：不发布、不暴露给 QA 的公开 base。 */
+    ROUTER_INTERNAL_HOST: '127.0.0.1',
+    ROUTER_INTERNAL_PORT: String(internalPort),
+    /* 目录写经内核：指向同一次 QA 启动的内核子进程（Task 7 跨服务同步）。 */
+    ROUTER_CORE_URL: `http://127.0.0.1:${kernelPort}`,
+    /* 目录写经内核；token-factory 管理面指向 QA mock（与内核同一份配置）。 */
+    ROUTER_TOKEN_FACTORY_BASE_URL: mockBase,
+    ROUTER_TOKEN_FACTORY_ADMIN_TOKEN: 'qa-admin-token',
+    ROUTER_TOKEN_FACTORY_ADMIN_USER_ID: '18',
+    PYTHONUNBUFFERED: '1'
+};
   const child = spawn(pythonExecutable(), ['-m', 'router'], {
     cwd: ROOT,
-    env: {
-      ...process.env,
-      ROUTER_DB: path.join(tempDir, 'router.db'),
-      ROUTER_GRAPH_DIR: path.join(tempDir, 'routing-graph'),
-      ROUTER_HOST: '127.0.0.1',
-      ROUTER_PORT: String(port),
-      /* 内核事件接收专用内部监听：不发布、不暴露给 QA 的公开 base。 */
-      ROUTER_INTERNAL_HOST: '127.0.0.1',
-      ROUTER_INTERNAL_PORT: String(internalPort),
-      ROUTER_USER_AUTH: '0',
-      /* 目录写经内核：指向同一次 QA 启动的内核子进程（Task 7 跨服务同步）。 */
-      ROUTER_CORE_URL: `http://127.0.0.1:${kernelPort}`,
-      /* 不设置 ROUTER_JEV_URL/MODEL：多 JEV 目录只由 bootstrap 用
-         POST /admin/jev 显式创建（旧单配置 / 环境种子路径不再参与 QA）。 */
-      PYTHONUNBUFFERED: '1'
-},
+    env,
     stdio: ['ignore', 'pipe', 'pipe']
 });
   routerChild = child;
@@ -649,8 +906,9 @@ async function stopRouter() {
 });
 }
 
-/* 真实进程重启：沿用同一临时目录、端口、mock 与浏览器会话。
-   用例据此验证 SQLite 回退，而不是页面 reload 或内存命中。 */
+/* 真实进程重启：沿用同一临时目录、端口、mock 与浏览器会话。用例据此验证
+   重启后目录仍从 core.json 重新投影、内存态决策日志清空，而不是页面 reload
+   或内存命中。 */
 export async function restartRouter() {
   if (!routerPort || !routerBase) throw new Error('router is not ready');
   await stopRouter();
@@ -663,6 +921,8 @@ export async function restartRouter() {
 export async function api(method, apiPath, body) {
   if (!routerBase) throw new Error('router is not ready');
   const init = { method, headers: {} };
+  /* 登录必需的界面：除 /admin/login 外每个 /admin/* 都要求 Bearer 会话。 */
+  if (qaToken) init.headers['authorization'] = 'Bearer ' + qaToken;
   if (body !== undefined) {
     init.headers['content-type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -727,9 +987,12 @@ export function treeRuntimeFields(tree) {
    模板、窗口、时段全部保持示例文档原值。 */
 export let BASELINE_RUNTIME = null;
 
-/* 第二个目录服务：不写进基线画布快照，用来证明目录 GET 只读 SQLite、不是活动
-   画布投影（旧基座靠服务端物化把两者混在一起，无法区分）。 */
+/* 第二个目录服务：不写进基线画布快照，用来证明目录 GET 只读 core.json、不是
+   活动画布投影。 */
 export const SECONDARY_JEV_ID = 'jev-secondary';
+
+/* 第三个目录服务：连接测试失败态（不可达地址），只服务试连用例。 */
+export const UNREACHABLE_JEV_ID = 'jev-unreachable';
 
 function qaRuntimeFromExample() {
   const runtime = JSON.parse(JSON.stringify({
@@ -742,91 +1005,56 @@ function qaRuntimeFromExample() {
     provider.name === 'local'
       ? { ...provider, base_url: mockBase + '/v1' }
       : provider);
-  runtime.jev = { ...runtime.jev, base_url: mockBase };
+  /* v7 形状保留 key_env，但目录同步固定写空串：它不再是凭据来源。 */
+  runtime.jev = { ...runtime.jev, base_url: mockBase, key_env: '' };
+  /* 旧示例文档里的 instructions 已废弃；服务端保存时会丢弃，基线也照此对齐。 */
+  delete runtime.jev.instructions;
   return runtime;
 }
 
-/* 目录服务的非密钥 DTO 与画布快照同源：两边必须逐字段相等，否则 /admin/try 的
-   runtime_mismatch 提示会让基线的「零 warnings」失效。 */
-function jevServiceSeed(service, window) {
-  return {
-    id: service.id,
-    base_url: service.base_url,
-    model: service.model,
-    timeout_seconds: service.timeout_seconds,
-    instructions: service.instructions,
-    state_template: service.state_template,
-    input_tokens: window.input_tokens,
-    context_tokens: window.context_tokens
-};
-}
-
-async function seedJevCatalog(runtime) {
-  const existing = await api('GET', '/admin/jev');
-  const known = new Set((existing.services || []).map(service => service.id));
-  const seeded = jevServiceSeed(runtime.jev, runtime.jev_window);
-  if (known.has(seeded.id)) {
-    await api('PUT', '/admin/jev/' + encodeURIComponent(seeded.id), seeded);
-} else {
-    await api('POST', '/admin/jev', seeded);
-}
-  if (!known.has(SECONDARY_JEV_ID)) {
-    await api('POST', '/admin/jev', {
-      id: SECONDARY_JEV_ID,
-      base_url: mockBase,
-      model: JEV_MODEL,
-      timeout_seconds: 5,
-      instructions: runtime.jev.instructions,
-      state_template: runtime.jev.state_template,
-      input_tokens: 2048,
-      context_tokens: 8192
-});
-}
-}
-
 async function bootstrap() {
-  /* 运行快照必须在浏览器/页面用例之前确定：后续 ensureBaselineTree 用它恢复。 */
+  /* 运行快照必须在浏览器/页面用例之前确定：后续 ensureBaselineTree 用它恢复。
+     内核目录三段（providers / JEV 服务 / 时段）已在 writeKernelConfig 写进
+     core.json + jev-services.json。 */
   BASELINE_RUNTIME = qaRuntimeFromExample();
 
-  /* 1. local provider → mock（/v1/chat/completions 由 mock 承接）。 */
+  /* 开源 SQLite 执行目录（公开 /v1 与固定模型测试对话的解析来源）：在建树之前
+     指向 QA mock —— 此时内核里还没有图，provider/模型写入没有影响候选，
+     不需要影响确认。模型 profile 直接取 example.json 快照，与基线画布同源。 */
   await api('PUT', '/admin/providers/local', {
     base_url: mockBase + '/v1',
     key_env: '',
-    reasoning_format: 'openai'
-});
-
-  /* 2. 示例图引用的模型目录：profile 直接取 example.json 的快照，保证目录与
-        基线画布逐字段一致（/admin/try 的 runtime_mismatch 保持为 0）。 */
+    reasoning_format: 'openai',
+  });
   const existingModels = new Set(
     (await api('GET', '/admin/models')).models.map(model => model.id));
   for (const model of BASELINE_RUNTIME.backends.models) {
     const body = { upstream: model.upstream, provider: model.provider, profile: model.profile };
     if (existingModels.has(model.id)) {
       await api('PUT', '/admin/models/' + encodeURIComponent(model.id), body);
-} else {
+    } else {
       await api('POST', '/admin/models', { id: model.id, ...body });
-}
-}
-  /* 未声明推理档位的模型：用于目标检查器空态提示的回归覆盖；画布快照不引用它。 */
+    }
+  }
+  /* 未声明推理档位的模型：目标检查器空态提示的回归覆盖；画布快照不引用它。 */
   if (!existingModels.has('tierless-model')) {
     await api('POST', '/admin/models', {
       id: 'tierless-model',
       upstream: 'tierless-model',
       provider: 'local',
-      profile: { domains: [], tier: 'small' }
-});
-}
-
-  /* 3. peak / normal / offpeak 三个固定时段（与 graph_scenarios.json 一致）。 */
+      profile: { domains: [], tier: 'small' },
+    });
+  }
+  /* peak / normal / offpeak 三个固定时段（与 graph_scenarios.json 一致）。 */
   await api('PUT', '/admin/time-periods', { periods: FIXTURE.periods });
 
-  /* 4. 多 JEV 目录：default 与基线画布快照同源，另加一个未被画布引用的服务。 */
-  await seedJevCatalog(BASELINE_RUNTIME);
-
-  /* 5. 建图并启用：显式携带四个运行字段；服务端只保存、不再物化/补齐。 */
+  /* 建图并启用：显式携带四个运行字段；服务端只保存、不再物化/补齐。 */
   const created = await api('POST', '/admin/trees', {
     id: TREE_ID,
     name: BASELINE.name,
+    /* v7：启用图必须绑定一个主 KEY；QA 的 mock token-factory 里主 KEY #5 声明
+       了 auto 与画布全部目标模型，启用守卫因此可以通过。 */
+    root_token_id: QA_ROOT_TOKEN_ID,
     timezone: BASELINE.timezone,
     sticky: BASELINE.sticky,
     root: EXAMPLE_ROOT,
@@ -881,10 +1109,18 @@ function isLocalRequest(url) {
   if (!/^https?:/i.test(url)) return true;
   try {
     const origin = new URL(url).origin;
-    return origin === new URL(routerBase).origin || origin === new URL(mockBase).origin;
+    return origin === new URL(routerBase).origin || origin === new URL(mockBase).origin ||
+      localOrigins.has(origin);
 } catch {
     return false;
 }
+}
+
+/* 页面用例可能自建本地代理（例如 embed 用例把 /routepilot 前缀转发到真实 router）：
+   用例在发起请求前显式登记代理 origin，外部请求守卫只放行这些本地代理。 */
+const localOrigins = new Set();
+export function allowLocalOrigin(origin) {
+  localOrigins.add(new URL(origin).origin);
 }
 
 async function startBrowser() {
@@ -904,13 +1140,29 @@ async function startBrowser() {
     if (index >= 0) {
       expectedHttpStatusErrors.splice(index, 1);
       return;
-}
+    }
     pageErrors.push(text);
-});
+  });
   page.on('request', request => {
     const url = request.url();
     if (!isLocalRequest(url)) externalRequests.push(url);
-});
+  });
+}
+
+/* 浏览器会话种子：login.html 是唯一永不 bounce 的控制台页面，兼作同源 storage
+   上下文，把基座 qaToken 种进 api.js/login.js 使用的 sr_admin_token 键。
+   它的 boot 会在 token 种下之前探测 /admin/me（401 是预期行为）：先登记这条
+   console error 并等它被吞掉，再种 token —— 全局守卫不会看到这条 401，也不会
+   留下残留登记去掩盖后续用例的真实 401。 */
+async function seedBrowserSession() {
+  expectHttpStatusError({ url: /\/admin\/me$/, status: /401/ });
+  await page.goto(routerBase + '/console/login.html');
+  await page.waitForSelector('#loginForm:not([hidden])', { timeout: 15000 });
+  const deadline = Date.now() + 5000;
+  while (expectedHttpStatusErrors.length > 0 && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  await page.evaluate(value => localStorage.setItem('sr_admin_token', value), qaToken);
 }
 
 /* ── 基座自检用例（不属于任何页面模块；页面用例见 console_qa/*.mjs） ── */
@@ -919,8 +1171,14 @@ test('router service is ready on an isolated database', async () => {
   const response = await fetch(routerBase + '/healthz');
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { ok: true });
-  assert.equal(fs.existsSync(path.join(tempDir, 'router.db')), true);
-  assertRepoDbUnchanged();
+  /* 外围保留开源 SQLite（用户/会话 + 执行目录），但只写在 tempDir 的隔离库里；
+     图存储与目录配置仍只在内核（core.json + jev-services.json）。 */
+  assert.equal(fs.existsSync(path.join(tempDir, 'router.db')), true,
+    'the peripheral did not create its isolated router.db');
+  assert.equal(fs.existsSync(kernelConfigPath()), true);
+  const ready = await fetch(routerBase + '/readyz');
+  assert.equal(ready.status, 200);
+  assert.deepEqual(await ready.json(), { ready: true, database: 'ok' });
 });
 
 test('graph.js is served as a native ES module with a single module entry', async () => {
@@ -941,13 +1199,19 @@ test('graph.js is served as a native ES module with a single module entry', asyn
 });
 
 test('console pages each load through one native module entry', async () => {
-  const pages = ['index.html', 'jev.html', 'logs.html', 'models.html', 'users.html', 'login.html'];
+  const pages = ['index.html', 'decisions.html', 'jev.html', 'jev-detail.html',
+    'logs.html', 'routing.html', 'test.html', 'models.html', 'users.html'];
   const markers = {
-    /* 只有模块 boot 注入 Auto 状态后 #testStatus 才非空：证明 index.html 的模块真的跑过。 */
-    'index.html': '#testStatus:not(:empty)',
-    'jev.html': '#jevStatus',
-    'logs.html': '#countPill',
-    'models.html': '#modelTable tr',
+    /* 概览页模块 boot 后填充 KPI 卡；画布页以节点出现为就绪；测试对话页以
+       Auto 状态行非空为就绪；模型/用户页以表格行为就绪。 */
+    'index.html': '#ovKpis .ov-kpi',
+    'decisions.html': '#decisionsBody tr, #decisionsEmpty:not([hidden])',
+    'jev.html': '#jevRows tr, #jevEmpty:not([hidden])',
+    'jev-detail.html': '#jevForm',
+    'logs.html': '.lg-item, .lg-list-empty',
+    'routing.html': '#cvStage [data-node-id]',
+    'test.html': '#testStatus:not(:empty)',
+    'models.html': '#modelTable tr[data-mrow]',
     'users.html': '#usersTable tr, #denyCard:not([hidden])',
   };
   for (const name of pages) {
@@ -957,24 +1221,103 @@ test('console pages each load through one native module entry', async () => {
     assert.match(tags[0], /type="module"/, name + ' entry is not a native module');
     const before = pageErrors.length;
     await page.goto(routerBase + '/console/' + name);
-    if (name === 'login.html') {
-      /* 已登录（QA 关闭了用户鉴权）的访客直接回首页：模块必须真的跑起来。 */
-      await waitFor(() => location.pathname.endsWith('/index.html'));
-    } else {
-      await page.waitForSelector(markers[name], { timeout: 15000 });
-    }
+    await page.waitForSelector(markers[name], { timeout: 15000 });
     assert.equal(pageErrors.length, before, name + ' raised a page error: ' +
       pageErrors.slice(before).join(' | '));
   }
-  /* 语言开关不再依赖 inline onclick：模块绑定的按钮必须真的切换文案。 */
+  /* login.html 是登录入口：已登录的 QA 访客被 login.js 直接送回目标页，
+     模块必须真的跑起来（不停留在表单上）。 */
+  await page.goto(routerBase + '/console/login.html');
+  await waitFor(() => location.pathname.endsWith('/index.html'));
+  /* 语言开关不再依赖 inline onclick：模块绑定的按钮必须真的切换文案。
+     新壳的导航在左侧栏（.side a），不再是顶栏 .top nav a。 */
   await page.goto(routerBase + '/console/index.html');
-  await page.waitForSelector('#testStatus:not(:empty)');
+  await page.waitForSelector('#ovKpis .ov-kpi');
   await page.locator('.langtog button[data-lang="en"]').click();
   await waitFor(() => document.documentElement.lang === 'en');
-  const english = await page.evaluate(() => document.querySelector('.top nav a').textContent.trim());
-  assert.equal(english, 'Test', 'language toggle did not repaint the nav');
+  const english = await page.evaluate(async () => {
+    const { t } = await import('/console/i18n.js');
+    /* 侧栏项 = 图标 + 主标签(.si-label)；只比较主标签文案。 */
+    const label = document.querySelector('.side a .si-label')
+      || document.querySelector('.side a');
+    return {
+      nav: (label.textContent || '').trim(),
+      expected: t('nav.overview'),
+    };
+  });
+  assert.equal(english.nav, english.expected,
+    'language toggle did not repaint the sidebar nav');
   await page.locator('.langtog button[data-lang="zh"]').click();
   await waitFor(() => document.documentElement.lang === 'zh-CN');
+});
+
+test('console requires login: anonymous access bounces and the QA session signs in for real', async () => {
+  /* 9a 界面：只有 /admin/login 公开，其余 /admin/* 一律要求 Bearer 会话。
+     匿名 API 访问被 401 拒绝；匿名打开业务页弹回 login.html?next=…；残留的
+     失效 token 不是会话：401 → api.js 清 token → 带 expired=1 弹回（fail closed，
+     绝不在假身份下渲染页面数据）。最后完成一次真实 UI 登录：后续矩阵全部运行
+     在这个已认证会话里（用户芯片证明 /admin/me 身份探针真的应答了）。 */
+  const anonymous = await fetch(routerBase + '/admin/trees');
+  assert.equal(anonymous.status, 401,
+    'anonymous /admin/* must be rejected once the console requires login');
+  assert.equal(anonymous.headers.get('www-authenticate'), 'Bearer');
+  const anonymousBody = await anonymous.json();
+  assert.match(String(anonymousBody.detail), /unauthorized/);
+
+  /* 匿名阶段的 401 是故意制造的：每个发出的 /admin/ 请求都登记一条预期的
+     console error（监听器只吞掉完全匹配的一条），否则全局守卫会把它当成页面
+     缺陷。finally 里清空残留登记（登录成功后的请求不会留下 console error）。 */
+  const anonymousRequests = [];
+  const onRequest = request => {
+    const url = new URL(request.url());
+    if (!url.pathname.startsWith('/admin/')) return;
+    anonymousRequests.push(url.pathname);
+    expectHttpStatusError({
+      url: new RegExp(url.pathname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(\\?|$)'),
+      status: /401/,
+    });
+  };
+  page.on('request', onRequest);
+  try {
+    /* 清掉基座种下的会话：浏览器必须表现得像全新访客。 */
+    await page.evaluate(() => localStorage.removeItem('sr_admin_token'));
+    await page.goto(routerBase + '/console/index.html');
+    await page.waitForURL(url => new URL(url).pathname.endsWith('/console/login.html'),
+      { timeout: 15000 });
+    const bounced = new URL(page.url());
+    assert.equal(bounced.searchParams.get('next'), '/console/index.html',
+      'the login bounce must carry the original page as next');
+    await page.waitForSelector('#loginForm:not([hidden])', { timeout: 15000 });
+
+    /* 旧版 token 必须 fail closed：身份探针 401 → 清 token → expired=1 弹回。 */
+    await page.evaluate(() => localStorage.setItem('sr_admin_token', 'qa-legacy-token'));
+    await page.goto(routerBase + '/console/index.html');
+    await page.waitForURL(url => new URL(url).searchParams.get('expired') === '1',
+      { timeout: 15000 });
+    assert.equal(await page.evaluate(() => localStorage.getItem('sr_admin_token')), null,
+      'the invalid legacy token must be cleared by the 401 handler');
+
+    /* 真实 UI 登录：表单提交 → 回到默认页；用户芯片在 /admin/me 应答后出现。 */
+    await page.waitForSelector('#loginForm:not([hidden])', { timeout: 15000 });
+    await page.locator('#loginEmail').fill(QA_ADMIN_EMAIL);
+    await page.locator('#loginPassword').fill(QA_ADMIN_PASSWORD);
+    await page.locator('#loginSubmit').click();
+    await page.waitForURL(url => new URL(url).pathname.endsWith('/console/index.html'),
+      { timeout: 15000 });
+    await page.waitForSelector('#ovKpis .ov-kpi', { timeout: 15000 });
+    await page.waitForSelector('#userBox:not([hidden])', { timeout: 15000 });
+    assert.equal(await page.locator('#userEmail').innerText(), QA_ADMIN_EMAIL,
+      'the user chip must show the signed-in admin email');
+    const stored = await page.evaluate(() => localStorage.getItem('sr_admin_token'));
+    assert.ok(stored && stored.length > 0, 'the UI login must store the session token');
+    /* 匿名阶段确实发出过受保护的管理请求（身份探针/概览），而不是「什么都没发生」。 */
+    assert.ok(anonymousRequests.includes('/admin/me'),
+      'the anonymous overview must probe the identity endpoint: ' +
+      JSON.stringify(anonymousRequests));
+  } finally {
+    page.off('request', onRequest);
+    resetExpectedHttpStatusErrors();
+  }
 });
 
 test('login language toggle is module-bound and really switches', async () => {
@@ -983,15 +1326,11 @@ test('login language toggle is module-bound and really switches', async () => {
   assert.doesNotMatch(html, /onclick\s*=\s*["'][^"']*\bsetLang\b/i,
     'login.html still calls setLang from an inline handler');
 
-  /* QA 会话已登录（ROUTER_USER_AUTH=0），login.js 会直接回首页；
-     只把 /admin/me 变成 401，才能留在登录页验证按钮绑定。 */
-  const meMatcher = '**/admin/me';
+  /* 已登录访客会被 login.js 直接送回目标页；清掉令牌才能停在登录页验证
+     语言按钮绑定（9a 界面不再需要把 /admin/me 伪造成 401：无令牌即表单）。 */
+  await page.evaluate(() => localStorage.removeItem('sr_admin_token'));
+  /* 登录页 boot 的 /admin/me 探针在无令牌时 401：登记这条预期 console error。 */
   expectHttpStatusError({ url: /\/admin\/me$/, status: /401/ });
-  await page.route(meMatcher, route => route.fulfill({
-    status: 401,
-    contentType: 'application/json',
-    body: JSON.stringify({ detail: 'unauthorized' })
-  }));
   const before = pageErrors.length;
   try {
     await page.goto(routerBase + '/console/login.html');
@@ -1015,11 +1354,38 @@ test('login language toggle is module-bound and really switches', async () => {
     await page.locator('.langtog button[data-lang="zh"]').click();
     await page.waitForFunction(() => document.documentElement.lang === 'zh-CN');
   } finally {
-    await page.unroute(meMatcher);
     resetExpectedHttpStatusErrors();
+    /* 给后续矩阵恢复 QA 会话（与 seedBrowserSession 同一个 token）。 */
+    await page.evaluate(value => localStorage.setItem('sr_admin_token', value), qaToken);
   }
   assert.equal(pageErrors.length, before, 'login language toggle raised a page error: ' +
     pageErrors.slice(before).join(' | '));
+});
+
+test('open-source account pages exist and are reachable after login', async () => {
+  /* 9a 重新加回开源界面：登录/用户/模型页与固定模型测试对话（test.html）都
+     已恢复服务——catch-all 不得把它们 404 掉；登录后的访客可以到达每一页。 */
+  for (const name of ['login.html', 'users.html', 'login.js', 'users.js',
+                      'test.html', 'test.js', 'models.html', 'models.js']) {
+    const response = await fetch(routerBase + '/console/' + name);
+    assert.equal(response.status, 200,
+      '/console/' + name + ' must be served again in the open-source console');
+  }
+  await page.goto(routerBase + '/console/users.html');
+  await page.waitForSelector('#usersTable tr, #denyCard:not([hidden])', { timeout: 15000 });
+  assert.ok(await page.locator('#usersTable tr').count() > 0,
+    'the admin QA session must see at least the seeded admin user');
+  await page.goto(routerBase + '/console/models.html');
+  await page.waitForSelector('#modelTable tr[data-mrow]', { timeout: 15000 });
+  await page.goto(routerBase + '/console/test.html');
+  await page.waitForFunction(() =>
+    (document.getElementById('testStatus') || {}).textContent
+      && document.getElementById('testStatus').textContent.includes('智能路由'),
+    null, { timeout: 15000 });
+  /* 已登录访客不再看到登录表单：login.js 直接送回目标页。 */
+  await page.goto(routerBase + '/console/login.html');
+  await page.waitForURL(url => new URL(url).pathname.endsWith('/console/index.html'),
+    { timeout: 15000 });
 });
 
 test('mock /v1/systemone answers use the frozen M0 wire shapes', async () => {
@@ -1123,13 +1489,31 @@ test('mock upstream returns an OpenAI-format completion', async () => {
 
 /* bootstrap 自检紧跟 bootstrap()：目录/时段/决策服务/初始图一旦被后面的用例
    改动，这条用例就该在基座阶段立刻失败，而不是在 100 多条页面用例之后才报。 */
-test('bootstrap registers the multi-JEV catalog, periods and the self-contained power graph', async () => {
+test('bootstrap serves the kernel catalog, the seeded SQLite execution catalog and the power graph', async () => {
+  /* 开源执行目录（SQLite）随 9a 界面回归：/v1 与固定模型测试对话从这里解析
+     provider/模型；bootstrap 已把它指向 QA mock，示例图模型 + tierless-model 在列。 */
   const models = await api('GET', '/admin/models');
-  const modelIds = models.models.map(model => model.id).sort();
-  for (const required of ['deepseek-v3', 'qwen3-8b', 'qwen3-32b', 'qwen3.8-flash-sft']) {
-    assert.ok(modelIds.includes(required), 'missing model ' + required);
-}
-  assert.ok(models.models.every(model => model.provider === 'local'));
+  const modelIds = models.models.map(model => model.id);
+  for (const model of BASELINE_RUNTIME.backends.models) {
+    const row = models.models.find(item => item.id === model.id);
+    assert.ok(row, 'the SQLite execution catalog lost the baseline model ' + model.id);
+    assert.equal(row.provider, 'local',
+      'the baseline model ' + model.id + ' must resolve through the local provider');
+  }
+  assert.ok(modelIds.includes('tierless-model'),
+    'the tierless regression model is missing from the execution catalog');
+  /* 渠道实时模型发现随开源模型页回归：POST /admin/fetch-models 代理 provider
+     的 /v1/models（QA 里是 mock，返回模型 id 列表）。 */
+  const discovered = await api('POST', '/admin/fetch-models', { provider: 'local' });
+  assert.ok(Array.isArray(discovered.models),
+    'POST /admin/fetch-models did not return a model list');
+
+  /* 执行目录 provider 指向 QA mock；无存储 Key、无 env Key → key_present false。 */
+  const providers = await api('GET', '/admin/providers');
+  assert.deepEqual(providers.providers,
+    [{ name: 'local', base_url: mockBase + '/v1', key_env: '', reasoning_format: 'openai',
+       key_present: false, key_source: 'none' }],
+    'GET /admin/providers must project the seeded SQLite execution catalog');
 
   const periods = await api('GET', '/admin/time-periods');
   assert.deepEqual(periods.periods.map(period => period.name), ['peak', 'normal', 'offpeak']);
@@ -1137,34 +1521,51 @@ test('bootstrap registers the multi-JEV catalog, periods and the self-contained 
     ['08:00', '11:00'], ['11:00', '18:00'], ['18:00', '08:00']
   ]);
 
-  /* 多 JEV 目录：集合端点返回 services 列表（旧单配置 config 形态已删除）。 */
+  /* 托管 JEV 目录：Core 的 jev-services.json，经 /admin/jev 显式代理。 */
   const jevCatalog = await api('GET', '/admin/jev');
   assert.equal(jevCatalog.config, undefined, 'legacy single-config GET /admin/jev shape returned');
+  assert.match(jevCatalog.revision, /^[0-9a-f]{64}$/,
+    'GET /admin/jev does not return the catalog revision');
   const services = jevCatalog.services || [];
-  assert.deepEqual(services.map(service => service.id).sort(), ['default', SECONDARY_JEV_ID]);
+  assert.deepEqual(services.map(service => service.id).sort(),
+    ['default', SECONDARY_JEV_ID, UNREACHABLE_JEV_ID]);
   const defaultService = services.find(service => service.id === 'default');
   assert.ok(defaultService, 'seeded default JEV service missing');
-  /* 目录服务与基线画布快照同源（逐字段），/admin/try 的 runtime_mismatch 才能为 0。 */
-  for (const [field, value] of Object.entries(BASELINE_RUNTIME.jev)) {
-    assert.deepEqual(defaultService[field], value, 'catalog service ' + field + ' drifted from the canvas snapshot');
-}
+  /* 目录服务与基线画布快照同源（v7 快照的五个非窗口字段 + 窗口），
+     /admin/try 的 runtime_mismatch 才能为 0。 */
+  for (const field of ['base_url', 'model', 'timeout_seconds',
+    'state_template']) {
+    assert.deepEqual(defaultService[field], BASELINE_RUNTIME.jev[field],
+      'catalog service ' + field + ' drifted from the canvas snapshot');
+  }
   assert.deepEqual(
     { input_tokens: defaultService.input_tokens, context_tokens: defaultService.context_tokens },
     BASELINE_RUNTIME.jev_window);
-  /* v7 起 JEV 目录没有密钥通道：api_key/key_source/key_present 全部从响应消失，
-     密钥只由内核从 ROUTER_JEV_API_KEY 环境变量读取。 */
-  for (const removed of ['api_key', 'key_source', 'key_present']) {
+  /* 目录专有字段：token_id 存在，密钥材料永不存在。 */
+  assert.equal(defaultService.token_id, QA_JEV_TOKEN_ID,
+    'the catalog lost the selected token-factory key id');
+  for (const removed of ['key_env', 'api_key', 'key_source', 'key_present']) {
     assert.equal(removed in defaultService, false,
       'GET /admin/jev still exposes removed field ' + removed);
-    assert.equal(JSON.stringify(jevCatalog).includes(removed), false,
-      'GET /admin/jev still serializes removed field ' + removed);
   }
-  assert.equal(defaultService.key_env, 'ROUTER_JEV_API_KEY',
-    'the catalog no longer pins key_env to the kernel environment variable');
-  /* 目录 GET 只读 SQLite：未被任何启用图引用的服务同样出现，证明它不是画布投影。 */
+  for (const secret of ['qa-admin-token', QA_TOKEN_KEY(QA_JEV_TOKEN_ID),
+    QA_TOKEN_KEY(QA_SUB_TOKEN_ID)]) {
+    assert.equal(JSON.stringify(jevCatalog).includes(secret), false,
+      'GET /admin/jev leaked a secret: ' + secret);
+  }
+  /* 目录来自托管文件而不是画布投影：未被任何启用图引用的服务同样出现。 */
   const referenced = new Set([BASELINE_RUNTIME.jev.id]);
   assert.ok(services.some(service => !referenced.has(service.id)),
     'catalog GET looks like a projection of an enabled graph canvas');
+  /* core.json 里不再有 jev 段；JEV 目录只存在于 jev-services.json。 */
+  const coreConfig = JSON.parse(fs.readFileSync(kernelConfigPath(), 'utf8'));
+  assert.equal('jev' in coreConfig, false, 'core.json still carries a jev section');
+  const managed = JSON.parse(fs.readFileSync(managedCatalogPath(), 'utf8'));
+  assert.equal(managed.kind, 'routepilot-jev-services');
+  assert.deepEqual(managed.services.map(service => service.id).sort(),
+    ['default', SECONDARY_JEV_ID, UNREACHABLE_JEV_ID]);
+  assert.ok(managed.services.every(service => Number.isInteger(service.token_id)),
+    'the managed catalog lost a token_id');
 
   const trees = await api('GET', '/admin/trees');
   const tree = trees.trees.find(item => item.id === TREE_ID);
@@ -1195,13 +1596,13 @@ test('bootstrap registers the multi-JEV catalog, periods and the self-contained 
   assert.equal(BASELINE_RUNTIME.jev.id, 'default');
   assert.equal(BASELINE_RUNTIME.jev.base_url, mockBase);
 
-  /* 落盘文档也必须是严格 v4 自包含形态（kind/version + 部门/生命周期 + 四字段）。 */
+  /* 落盘文档也必须是严格 v7 自包含形态（kind/version + 主 KEY 绑定/生命周期 + 四字段）。 */
   const documentPath = path.join(tempDir, 'routing-graph', 'graphs', TREE_ID + '.json');
   const document = JSON.parse(fs.readFileSync(documentPath, 'utf8'));
   assert.equal(document.kind, 'sr-routing-graph');
-  assert.equal(document.version, 4);
-  assert.deepEqual(document.departments, []);
-  /* 基线组在 bootstrap 里已启用：文件生命周期必须与 v4 文档字段一致（没有 current 指针）。 */
+  assert.equal(document.version, 7);
+  assert.equal(document.root_token_id, 5);
+  /* 基线组在 bootstrap 里已启用：文件生命周期必须与 v7 文档字段一致（没有 current 指针）。 */
   assert.equal(document.enabled, true);
   assert.equal(document.default, true);
   for (const field of RUNTIME_FIELDS) {
@@ -1212,7 +1613,14 @@ test('bootstrap registers the multi-JEV catalog, periods and the self-contained 
 
 
 test('admin try routes the sample graph through the live decision mock', async () => {
-  const result = await api('POST', '/admin/try', { tree_id: TREE_ID, text: S1_TEXT, now: S1_NOW });
+  /* 严格 try DTO：request_facts 是必需成员（缺省 → 422 request_facts_required），
+     成功响应回显归一化后的完整事实向量。 */
+  const requestFacts = { has_tool_history: false };
+  const result = await api('POST', '/admin/try', {
+    tree_id: TREE_ID, text: S1_TEXT, now: S1_NOW, request_facts: requestFacts,
+  });
+  assert.deepEqual(result.request_facts, requestFacts,
+    'the live try response did not echo the complete request facts');
   assert.equal(result.outcome.type, 'hit');
   assert.equal(result.outcome.target_id, 'power-target');
   assert.equal(result.outcome.model, 'qwen3.8-flash-sft');
@@ -1387,7 +1795,7 @@ export async function dragLibraryItem(kind, target) {
 }
 
 
-/* ── Task 11 · 检查器 / 条件双入口 / 级联删除 ─────────────────────── */
+/* ── Task 11 · 检查器 / 连线条件编辑 / 级联删除 ───────────────────── */
 
 export async function waitCondPop(edgeId) {
   await page.waitForFunction(id => {
@@ -1396,11 +1804,51 @@ export async function waitCondPop(edgeId) {
 }, edgeId, { timeout: 4000 });
 }
 
+/* 条件浮层组件回归专用：先进入真实连线选中上下文，再直接调用组件 open。
+   这不是用户入口；用户入口由连线检查器、新建数值连线和问题定位用例覆盖。 */
+export async function openEdgeConditionPop(edgeId) {
+  await clickEdge(edgeId);
+  await waitInspectorBranch('edge', edgeId);
+  const opened = await page.evaluate(async id => {
+    const RTCondPop = await import('/console/routing/condpop.js');
+    return RTCondPop.open(id);
+  }, edgeId);
+  if (!opened) throw new Error('openEdgeConditionPop(' + edgeId + ') returned false');
+  await waitCondPop(edgeId);
+}
+
 export async function waitInspectorBranch(branch, id) {
-  await page.waitForFunction(([kind, value]) => {
-    const root = document.querySelector('#cvInspectorBody [data-ins-branch]');
-    return root && root.dataset.insBranch === kind && (!value || root.dataset.insId === value);
-}, [branch, id], { timeout: 4000 });
+  /* 检查器有未提交输入时，切换选中会先弹「放弃修改？」确认；旧用例编辑后直接
+     换节点，这里在等待分支切换期间确认放弃（只在该守卫真的挡住切换时动作）。 */
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline) {
+    const matched = await page.evaluate(([kind, value]) => {
+      const root = document.querySelector('#cvInspectorBody [data-ins-branch]');
+      return !!(root && root.dataset.insBranch === kind && (!value || root.dataset.insId === value));
+    }, [branch, id]);
+    if (matched) return;
+    const discard = page.locator('#cvConfirmModal:not([hidden]) [data-act="confirm-discard"]');
+    if (await discard.count() && await discard.isVisible()) await discard.click();
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  throw new Error('waitInspectorBranch(' + branch + ', ' + id + ') timed out');
+}
+
+/* 检查器页签：默认停在「连接」；旧用例需要编辑内容/运行时时先切页签。 */
+export async function showInspectorTab(key) {
+  const tab = page.locator(`#cvInspectorBody [data-ins-tab="${key}"]`);
+  if (!(await tab.count())) return;
+  if (await tab.first().getAttribute('aria-selected') === 'true') return;
+  await tab.first().click();
+}
+
+/* 选项编辑区默认折叠：只有展开后才能编辑 key/label/capability；已展开时不要点回去。 */
+export async function expandOptionRow(key) {
+  const row = page.locator(`#cvInspectorBody [data-opt-row="${key}"]`);
+  const body = row.locator('.rtc-opt-body');
+  if (await body.getAttribute('hidden') !== null) {
+    await row.locator('[data-opt-toggle]').click();
+  }
 }
 
 export async function waitEdgeCondition(edgeId, check) {
@@ -1471,6 +1919,8 @@ export async function ensureBaselineTree() {
   const payload = {
     id: TREE_ID,
     name: BASELINE.name,
+    /* v6：基线图固定绑定主 KEY 5（其他用例用 1..4/6..，互不冲突）。 */
+    root_token_id: 5,
     timezone: BASELINE.timezone,
     sticky: BASELINE.sticky,
     root: EXAMPLE_ROOT,
@@ -1481,6 +1931,17 @@ export async function ensureBaselineTree() {
      不恢复就会让后续 tryrun/auto 打到错误端点而不是 QA mock。 */
   const runtime = BASELINE_RUNTIME || treeRuntimeFields(await serverTree(TREE_ID));
   if (runtime) Object.assign(payload, treeRuntimeFields(runtime));
+  /* 先给其它启用图换掉与基线相同的主 KEY：否则下面 PUT 基线绑定会 422
+     root_token_conflict（副本常继承同一主 KEY，且可能被前序用例留在启用态）。 */
+  const listed = (await api('GET', '/admin/trees')).trees;
+  let spare = 101;
+  for (const tree of listed) {
+    if (tree.id === TREE_ID || !tree.enabled) continue;
+    if (tree.root_token_id === 5) {
+      await bindTreeRoot(tree.id, spare);
+      spare += 1;
+    }
+  }
   await putTree(TREE_ID, payload);
   /* 多图生命周期（Task 8）：基线组必须回到「唯一启用图 + 默认图」。
      两个端点都是幂等 no-op，顺序也合法：先 enable（第一张启用图自动默认，
@@ -1496,8 +1957,36 @@ export async function ensureBaselineTree() {
   return (await api('GET', '/admin/trees/' + TREE_ID)).tree;
 }
 
+/* v6：副本会继承源图的主 KEY 绑定，两张图同时启用前必须换成不同主 KEY。
+   这里直接走服务端 /root-token（与 UI 选择器同一端点），QA 只关心最终绑定事实。 */
+export async function bindTreeRoot(id, rootTokenId) {
+  const current = await serverTree(id);
+  await api('PUT', '/admin/trees/' + encodeURIComponent(id) + '/root-token', {
+    root_token_id: rootTokenId,
+    base_document_sha256: current.document_sha256
+});
+}
+
 export async function serverTree(id) {
   return (await api('GET', '/admin/trees/' + encodeURIComponent(id))).tree;
+}
+
+/* v7 复制契约（router/control/graphs.py _copy_as_draft）：POST /admin/trees/{id}/copy
+   产出「待配置草稿」——停用、root_token_id=0、target 与 backends 模型全部为空。
+   启用走启用级校验（target_models_required 是硬 422），所以用例要在启用副本之前
+   把基线画布 + 运行快照写回草稿。主 KEY 绑定仍由调用方（bindTreeRoot / PUT
+   /root-token）决定；本助手幂等：已配置的图会被同一份快照再覆盖一次。 */
+export async function configureCopiedTreeAsBaseline(id) {
+  const current = await serverTree(id);
+  await putTree(id, {
+    name: current.name,
+    root_token_id: current.root_token_id,
+    timezone: current.timezone,
+    sticky: current.sticky,
+    root: EXAMPLE_ROOT,
+    canvas: EXAMPLE.canvas,
+    ...treeRuntimeFields(BASELINE_RUNTIME),
+  });
 }
 
 export async function draftStatus() {
@@ -1581,7 +2070,7 @@ export async function exportViaUi() {
 
 export async function setImportPayload(payload, name) {
   await page.locator('#cvImportFile').setInputFiles({
-    name: name || 'graph.sr-routing-graph-v4.json',
+    name: name || 'graph.sr-routing-graph-v7.json',
     mimeType: 'application/json',
     buffer: Buffer.from(typeof payload === 'string' ? payload : JSON.stringify(payload))
 });
@@ -1803,8 +2292,6 @@ async function teardown() {
         await fsp.rm(tempDir, { recursive: true, force: true });
         tempDir = '';
 }
-      /* runChecks 已断言一次；teardown 再验一次，覆盖中途抛错的路径。 */
-      assertRepoDbUnchanged();
 })();
 }
   return teardownPromise;
@@ -1833,7 +2320,10 @@ export async function runRegisteredCases() {
   started = true;
   installSignalHandlers();
   try {
+    /* 仓库 router.db 指纹必须在任何服务启动之前捕获（外围只允许写 tempDir）。 */
     repoDbFingerprint = repoDbSignature();
+    /* JEV 凭据不再来自进程环境变量：它们由 Core 按目录 token_id 向 QA mock
+       的 token-factory 取回（见 startMock 的 /api/v1/api-gateway/token*）。 */
     mockServer = await startMock();
     tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'rt-console-qa-'));
     kernelPort = await freePort();
@@ -1846,12 +2336,15 @@ export async function runRegisteredCases() {
     routerBase = `http://127.0.0.1:${routerPort}`;
     await startKernel(kernelPort);
     await startRouter(routerPort);
+    /* 登录必需的界面：bootstrap 之前先登录一次，qaToken 供全部 api() 调用使用。 */
+    qaToken = await qaLogin();
     await bootstrap();
     await startBrowser();
+    await seedBrowserSession();
     await runChecks();
-} finally {
+  } finally {
     await teardown();
-}
+  }
 }
 
 export async function runIfMain(metaUrl) {
@@ -1881,9 +2374,12 @@ async function main() {
   await import('./console_qa/inspector.mjs');
   await import('./console_qa/tryrun.mjs');
   await import('./console_qa/logs.mjs');
+  await import('./console_qa/jev.mjs');
   await import('./console_qa/models.mjs');
   await import('./console_qa/testchat.mjs');
-  await import('./console_qa/jev.mjs');
+  await import('./console_qa/overview.mjs');
+  await import('./console_qa/decisions.mjs');
+  await import('./console_qa/embed.mjs');
   console.log(`[console-qa] registered cases: ${checks.length}`);
   await runRegisteredCases();
 }

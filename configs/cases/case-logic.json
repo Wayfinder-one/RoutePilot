@@ -1,7 +1,11 @@
 {
   "kind": "sr-routing-graph",
-  "version": 4,
+  "version": 7,
   "name": "案例四 · 请求条件与逻辑门",
+  "description": "",
+  "root_token_id": 204,
+  "enabled": false,
+  "default": false,
   "timezone": "Asia/Shanghai",
   "sticky": {
     "enabled": false,
@@ -20,62 +24,62 @@
         "id": "c-keyword",
         "type": "condition",
         "source": "text",
-        "title": "关键词 · 告警/抢修/故障/紧急",
         "contains_any": [
           "告警",
           "抢修",
           "故障",
           "紧急"
-        ]
+        ],
+        "title": "关键词 · 告警/抢修/故障/紧急"
       },
       {
         "id": "c-fault",
         "type": "condition",
         "source": "text",
-        "title": "关键词 · 故障/抢修",
         "contains_any": [
           "故障",
           "抢修"
-        ]
+        ],
+        "title": "关键词 · 故障/抢修"
       },
       {
         "id": "c-day",
         "type": "condition",
         "source": "periods",
-        "title": "时段 · 白天",
         "periods": [
           "白天"
-        ]
+        ],
+        "title": "时段 · 白天"
       },
       {
         "id": "c-night",
         "type": "condition",
         "source": "periods",
-        "title": "时段 · 夜间",
         "periods": [
           "夜间"
-        ]
+        ],
+        "title": "时段 · 夜间"
       },
       {
         "id": "q-urgent",
         "type": "question",
         "question_type": "noul",
-        "title": "是否紧急",
-        "instructions": "这条用户请求描述的告警或故障是否紧急，是否需要立即处置？"
+        "instructions": "这条用户请求描述的告警或故障是否紧急，是否需要立即处置？",
+        "title": "是否紧急"
       },
       {
         "id": "q-severity",
         "type": "question",
         "question_type": "score",
-        "title": "严重度",
         "instructions": "请评估这条用户请求所描述问题的严重程度：1 分表示轻微咨询，10 分表示重大事故。",
         "criteria": [
-          1,
-          3,
-          6,
-          8,
-          10
-        ]
+          1.0,
+          3.0,
+          6.0,
+          8.0,
+          10.0
+        ],
+        "title": "严重度"
       },
       {
         "id": "g-and-urgent",
@@ -104,62 +108,62 @@
       {
         "id": "t-emergency",
         "type": "target",
-        "title": "紧急处置（industry-energy）",
-        "priority": 5,
         "models": [
           {
             "model": "industry-energy",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 5,
+        "title": "紧急处置（industry-energy）"
       },
       {
         "id": "t-oncall",
         "type": "target",
-        "title": "值班响应（ha-general）",
-        "priority": 4,
         "models": [
           {
             "model": "ha-general",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 4,
+        "title": "值班响应（ha-general）"
       },
       {
         "id": "t-review",
         "type": "target",
-        "title": "排期复审（ha-general）",
-        "priority": 3,
         "models": [
           {
             "model": "ha-general",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 3,
+        "title": "排期复审（ha-general）"
       },
       {
         "id": "t-normal",
         "type": "target",
-        "title": "常规处理（ha-general）",
-        "priority": 2,
         "models": [
           {
             "model": "ha-general",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 2,
+        "title": "常规处理（ha-general）"
       },
       {
         "id": "t-fallback",
         "type": "target",
-        "title": "异常兜底（ha-general）",
-        "priority": 1,
         "models": [
           {
             "model": "ha-general",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 1,
+        "title": "异常兜底（ha-general）"
       }
     ],
     "edges": [
@@ -257,7 +261,7 @@
         "target_port": "in_2",
         "condition": {
           "op": "gte",
-          "value": 8
+          "value": 8.0
         }
       },
       {
@@ -276,7 +280,7 @@
         "target_port": "in_1",
         "condition": {
           "op": "gt",
-          "value": 4
+          "value": 4.0
         }
       },
       {
@@ -287,7 +291,7 @@
         "target_port": "in_2",
         "condition": {
           "op": "lt",
-          "value": 8
+          "value": 8.0
         }
       },
       {
@@ -297,85 +301,42 @@
         "target": "t-review",
         "target_port": "in_1",
         "condition": null
+      },
+      {
+        "id": "e-auto-start-c-keyword",
+        "source": "start",
+        "source_port": "out",
+        "target": "c-keyword",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-auto-start-c-fault",
+        "source": "start",
+        "source_port": "out",
+        "target": "c-fault",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-auto-start-c-day",
+        "source": "start",
+        "source_port": "out",
+        "target": "c-day",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-auto-start-c-night",
+        "source": "start",
+        "source_port": "out",
+        "target": "c-night",
+        "target_port": "in_1",
+        "condition": null
       }
     ],
     "error_fallback": "t-fallback"
   },
-  "backends": {
-    "providers": [
-      {
-        "name": "demo-tap",
-        "base_url": "http://127.0.0.1:9300/v1",
-        "key_env": "",
-        "reasoning_format": "openai"
-      }
-    ],
-    "models": [
-      {
-        "id": "industry-energy",
-        "upstream": "industry-energy",
-        "provider": "demo-tap",
-        "profile": {
-          "domains": [
-            "energy"
-          ],
-          "tier": "large",
-          "capability": "电力能源行业模型：电网调度、抢修与设备缺陷、安规两票、电价计量"
-        }
-      },
-      {
-        "id": "ha-general",
-        "upstream": "general-backend",
-        "provider": "demo-tap",
-        "profile": {
-          "domains": [],
-          "tier": "large",
-          "capability": "通用兜底后端：正常返回 200，用于熔断转移与 otherwise 兜底场景"
-        }
-      }
-    ]
-  },
-  "jev": {
-    "id": "demo-jev",
-    "base_url": "http://127.0.0.1:30104",
-    "model": "d1-2B",
-    "key_env": "",
-    "timeout_seconds": 10.0,
-    "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
-    "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
-  },
-  "jev_window": {
-    "input_tokens": 2048,
-    "context_tokens": 4096
-  },
-  "time_periods": [
-    {
-      "name": "白天",
-      "days": [
-        0,
-        1,
-        2,
-        3,
-        4
-      ],
-      "start": "09:00",
-      "end": "18:00"
-    },
-    {
-      "name": "夜间",
-      "days": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6
-      ],
-      "start": "18:00",
-      "end": "09:00"
-    }
-  ],
   "canvas": {
     "start": {
       "x": 40.0,
@@ -442,7 +403,78 @@
       "y": 720.0
     }
   },
-  "departments": [],
-  "enabled": false,
-  "default": false
+  "backends": {
+    "providers": [
+      {
+        "name": "demo-tap",
+        "base_url": "http://127.0.0.1:9300/v1",
+        "key_env": "",
+        "reasoning_format": "openai"
+      }
+    ],
+    "models": [
+      {
+        "id": "industry-energy",
+        "upstream": "industry-energy",
+        "provider": "demo-tap",
+        "profile": {
+          "domains": [
+            "energy"
+          ],
+          "tier": "large",
+          "capability": "电力能源行业模型：电网调度、抢修与设备缺陷、安规两票、电价计量"
+        }
+      },
+      {
+        "id": "ha-general",
+        "upstream": "general-backend",
+        "provider": "demo-tap",
+        "profile": {
+          "domains": [],
+          "tier": "large",
+          "capability": "通用兜底后端：正常返回 200，用于熔断转移与 otherwise 兜底场景"
+        }
+      }
+    ]
+  },
+  "jev": {
+    "id": "demo-jev",
+    "base_url": "http://127.0.0.1:30104",
+    "model": "d1-2B",
+    "key_env": "",
+    "timeout_seconds": 10.0,
+    "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
+  },
+  "jev_window": {
+    "input_tokens": 2048,
+    "context_tokens": 4096
+  },
+  "time_periods": [
+    {
+      "name": "白天",
+      "days": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "start": "09:00",
+      "end": "18:00"
+    },
+    {
+      "name": "夜间",
+      "days": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "start": "18:00",
+      "end": "09:00"
+    }
+  ]
 }

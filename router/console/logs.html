@@ -3,41 +3,81 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RoutePilot · 计算日志</title>
+<title>RoutePilot · 路由决策日志</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="shared.css">
 </head>
 <body data-page="logs">
 <div class="pagehead">
-  <div>
-    <div class="crumb" data-i18n="nav.logs"></div>
-    <h1><span data-i18n="nav.logs"></span><span class="sub" data-i18n="logs.sub"></span></h1>
+  <div class="ph-title">
+    <div class="crumb" data-i18n="shell.brand"></div>
+    <h1><span data-i18n="logs.title"></span><span class="sub" data-i18n="logs.headSub"></span></h1>
   </div>
   <div class="headmeta">
-    <div class="lg-kpis" id="kpis" aria-live="polite"></div>
-    <button class="btn sm" id="refresh" data-i18n="logs.refresh"></button>
+    <button class="btn sm" id="refresh" type="button" data-i18n="logs.refresh"></button>
+    <button class="btn pri" id="exportLogs" type="button"
+            data-i18n="logs.exportLogs" data-i18n-title="logs.exportTitle"></button>
   </div>
 </div>
-<main class="page lg-page">
-  <div class="lg-toolbar">
-    <div class="lg-seg" id="filter" role="group" data-i18n-aria="logs.filterLabel">
-      <button type="button" data-filter="all" data-i18n="logs.filter.all"></button>
-      <button type="button" data-filter="jev" data-i18n="logs.filter.jev"></button>
-      <button type="button" data-filter="sticky" data-i18n="logs.filter.sticky"></button>
-      <button type="button" data-filter="fallback" data-i18n="logs.filter.fallback"></button>
-      <button type="button" data-filter="error" data-i18n="logs.filter.error"></button>
+<main class="page lg2-page">
+  <section class="card lg2-tools" aria-labelledby="lgToolsTitle">
+    <h2 class="sr-only" id="lgToolsTitle" data-i18n="logs.toolsTitle"></h2>
+    <div class="lg2-tools-row">
+      <label class="lg2-search">
+        <svg class="lg2-search-ic" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <circle cx="7" cy="7" r="4.4"></circle><path d="M10.4 10.4 14 14"></path>
+        </svg>
+        <input id="searchInput" type="search" autocomplete="off" spellcheck="false"
+               data-i18n-placeholder="logs.searchPh" data-i18n-aria="logs.searchPh">
+      </label>
+      <label class="lg2-select-wrap">
+        <select id="groupSelect" data-i18n-aria="logs.groupLabel">
+          <option value="" data-i18n="logs.allGroups"></option>
+        </select>
+      </label>
+      <label class="lg2-select-wrap">
+        <select id="resultSelect" data-i18n-aria="logs.resultLabel">
+          <option value="all" data-i18n="logs.allResults"></option>
+          <option value="success" data-i18n="logs.result.ok"></option>
+          <option value="fallback" data-i18n="logs.result.fallback"></option>
+          <option value="failed" data-i18n="logs.result.failed"></option>
+        </select>
+      </label>
+      <label class="lg2-select-wrap">
+        <select id="rangeSelect" data-i18n-aria="logs.rangeLabel">
+          <option value="all" data-i18n="logs.allRanges"></option>
+          <option value="1h" data-i18n="logs.range.1h"></option>
+          <option value="24h" data-i18n="logs.range.24h"></option>
+        </select>
+      </label>
+      <button class="btn pri sm" id="applyBtn" type="button" data-i18n="logs.apply"></button>
+      <button class="btn sm" id="resetBtn" type="button" data-i18n="logs.reset"></button>
+      <button class="lg2-help" id="windowNote" type="button" aria-label="">
+        <span aria-hidden="true">?</span>
+      </button>
     </div>
-    <span class="pill" id="countPill"></span>
-    <span class="lg-spacer"></span>
-    <span class="lg-hint" data-i18n="logs.expand"></span>
-  </div>
-  <div class="lg-spread" id="spread"></div>
-  <div class="lg-thead" aria-hidden="true">
-    <span data-i18n="logs.f.time"></span><span data-i18n="logs.request"></span>
-    <span data-i18n="logs.path"></span><span data-i18n="logs.model"></span>
-    <span data-i18n="logs.stat.latency"></span><span></span><span></span>
-  </div>
-  <section class="lg-list" id="list"></section>
+  </section>
+
+  <section class="card lg2-tablecard" aria-labelledby="lgTableTitle">
+    <h2 class="sr-only" id="lgTableTitle" data-i18n="logs.title"></h2>
+    <div class="lg2-scroll">
+    <div class="lg-thead" role="row">
+      <span data-i18n="logs.th.time"></span>
+      <span data-i18n="logs.th.request"></span>
+      <span data-i18n="logs.th.path"></span>
+      <span data-i18n="logs.th.model"></span>
+      <span class="ta-r" data-i18n="logs.th.latency"></span>
+      <span data-i18n="logs.th.result"></span>
+      <span data-i18n="logs.th.actions"></span>
+    </div>
+    <section class="lg-list" id="list" aria-live="polite"></section>
+    </div>
+    <footer class="lg2-foot">
+      <span class="lg2-foot-count" id="footCount"></span>
+      <span class="lg2-foot-note" data-i18n="logs.windowShort"></span>
+      <nav class="lg2-pager" id="pager" data-i18n-aria="logs.pagerLabel"></nav>
+    </footer>
+  </section>
 </main>
 <script type="module" src="logs.js"></script>
 </body>

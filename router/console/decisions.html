@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RoutePilot · 决策组管理</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="shared.css">
+<link rel="stylesheet" href="decisions.css">
+</head>
+<body data-page="decisions">
+<div class="pagehead">
+  <div class="ph-title">
+    <div class="crumb" data-i18n="shell.brand"></div>
+    <h1><span data-i18n="nav.decisions"></span><span class="sub" data-i18n="decisions.subtitle"></span></h1>
+  </div>
+  <div class="headmeta">
+    <button class="btn pri dc-new" id="decisionsNew" type="button" data-i18n="decisions.newGroup"></button>
+  </div>
+</div>
+
+<main class="page dc-page" id="decisionsPage" aria-labelledby="decisionsPageTitle">
+  <h1 class="sr-only" id="decisionsPageTitle" data-i18n="nav.decisions"></h1>
+
+  <section class="card dc-toolbar" aria-label="filters">
+    <div class="dc-filter">
+      <label class="dc-search">
+        <svg class="dc-search-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="6.8" cy="6.8" r="4.6"></circle><path d="M10.4 10.4 14 14"></path></svg>
+        <input id="decisionsSearch" type="search" autocomplete="off" spellcheck="false"
+               data-i18n-placeholder="decisions.searchPlaceholder">
+      </label>
+      <select id="decisionsStatus" class="dc-select" aria-label="status">
+        <option value="all" data-i18n="decisions.statusAll"></option>
+        <option value="enabled" data-i18n="decisions.statusEnabled"></option>
+        <option value="disabled" data-i18n="decisions.statusDisabled"></option>
+      </select>
+      <button class="btn pri dc-query" id="decisionsQuery" type="button" data-i18n="decisions.query"></button>
+      <button class="btn dc-reset" id="decisionsReset" type="button" data-i18n="decisions.reset"></button>
+    </div>
+    <div class="dc-tool-meta">
+      <span class="dc-summary" id="decisionsSummary"></span>
+      <span class="dc-mem" id="decisionsMemNote" data-i18n="decisions.memNote"></span>
+    </div>
+  </section>
+
+  <section class="card dc-card" aria-describedby="decisionsMemNote">
+    <div class="dc-table-wrap" id="decisionsTableWrap">
+      <table class="dc-table" id="decisionsTable">
+        <thead>
+          <tr>
+            <th scope="col" data-i18n="decisions.col.group"></th>
+            <th scope="col" data-i18n="decisions.col.description"></th>
+            <th scope="col" class="dc-col-num" data-i18n="decisions.col.rules"></th>
+            <th scope="col" class="dc-col-num" data-i18n="decisions.col.models"></th>
+            <th scope="col" class="dc-col-num" data-i18n="decisions.col.requests"></th>
+            <th scope="col" data-i18n="decisions.col.updated"></th>
+            <th scope="col" data-i18n="decisions.col.status"></th>
+            <th scope="col" class="dc-col-actions" data-i18n="decisions.col.actions"></th>
+          </tr>
+        </thead>
+        <tbody id="decisionsBody"></tbody>
+      </table>
+    </div>
+
+    <div class="dc-state" id="decisionsEmpty" hidden>
+      <div class="dc-state-ico" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"></rect><path d="M3.5 9.5h17M8 13h8M8 16h5"></path></svg>
+      </div>
+      <b id="decisionsEmptyTitle"></b>
+      <span id="decisionsEmptyHint"></span>
+    </div>
+
+    <div class="dc-state dc-error" id="decisionsError" hidden>
+      <div class="dc-state-ico" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M12 3.6 21 20H3L12 3.6Z"></path><path d="M12 9.5v5M12 17.2v.4"></path></svg>
+      </div>
+      <b id="decisionsErrorText" role="alert"></b>
+      <button class="btn dc-retry" id="decisionsRetry" type="button" data-i18n="decisions.retry"></button>
+    </div>
+
+    <div class="dc-loading" id="decisionsLoading" role="status" aria-live="polite">
+      <span class="spinner" aria-hidden="true"></span><span data-i18n="decisions.loading"></span>
+    </div>
+  </section>
+
+  <footer class="dc-foot" id="decisionsFoot">
+    <span class="dc-foot-text" id="decisionsFootText"></span>
+    <nav class="dc-pager" id="decisionsPager" aria-label="pagination"></nav>
+  </footer>
+</main>
+
+<!-- 新增决策组 -->
+<div class="dc-modal" id="decisionsNewModal" hidden role="dialog" aria-modal="true" aria-labelledby="dnTitle">
+  <div class="dc-modal-card">
+    <div class="dc-modal-h">
+      <b id="dnTitle" data-i18n="decisions.new.title"></b>
+      <button class="dc-modal-x" type="button" data-close="decisionsNewModal" aria-label="关闭" data-i18n-aria="common.close">✕</button>
+    </div>
+    <div class="dc-modal-body">
+      <label class="field"><span data-i18n="decisions.new.name"></span>
+        <input id="dnName" type="text" maxlength="120" autocomplete="off"
+               data-i18n-placeholder="decisions.new.namePlaceholder"></label>
+      <label class="field"><span data-i18n="decisions.new.id"></span>
+        <input id="dnId" type="text" maxlength="64" autocomplete="off" spellcheck="false"
+               placeholder="power-priority" data-i18n-placeholder="decisions.new.idPlaceholder">
+        <small data-i18n="decisions.new.idHint"></small></label>
+      <label class="field"><span data-i18n="decisions.new.description"></span>
+        <textarea id="dnDescription" rows="2" maxlength="500"
+                  data-i18n-placeholder="decisions.new.descriptionPlaceholder"></textarea></label>
+      <p class="dc-note" data-i18n="decisions.new.catalogNote"></p>
+    </div>
+    <div class="dc-modal-foot">
+      <span class="dc-modal-msg" id="dnMsg" role="status" aria-live="polite"></span>
+      <button class="btn" type="button" data-close="decisionsNewModal" data-i18n="common.cancel"></button>
+      <button class="btn pri" id="dnSave" type="button" data-i18n="decisions.new.save"></button>
+    </div>
+  </div>
+</div>
+
+<!-- 删除决策组：输入完整 tree id 才可确认 -->
+<div class="dc-modal" id="decisionsDeleteModal" hidden role="dialog" aria-modal="true" aria-labelledby="ddTitle">
+  <div class="dc-modal-card dc-modal-card-sm">
+    <div class="dc-modal-h">
+      <b id="ddTitle" data-i18n="decisions.delete.title"></b>
+      <button class="dc-modal-x" type="button" data-close="decisionsDeleteModal" aria-label="关闭" data-i18n-aria="common.close">✕</button>
+    </div>
+    <div class="dc-modal-body">
+      <p class="dc-del-body" id="ddBody"></p>
+      <p class="dc-del-warn" data-i18n="decisions.delete.warn"></p>
+      <label class="field"><span data-i18n="decisions.delete.inputLabel"></span>
+        <input id="ddInput" type="text" autocomplete="off" spellcheck="false" class="mono"></label>
+      <p class="dc-del-match" id="ddMatch" aria-live="polite"></p>
+    </div>
+    <div class="dc-modal-foot">
+      <span class="dc-modal-msg" id="ddMsg" role="status" aria-live="polite"></span>
+      <button class="btn" type="button" data-close="decisionsDeleteModal" data-i18n="common.cancel"></button>
+      <button class="btn danger dc-confirm-del" id="ddConfirm" type="button" disabled
+              data-i18n="decisions.delete.confirm"></button>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="decisions.js"></script>
+</body>
+</html>

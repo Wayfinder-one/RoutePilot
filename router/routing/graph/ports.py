@@ -31,6 +31,8 @@ def output_ports(node: GraphNode) -> tuple[Port, ...]:
             ports += [Port(f"prob.{option.key}", "number") for option in node.options]
             ports += [Port("p_top", "number"), Port("margin", "number")]
             return tuple(ports)
+        if node.question_type == "agent":
+            return (Port("yes", "boolean"), Port("no", "boolean"))
         if node.question_type == "noul":
             return (Port("yes", "number"), Port("no", "number"))
         if node.question_type == "score":
@@ -52,7 +54,7 @@ def _find_node(root: GraphRoot, node_id: str):
 
 def next_slot(root: GraphRoot, node_id: str) -> str:
     node = _find_node(root, node_id)
-    if isinstance(node, (StartNode, ConditionNode)):
+    if isinstance(node, StartNode):
         raise ValueError(f"node {node_id!r} of type {type(node).__name__} has no input slots")
     occupied = {slot_sort_key(edge.target_port) for edge in root.edges if edge.target == node_id}
     number = 1

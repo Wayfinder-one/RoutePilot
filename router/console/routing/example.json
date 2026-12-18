@@ -1,7 +1,10 @@
 {
   "kind": "sr-routing-graph",
-  "version": 4,
+  "version": 7,
   "name": "示例决策组",
+  "root_token_id": 0,
+  "enabled": false,
+  "default": false,
   "timezone": "Asia/Shanghai",
   "sticky": {
     "enabled": false,
@@ -266,6 +269,22 @@
         "target": "strong-target",
         "target_port": "in_1",
         "condition": null
+      },
+      {
+        "id": "e-start-cond-text",
+        "source": "start",
+        "source_port": "out",
+        "target": "cond-text",
+        "target_port": "in_1",
+        "condition": null
+      },
+      {
+        "id": "e-start-cond-peak",
+        "source": "start",
+        "source_port": "out",
+        "target": "cond-peak",
+        "target_port": "in_1",
+        "condition": null
       }
     ],
     "error_fallback": "light-target"
@@ -418,12 +437,11 @@
   },
   "jev": {
     "id": "default",
-    "key_env": "ROUTER_JEV_API_KEY",
+    "key_env": "",
     "base_url": "http://127.0.0.1:8100",
     "model": "d1-2b",
     "timeout_seconds": 10.0,
-    "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
-    "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
+    "state_template": "【待判断的用户请求】\n{request}"
   },
   "jev_window": {
     "input_tokens": 1024,
@@ -472,8 +490,5 @@
       "start": "18:00",
       "end": "08:00"
     }
-  ],
-  "departments": [],
-  "enabled": false,
-  "default": false
+  ]
 }

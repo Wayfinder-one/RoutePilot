@@ -45,9 +45,6 @@ const state = {
   messages: [], attachments: [],
   controller: null, conversationId: 0, sessionId: newId(), role: null,
   activeTree: '', bootError: '', uploadEpoch: 0,
-  /* 测试对话的可信部门 Header（Task 9）：只影响 /admin/test/chat/completions 的
-     选图，绝不进入 OpenAI 请求体；每次发送前从 #testDepartment 读取并 trim。 */
-  department: '',
 };
 /* 发送 / 停止 / 复制 / 重试 / 重新生成与提示文案键，统一从这里取。 */
 const COPY = Object.freeze({
@@ -58,8 +55,8 @@ const COPY = Object.freeze({
 });
 const $ = selector => document.querySelector(selector);
 const CHAT_ENDPOINT = '/admin/test/chat/completions';
-/* 输入区锁定/清空的唯一控件清单：textarea、可信部门 Header 输入、附件与文件入口。 */
-const COMPOSER_CONTROLS = ['#testInput', '#testDepartment', '#testAttach', '#testFileInput'];
+/* 输入区锁定/清空的唯一控件清单：textarea、附件与文件入口。 */
+const COMPOSER_CONTROLS = ['#testInput', '#testAttach', '#testFileInput'];
 /* 页面只演示线上智能路由：请求模型恒为 auto，不给用户旁路决策图的机会。 */
 const CHAT_MODEL = 'auto';
 
@@ -83,13 +80,6 @@ function renderAccessState() {
     const element = $(selector);
     if (element) element.disabled = locked;
   });
-  /* 角色门控同时清掉可信部门：viewer / 启动失败时既不能发送也不能留下会误导
-     下一次发送的部门状态。busy 锁只禁用、不清除（发送期间值属于在途请求）。 */
-  if (locked) {
-    const department = $('#testDepartment');
-    if (department) department.value = '';
-    state.department = '';
-  }
   const input = $('#testInput');
   if (state.bootError) input.placeholder = t('test.placeholder');
   else if (state.role !== null && !admin) input.placeholder = t(COPY.adminOnly);
@@ -442,8 +432,7 @@ async function requestAssistant() {
   try {
     const response = await api.stream(CHAT_ENDPOINT, body, {
       signal: controller.signal,
-      /* 部门是管理端可信 Header：百分号编码后随请求发送，绝不进入 body。 */
-      headers: chatHeaders({ sessionId: state.sessionId, department: state.department }),
+      headers: chatHeaders({ sessionId: state.sessionId }),
     });
     if (!isCurrent()) return;
     assistant.actualModel = response.headers.get('x-sr-model') || CHAT_MODEL;
@@ -518,8 +507,6 @@ function regenerateLast() {
 async function sendCurrent() {
   /* 同时最多一个在途请求；viewer/未知角色 fail closed。 */
   if (state.controller || state.role !== 'admin') return;
-  /* 发送前读取可信部门（Task 9）：它只影响服务端按部门选图，与对话内容无关。 */
-  state.department = ($('#testDepartment').value || '').trim();
   const input = $('#testInput');
   const text = input.value;
   if (!text.trim() && !state.attachments.length) return;
@@ -563,10 +550,7 @@ function newChat() {
   clearAttachments();
   clearMessages();
   state.sessionId = newId();
-  state.department = '';
   $('#testInput').value = '';
-  const department = $('#testDepartment');
-  if (department) department.value = '';
   $('#testFileInput').value = '';
   autoResize();
   updateSendState();
