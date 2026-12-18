@@ -26,10 +26,10 @@
 # Optional VictoriaLogs (long-term decision-log store, Console-side): OFF by
 # default — the console keeps its bounded in-memory ring only.  To enable it:
 #   1. docker compose --profile victorialogs up -d
-#   2. add "store": "victorialogs" plus a "logging.victorialogs" block
-#      ({"url": "http://victorialogs:9428"}) to core-config.json — these are
-#      Console-only fields; Core ignores them (its sink keeps delivering to
-#      the console receiver);
+#   2. inside the "logging" block of core-config.json add
+#      "store": "victorialogs" and point "logging.victorialogs.url" at
+#      http://victorialogs:9428 — these are Console-only fields; Core ignores
+#      them (its sink keeps delivering to the console receiver);
 #   3. set ROUTER_VICTORIALOGS_USERNAME / ROUTER_VICTORIALOGS_PASSWORD only
 #      when the store requires Basic auth (credentials never go in core.json).
 name: routepilot
@@ -84,7 +84,9 @@ services:
       # Kernel event receiver: separate internal listener, container-only (I5).
       ROUTER_INTERNAL_HOST: 0.0.0.0
       ROUTER_INTERNAL_PORT: "8400"
-      # Mandatory explicit administrator credentials (C1): no defaults.
+      # C1 administrator credentials: the built-in documented default
+      # (admin@test.com / 1qaz@WSX) works on every bind; a private deployment
+      # must override both explicitly.
       ROUTER_ADMIN_EMAIL: "${ROUTER_ADMIN_EMAIL:-admin@test.com}"
       ROUTER_ADMIN_PASSWORD: "${ROUTER_ADMIN_PASSWORD:-1qaz@WSX}"
     ports:
