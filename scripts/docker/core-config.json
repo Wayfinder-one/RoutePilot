@@ -6,9 +6,6 @@
   "graphs": {
     "directory": "/data/graphs"
   },
-  "jev": {
-    "api_key_env": "ROUTER_JEV_API_KEY"
-  },
   "logging": {
     "type": "routepilot",
     "url": "http://console:8400/internal/v1/decision-logs",

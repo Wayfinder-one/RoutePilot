@@ -19,6 +19,4 @@ __pycache__
 .DS_Store
 assets
 scripts
-!scripts/configure_upstream.py
 !scripts/apply_default_routing_tree.py
-!scripts/configure_163_routepilot.py

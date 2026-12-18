@@ -1,7 +1,8 @@
 # RoutePilot runtime image: one build path, two deployable services.
 #
 # The container entry point is `python -m router <service>`:
-#   * core       — decision kernel (graphs JSON + JEV decision + decision events)
+#   * core       — decision kernel (graphs JSON + managed JEV resolved through
+#                  token-factory token_id + decision events; no JEV key env)
 #   * peripheral — console/SQLite/standalone model data plane
 # Peripheral stays the default so existing single-service process managers that
 # run plain `python -m router` keep starting the console service; compose and
@@ -16,12 +17,15 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt requirements.lock ./
+RUN pip install --no-cache-dir -r requirements.lock
 
 COPY router/ ./router/
 COPY configs/ ./configs/
-COPY scripts/configure_upstream.py scripts/apply_default_routing_tree.py scripts/configure_163_routepilot.py ./scripts/
+# Only the open-source runtime script belongs in the image: the enterprise/163
+# deployment helper scripts do not exist in this tree and must never be
+# reintroduced (spec §4.4 non-goals).
+COPY scripts/apply_default_routing_tree.py ./scripts/
 
 # /data/graphs is the kernel graph directory of the standalone compose form.
 # Creating it before the named volume is mounted lets Docker copy uid 10001
