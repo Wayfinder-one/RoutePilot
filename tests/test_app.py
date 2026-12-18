@@ -38,6 +38,7 @@ from tests.routing_fixtures import (
     DEFAULT_PROVIDER_BASE_URL,
     admin_session,
     core_app,
+    default_graph_dir,
     graph_dict,
     kernel_state,
     portable_tree_dict,
@@ -90,7 +91,8 @@ def prepare_active_tree(tmp_path, raw):
     migrate(conn)
     seed_default(conn)
     conn.close()
-    repo = RoutingTreeRepo(settings.graph_dir)
+    graph_dir = default_graph_dir(tmp_path)
+    repo = RoutingTreeRepo(graph_dir)
     repo.initialize()
     repo.create(tree_from_dict({**raw, "enabled": True, "default": True}))
     return settings
@@ -98,12 +100,12 @@ def prepare_active_tree(tmp_path, raw):
 
 def test_missing_snapshot_is_not_ready_and_disabled_snapshot_is_ready(tmp_path):
     """损坏的启用文档 -> 内核启动快照不可用；改为关闭态文档 -> 空快照就绪。"""
-    settings = test_settings(tmp_path)
-    repo = RoutingTreeRepo(settings.graph_dir)
+    graph_dir = default_graph_dir(tmp_path)
+    repo = RoutingTreeRepo(graph_dir)
     repo.initialize()
     path = repo.graphs / "main.json"
     path.write_bytes(b"{broken")
-    app = core_app(graph_dir=settings.graph_dir)
+    app = core_app(graph_dir=graph_dir)
     client = TestClient(app)
     assert client.get("/readyz").status_code == 503
     # v7 决策 DTO：只有 text/requested_model/request_facts；messages 是 400。
@@ -119,7 +121,7 @@ def test_startup_accepts_valid_direct_target(tmp_path):
     # v7：启用图必须绑定正整数主 KEY（root_token_id_required），否则路由集非法。
     settings = prepare_active_tree(
         tmp_path, tree_dict(root=direct_graph(), root_token_id=5))
-    app = core_app(graph_dir=settings.graph_dir)
+    app = core_app(graph_dir=default_graph_dir(tmp_path))
     assert app.state.publisher.current.default_snapshot.tree_id == "main"
     targets = [node for node in app.state.publisher.current.default_snapshot.tree.root.nodes if isinstance(node, TargetNode)]
     assert [(node.id, [item.model for item in node.models]) for node in targets] == [
@@ -131,7 +133,7 @@ def test_startup_with_invalid_active_tree_is_not_ready(tmp_path):
     raw = tree_dict(root=direct_graph())
     del raw["root"]["error_fallback"]
     settings = prepare_active_tree(tmp_path, raw)
-    app = core_app(graph_dir=settings.graph_dir)
+    app = core_app(graph_dir=default_graph_dir(tmp_path))
     with TestClient(app) as client:
         assert client.get("/readyz").status_code == 503
         # v7 决策 DTO：messages 会被 400 拒绝；用合法 DTO 才能测到快照不可用。
@@ -146,7 +148,7 @@ def test_graph_tree_with_questions_without_service_config_is_not_ready(tmp_path)
     raw["root"]["nodes"][2]["models"] = [{"model": "qwen3-8b", "reasoning": None}]
     raw["jev"] = None  # 画布显式声明“不使用 JEV”：问题节点必须被启用校验拒绝
     settings = prepare_active_tree(tmp_path, raw)
-    app = core_app(graph_dir=settings.graph_dir)
+    app = core_app(graph_dir=default_graph_dir(tmp_path))
     with TestClient(app) as client:
         ready = client.get("/readyz")
         assert ready.status_code == 503
@@ -204,13 +206,14 @@ def question_graph(model="qwen3-8b"):
 
 def composed_try_app(tmp_path, handler):
     """真实组合根：外围代理 + 进程内内核（JEV/上游都由 mock handler 承接）。"""
+    graph_dir = default_graph_dir(tmp_path)
     settings = replace(
-        # v7：启用图必须绑定正整数主 KEY；图目录与 settings.graph_dir 一致，
+        # v7：启用图必须绑定正整数主 KEY；图目录由 default_graph_dir 派生，
         # 内核才能读到 prepare_active_tree 写好的画布。
         prepare_active_tree(
             tmp_path, tree_dict(root=question_graph(), root_token_id=5)))
     app = split_app_for(
-        settings=settings, graph_dir=settings.graph_dir,
+        settings=settings, graph_dir=graph_dir,
         transport=httpx.MockTransport(handler),
         kernel_transport=httpx.MockTransport(handler))
     # 拆分后 Auto 执行目录属于外围：把种子 provider 指到画布声明的 mock 上游。

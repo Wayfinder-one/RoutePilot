@@ -42,6 +42,7 @@ from tests.decision_fixtures import async_test
 from tests.routing_fixtures import (
     DEFAULT_MANAGED_SERVICE,
     DEFAULT_PROVIDER_BASE_URL,
+    default_graph_dir,
     peripheral_transport,
     remove_graph,
     seed_execution_catalog,
@@ -163,14 +164,15 @@ _STACK = _StackHolder()
 async def two_service_stack(tmp_path, *, sink_fails=False):
     """Kernel + peripheral with both production lifespans running in one loop."""
     settings = test_settings(tmp_path)
+    graph_dir = default_graph_dir(tmp_path)
     seed_catalog(settings)
     # Core 托管 JEV 目录先于内核落地：画布快照声明的默认服务在启用/发布时
     # 必须能在目录里解析（Key 按 token_id 向假 token-factory 取）。
-    write_managed_jev_catalog(settings.graph_dir, [DEFAULT_MANAGED_SERVICE])
+    write_managed_jev_catalog(graph_dir, [DEFAULT_MANAGED_SERVICE])
     calls: list[dict] = []
     kernel = create_core_app(
         CoreSettings(
-            graph_dir=settings.graph_dir,
+            graph_dir=graph_dir,
             logging=LogSinkSettings(
                 type="routepilot",
                 url=f"http://{EVENT_SINK_HOST}/internal/v1/decision-logs",
@@ -192,7 +194,7 @@ async def two_service_stack(tmp_path, *, sink_fails=False):
         # 假 TF 应答管理面凭据守卫（root 绑定 / JEV 目录写）；其余请求交给
         # 上游 mock。
         transport=peripheral_transport(
-            upstream_transport(calls), settings.graph_dir),
+            upstream_transport(calls), graph_dir),
         core_transport=httpx.ASGITransport(app=kernel))
     _STACK.peripheral = peripheral
     _STACK.internal = internal
@@ -259,7 +261,8 @@ async def test_peripheral_proxy_decision_execution_and_event_replay(tmp_path):
         # 1. 图管理经外围代理写入内核，随后启用。
         created = await create_and_enable(client)
         assert created["trees"][0]["id"] == "main"
-        assert (Path(stack.settings.graph_dir) / "graphs" / "main.json").is_file()
+        assert (Path(stack.kernel.state.settings.graph_dir)
+                / "graphs" / "main.json").is_file()
         listed = await client.get("/admin/trees")
         assert [tree["id"] for tree in listed.json()["trees"]] == ["main"]
 

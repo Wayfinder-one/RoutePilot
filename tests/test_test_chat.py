@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 from router.store.routing_trees import RoutingTreeRepo
 from tests.routing_fixtures import (
     admin_session,
+    default_graph_dir,
     kernel_state,
     split_app_for,
     test_settings,
@@ -179,7 +180,7 @@ def test_admin_test_rejects_unknown_model(tmp_path):
 def test_admin_fixed_model_works_without_an_active_snapshot(tmp_path):
     """固定模型直连是目录测试：画布文件损坏、路由集不可用也能工作。"""
     settings = test_settings(tmp_path)
-    repo = RoutingTreeRepo(settings.graph_dir)
+    repo = RoutingTreeRepo(default_graph_dir(tmp_path))
     repo.initialize()
     # 启用文档损坏：启动路由集构造失败，内核 publisher 从未发布快照。
     (repo.graphs / "main.json").write_bytes(b"{broken")
