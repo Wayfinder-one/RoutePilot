@@ -41,12 +41,11 @@ class Settings:
     #: 与公开监听分离，部署时不应发布到主机。
     internal_host: str = "127.0.0.1"
     internal_port: int = 8402
-    jev_url: str = ""
-    jev_model: str = ""
     # I6：JEV Key 只属于内核（CoreSettings.jev_api_key_env / 内核进程环境变量），
-    # 外围 Settings 不读取、也不持有任何 JEV 密钥或密钥变量名。
-    jev_timeout: float = 10.0
-    session_max_entries: int = 10000
+    # 外围 Settings 不读取、也不持有任何 JEV 密钥或密钥变量名。v7 的外围也没有
+    # JEV 客户端（JEV 管理经内核），所以 ``ROUTER_JEV_URL/MODEL/TIMEOUT`` 与
+    # 会话容量 ``ROUTER_SESSION_MAX_ENTRIES`` 均已退役、不再读取：会话容量在
+    # Core 的 SessionAffinity 装配点使用自己的默认值。
     user_auth: bool = True
     admin_email: str = DEFAULT_ADMIN_EMAIL
     admin_password: str = DEFAULT_ADMIN_PASSWORD
@@ -93,10 +92,6 @@ class Settings:
             port=int(os.environ.get("ROUTER_PORT", "8400")),
             internal_host=os.environ.get("ROUTER_INTERNAL_HOST", "127.0.0.1"),
             internal_port=int(os.environ.get("ROUTER_INTERNAL_PORT", "8402")),
-            jev_url=os.environ.get("ROUTER_JEV_URL", ""),
-            jev_model=os.environ.get("ROUTER_JEV_MODEL", ""),
-            jev_timeout=float(os.environ.get("ROUTER_JEV_TIMEOUT", "10")),
-            session_max_entries=int(os.environ.get("ROUTER_SESSION_MAX_ENTRIES", "10000")),
             user_auth=_flag("ROUTER_USER_AUTH", True),
             admin_email=os.environ.get(
                 "ROUTER_ADMIN_EMAIL", DEFAULT_ADMIN_EMAIL),

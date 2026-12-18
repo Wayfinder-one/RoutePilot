@@ -44,7 +44,6 @@ from tests.routing_fixtures import (
 from tests.test_db import build_v6_database, create_v6_jev_service
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-JEV_ENV = {"jev_url": "http://jev.test", "jev_model": "NeoHorse-Jev-4B"}
 
 
 def direct_graph(models=("qwen3-8b",)):
@@ -205,7 +204,7 @@ def composed_try_app(tmp_path, handler):
         # v7：启用图必须绑定正整数主 KEY；图目录与 settings.graph_dir 一致，
         # 内核才能读到 prepare_active_tree 写好的画布。
         prepare_active_tree(
-            tmp_path, tree_dict(root=question_graph(), root_token_id=5)), **JEV_ENV)
+            tmp_path, tree_dict(root=question_graph(), root_token_id=5)))
     app = split_app_for(
         settings=settings, graph_dir=settings.graph_dir,
         transport=httpx.MockTransport(handler),

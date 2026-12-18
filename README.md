@@ -519,14 +519,13 @@ The **peripheral** uses environment variables (plus the same `core.json` via `RO
 | `ROUTER_INTERNAL_HOST` / `ROUTER_INTERNAL_PORT` | `127.0.0.1` / `8402` | Internal kernel event-receiver listener: only `/internal/v1/decision-logs` + `/healthz`, never published (compose: container port 8400) |
 | `ROUTER_TOKEN_FACTORY_BASE_URL` / `ROUTER_TOKEN_FACTORY_ADMIN_TOKEN` / `ROUTER_TOKEN_FACTORY_ADMIN_USER_ID` | empty / empty / `0` | Token-factory management plane for the console token catalog and root qualification; empty = not configured (endpoints degrade or 503 per operation) |
 | `ROUTER_VICTORIALOGS_USERNAME` / `ROUTER_VICTORIALOGS_PASSWORD` | empty | VictoriaLogs Basic auth, only read when `logging.store=victorialogs`; never in core.json |
-| `ROUTER_SESSION_MAX_ENTRIES` | `10000` | Session-affinity LRU capacity (peripheral process) |
 | `ROUTER_USER_AUTH` | `true` | Console authentication |
 | `ROUTER_ADMIN_EMAIL` / `ROUTER_ADMIN_PASSWORD` | `admin@test.com` / `1qaz@WSX` | First-run admin account; the built-in default works on every bind, override both for a private deployment. On a non-loopback bind the password must still be at least 8 characters and not whitespace-only |
 | `ROUTER_ADMIN_FORCE_RESET` | `false` | Explicitly authorizes the one-shot, batch-atomic reset of existing active accounts whose stored hash still accepts a public password other than the configured `ROUTER_ADMIN_PASSWORD`, an empty password or a password made only of spaces (to `ROUTER_ADMIN_PASSWORD`, revoking their sessions); non-loopback bind only |
 | `ROUTER_SESSION_TTL_HOURS` | `168` | Console session lifetime |
 | `ROUTER_IMAGE_UPSTREAM_TIMEOUT_SECONDS` | `300` | Sync image-generation upstream timeout (1–3600) |
 
-The peripheral process holds **no JEV key and no JEV client**: JEV administration is proxied to the kernel, and the kernel's only key source is token-factory.
+The peripheral process holds **no JEV key and no JEV client**: JEV administration is proxied to the kernel, and the kernel's only key source is token-factory. The retired `ROUTER_JEV_URL`, `ROUTER_JEV_MODEL`, `ROUTER_JEV_TIMEOUT` and `ROUTER_SESSION_MAX_ENTRIES` variables are ignored — no `Settings` field reads them.
 
 ## API
 

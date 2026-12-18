@@ -12,14 +12,15 @@ def test_defaults():
     assert settings.host == "127.0.0.1"
     assert settings.internal_host == "127.0.0.1"
     assert settings.internal_port == 8402
-    assert settings.jev_url == ""
-    assert settings.jev_model == ""
-    assert settings.jev_timeout == 10.0
+    # v7: the peripheral has no JEV client (JEV administration is proxied to the
+    # kernel) and no session-affinity capacity setting (the Core's SessionAffinity
+    # uses its own default), so these legacy fields are retired.
+    for retired in ("jev_url", "jev_model", "jev_timeout", "session_max_entries"):
+        assert not hasattr(settings, retired), retired
     # I6: the JEV key belongs to the kernel only; the peripheral Settings must not
     # expose any key value or even the kernel's env-var name.
     assert not hasattr(settings, "jev_api_key")
     assert not hasattr(settings, "jev_api_key_env")
-    assert settings.session_max_entries == 10000
     assert not hasattr(settings, "tagger")
 
 
@@ -45,12 +46,11 @@ def test_env_override(monkeypatch):
     assert settings.host == "0.0.0.0"
     assert settings.internal_port == 9002
     assert settings.internal_host == "10.0.0.7"
-    assert settings.jev_url == "http://jev.test"
-    assert settings.jev_model == "NeoHorse-Jev-4B"
+    # The retired env vars above stay dead: no Settings field reads them.
+    for retired in ("jev_url", "jev_model", "jev_timeout", "session_max_entries"):
+        assert not hasattr(settings, retired), retired
     assert not hasattr(settings, "jev_api_key")
     assert "secret" not in repr(settings)
-    assert settings.jev_timeout == 4.5
-    assert settings.session_max_entries == 123
 
 
 def test_user_auth_defaults_and_override(monkeypatch):

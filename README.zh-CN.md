@@ -519,14 +519,13 @@ docker compose --env-file .env -f scripts/docker/compose.yml up -d
 | `ROUTER_INTERNAL_HOST` / `ROUTER_INTERNAL_PORT` | `127.0.0.1` / `8402` | 内核事件接收专用内部监听：只有 `/internal/v1/decision-logs` 与 `/healthz`，永不发布（compose：容器端口 8400） |
 | `ROUTER_TOKEN_FACTORY_BASE_URL` / `ROUTER_TOKEN_FACTORY_ADMIN_TOKEN` / `ROUTER_TOKEN_FACTORY_ADMIN_USER_ID` | 空 / 空 / `0` | 控制台令牌目录与 root 资格校验用的 token-factory 管理面；为空 = 未配置（端点按操作语义降级或 503） |
 | `ROUTER_VICTORIALOGS_USERNAME` / `ROUTER_VICTORIALOGS_PASSWORD` | 空 | VictoriaLogs Basic auth，仅在 `logging.store=victorialogs` 时读取；绝不进 core.json |
-| `ROUTER_SESSION_MAX_ENTRIES` | `10000` | 会话粘性 LRU 容量（外围进程） |
 | `ROUTER_USER_AUTH` | `true` | 控制台登录开关 |
 | `ROUTER_ADMIN_EMAIL` / `ROUTER_ADMIN_PASSWORD` | `admin@test.com` / `1qaz@WSX` | 首次启动的管理员账号；内置默认值在所有绑定上都可用，私有部署请覆盖两者；非 loopback 绑定下口令仍需至少 8 个字符且不能是纯空白 |
 | `ROUTER_ADMIN_FORCE_RESET` | `false` | 显式授权一次性、整批原子的重置：仍接受「非当前 `ROUTER_ADMIN_PASSWORD` 的公开口令」、空口令或纯空格口令的既有 active 账号改为 `ROUTER_ADMIN_PASSWORD` 并吊销其会话；仅非 loopback 绑定生效 |
 | `ROUTER_SESSION_TTL_HOURS` | `168` | 控制台会话有效期 |
 | `ROUTER_IMAGE_UPSTREAM_TIMEOUT_SECONDS` | `300` | 同步图片生成的上游超时（1–3600） |
 
-外围进程**不持有任何 JEV Key，也没有 JEV 客户端**：JEV 管理代理到内核，内核唯一的 Key 来源是 token-factory。
+外围进程**不持有任何 JEV Key，也没有 JEV 客户端**：JEV 管理代理到内核，内核唯一的 Key 来源是 token-factory。已退役的 `ROUTER_JEV_URL`、`ROUTER_JEV_MODEL`、`ROUTER_JEV_TIMEOUT` 与 `ROUTER_SESSION_MAX_ENTRIES` 会被忽略——没有任何 `Settings` 字段读取它们。
 
 ## API
 
