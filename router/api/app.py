@@ -29,9 +29,11 @@ The peripheral owns everything user-facing and execution-related:
 Enterprise assembly merged on top of the preserved open-source one (spec §5.2):
 the token catalog/identity caches (``app.state.token_*``), the bound-root cache,
 the global JSON catalog projection (``app.state.catalog`` from ``core.json``,
-used by the internal entries and the ``/try`` drift hints) and the decision-log
-store lifecycle.  The in-process JEV catalog seeding is gone with the SQLite JEV
-table (JEV administration is Core-managed; the peripheral only proxies it).
+used by the internal entries and the logging configuration; the ``/try`` drift
+hints compare the SQLite catalog and the Core-managed JEV catalog instead) and
+the decision-log store lifecycle.  The in-process JEV catalog seeding is gone
+with the SQLite JEV table (JEV administration is Core-managed; the peripheral
+only proxies it).
 
 Deliberately absent (kernel-owned): graph JSON, routing/JEV execution, decision
 events production and model upstream calls during a decision.  The peripheral
@@ -518,8 +520,11 @@ def _check_jev_migration_catalog(pending_ids: list[str], payload) -> None:
             "/internal/v1/jev-services returned a malformed payload (expected a "
             "JSON object with a 'services' list); the legacy jev_services table "
             "is kept intact at schema version 7")
+    # 非字符串 id（例如 list）会让集合推导抛未捕获的 TypeError：只接受字符串
+    # id，畸形条目按「不覆盖」处理，仍走下方可操作的 RuntimeError。
     known = {
-        item.get("id") for item in payload["services"] if isinstance(item, dict)
+        item.get("id") for item in payload["services"]
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
     }
     missing = [service_id for service_id in pending_ids if service_id not in known]
     if missing:
@@ -533,13 +538,22 @@ def _check_jev_migration_catalog(pending_ids: list[str], payload) -> None:
 
 
 def _check_jev_migration_ready(status_code: int, payload) -> None:
-    """Pure gate: Core snapshot assembly must report ready (``/readyz``)."""
+    """Pure gate: Core snapshot assembly must report ready and not stale.
+
+    ``/readyz`` stays 200 while serving an older snapshot after a failed reload
+    (``stale``/``last_load_error``); that is not a verified current assembly, so
+    it is refused too.
+    """
     if (status_code == 200 and isinstance(payload, dict)
-            and payload.get("ready") is True):
+            and payload.get("ready") is True
+            and payload.get("stale") is not True
+            and not payload.get("last_load_error")):
         return
     detail = ""
     if isinstance(payload, dict) and payload.get("last_load_error"):
         detail = f"; last_load_error: {payload['last_load_error']}"
+    elif isinstance(payload, dict) and payload.get("stale") is True:
+        detail = "; Core reports a stale snapshot (stale=true)"
     raise RuntimeError(
         "refusing the v7→v8 SQLite migration: Core snapshot assembly is not "
         f"verified (GET /readyz returned HTTP {status_code}{detail}). Start Core "
@@ -670,8 +684,9 @@ def create_app(
     app = FastAPI(title="RoutePilot", lifespan=lifespan)
     # 外围全局 JSON 目录（与内核同一份 core.json 的 providers/时段/日志段）：
     # 非法即启动失败（fail-fast），缺失为空目录 + warning。内部可信入口的
-    # provider 解析与 /try 目录漂移提示读它；公开 /v1 与固定模型测试对话的执行
-    # 目录仍是开源 SQLite（spec §4.3.2/§5.2）。
+    # provider 解析与日志后端配置读它；/try 目录漂移提示比较的是开源 SQLite
+    # 目录（provider/model/时段）与 Core 托管 JEV 目录，不读本投影；公开 /v1
+    # 与固定模型测试对话的执行目录仍是开源 SQLite（spec §4.3.2/§5.2）。
     app.state.catalog = load_peripheral_catalog(settings.config_path)
     app.state.settings = settings
     #: SQLite migrated at construction: readiness does not depend on the kernel.

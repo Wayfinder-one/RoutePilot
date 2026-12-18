@@ -903,10 +903,31 @@ def test_verify_jev_migration_rejects_catalog_missing_legacy_id(tmp_path):
         assert hits == ["/internal/v1/jev-services"]
 
 
+def test_verify_jev_migration_rejects_malformed_catalog_ids(tmp_path):
+    """畸形目录 id（list/int/非对象）不得抛裸 TypeError：按不覆盖拒绝。"""
+    from router.api.app import _verify_jev_migration
+
+    routes = {
+        "/internal/v1/jev-services": (200, {"services": [
+            {"id": ["j1"]}, {"id": 5}, "junk", {"id": "other"}]}),
+        "/readyz": (200, {"ready": True}),
+    }
+    with _local_core(routes) as (base, hits):
+        settings = test_settings(tmp_path, core_url=base, core_timeout_seconds=2)
+        with pytest.raises(RuntimeError, match="does not cover") as excinfo:
+            _verify_jev_migration(settings, ["j1"])
+        assert "j1" in str(excinfo.value)
+        assert hits == ["/internal/v1/jev-services"]
+
+
 @pytest.mark.parametrize("status,payload,needle", [
     (503, {"ready": False, "last_load_error": "jev catalog invalid"}, "jev catalog invalid"),
     (200, {"ready": False}, "HTTP 200"),
     (503, {"ready": True}, "HTTP 503"),
+    (200, {"ready": True, "stale": True}, "stale"),
+    (200, {"ready": True, "stale": True, "last_load_error": "reload failed"},
+     "reload failed"),
+    (200, {"ready": True, "last_load_error": "reload failed"}, "reload failed"),
 ])
 def test_verify_jev_migration_rejects_unready_core(tmp_path, status, payload, needle):
     from router.api.app import _verify_jev_migration

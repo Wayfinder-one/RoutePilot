@@ -287,7 +287,7 @@ def test_sqlite_matching_canvas_without_synced_core_json_reports_no_drift(
 
 def test_drift_compares_sqlite_and_ignores_unsynced_core_json(
         tmp_path, monkeypatch):
-    """core.json 与画布一致但 SQLite 未同步 → 按 SQLite 报告，core.json 不参与。"""
+    """SQLite 与画布不一致（且 core.json 也不同）→ 按 SQLite 报告，core.json 不参与。"""
     instance = _instance(tmp_path, monkeypatch, core_json=unsynced_core_json(),
                          sqlite=False)
     response = instance.client.post("/admin/try", json=TRY_BODY)
