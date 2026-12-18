@@ -111,19 +111,19 @@ RoutePilot 由同一仓库构建、以**两个可独立部署的服务**交付�
 
 ## 控制台
 
-![测试](assets/routepilot/zh/test.png)
+![路由概览](assets/routepilot/zh/overview.png)
 
 每个页面只有一个 `<script type="module">` 入口，无应用全局变量，无 CommonJS。控制台只由**外围**提供（`/console/`）；内核进程没有静态资源挂载。
 
 | 页面 | 内容 |
 |---|---|
-| 概览 | 路由概览：当前缓存窗口内的请求数、活跃决策组、决策耗时、成功率与 JEV 统计 |
+| 路由概览 | 路由概览：当前缓存窗口内的请求数、活跃决策组、决策耗时、成功率与 JEV 统计 |
 | 测试 | 仅管理员可用的模型测试对话：Auto 智能路由（当前生效路由集）、SSE 流式、内存内多轮历史、图片/文本/音频/文件附件、安全多模态渲染 |
-| 决策组 | 画布编辑、多图生命周期（启用/停用、设为默认、默认标记）、图设置里的主 KEY 绑定（`root_token_id`）、布局与运行配置（时区/粘性/兜底、JEV 选择、从目录刷新运行配置）、检查器、校验、检查路由、导入导出 |
-| 计算日志 | 最近决策的模型、目标、候选、波次、JEV 概率、推理档位、决策耗时与可回放轨迹；保留窗口的 NDJSON 导出 |
-| 决策服务 | 托管 JEV 目录（内核事实源）：服务列表、带令牌选择的新建/编辑/删除、逐服务标准连接测试、State 模板、超时和该服务自己的输入/上下文窗口 |
+| 决策组管理 | 画布编辑、多图生命周期（启用/停用、设为默认、默认标记）、图设置里的主 KEY 绑定（`root_token_id`）、布局与运行配置（时区/粘性/兜底、JEV 选择、从目录刷新运行配置）、检查器、校验、检查路由、导入导出 |
+| 日志管理 | 最近决策的模型、目标、候选、波次、JEV 概率、推理档位、决策耗时与可回放轨迹；保留窗口的 NDJSON 导出 |
+| 决策服务管理 | 托管 JEV 目录（内核事实源）：服务列表、带令牌选择的新建/编辑/删除、逐服务标准连接测试、State 模板、超时和该服务自己的输入/上下文窗口 |
 | 模型 | 模型注册表与提供方目录；以“接入模型”从预置目录一次接入提供方与模型。影响已保存画布的编辑/删除会先展示影响清单，确认后才同步 |
-| 用户 | 管理员/只读账号、密码、角色、状态 |
+| 用户管理 | 管理员/只读账号、密码、角色、状态 |
 
 ### 常用路径
 
@@ -131,10 +131,12 @@ RoutePilot 由同一仓库构建、以**两个可独立部署的服务**交付�
 - 图设置通过令牌选择器把图绑定到一个 token-factory **主 KEY**（`root_token_id`）。绑定在启用/换绑时校验：root 必须存在、处于启用状态，且（token-factory 已配置时）必须具备 `auto` 并覆盖画布引用的全部模型。启用图缺少正整数且唯一的 `root_token_id` 会被拒绝（`root_token_id_required` / `root_token_conflict`）。
 - 图设置（检查器）从托管目录选择 JEV 服务，并在同一个历史项里应用 **JEV 与其窗口**；“从目录刷新运行配置”按目录重建草稿的 `backends`/`jev`/`jev_window`/`time_periods`。两者都只改本地草稿，不写服务端。
 - 模型页的“接入模型”是默认入口，可从预置目录一次完成提供方与模型接入；模型 ID 自动生成。预置弹窗的高级选项只放连接信息与模型位 ID，手工 ID、推理声明、档位、领域和提供方协议配置在自定义表单的高级选项里。
-- “决策服务”页管理内核托管的目录。页面**没有密钥输入，也没有地址输入**：`base_url` 由内核按自己的 token-factory 配置生成，唯一与凭据相关的字段是通过令牌选择器选中的 token-factory `token_id`。**测试连接**按钮用草稿的 `token_id` 现场取 Key，运行内核的标准探针（固定客服工单 + 一个 `choice`、一个 `noul`、一个 `score`）；任何秘密都不会到达浏览器。
+- “决策服务管理”页管理内核托管的目录。页面**没有密钥输入，也没有地址输入**：`base_url` 由内核按自己的 token-factory 配置生成，唯一与凭据相关的字段是通过令牌选择器选中的 token-factory `token_id`。**测试连接**按钮用草稿的 `token_id` 现场取 Key，运行内核的标准探针（固定客服工单 + 一个 `choice`、一个 `noul`、一个 `score`）；任何秘密都不会到达浏览器。
 - 编辑或删除仍被画布引用的模型、提供方或 JEV 服务会进入两步确认；没有被任何画布引用的资源会立即写入。第一次写入返回 409，列出每幅受影响画布（名称、id、启用状态、当前 `document_sha256`、使用位置）；确认后原样带回这些哈希，服务端只同步受影响的画布。确认同步成功后，已打开的画布需要重新加载——本地草稿不会被就地更新。
 
 ### 模型测试对话
+
+![测试对话](assets/routepilot/zh/test.png)
 
 测试页（`/console/test.html`）是仅管理员可用的模型测试对话。每个 Auto 请求发送到 `/admin/test/chat/completions`；消息元信息根据响应头 `x-sr-model` 显示本次实际命中的模型（`Auto → <模型>`）。
 
@@ -343,7 +345,7 @@ v7 文档就是完整、可移植的画布：生命周期标记（`enabled`/`def
 
 ## 决策服务（JEV）
 
-![决策服务设置（JEV）](assets/routepilot/zh/jev.png)
+![决策服务（JEV 目录）](assets/routepilot/zh/jev.png)
 
 决策服务提供 `POST /v1/systemone`，常见部署为 NeoHorse 或 vLLM。v7 起服务目录由**内核托管**：它位于内核 PVC 根目录的 `jev-services.json`（目录 kind `routepilot-jev-services`，version 1），控制台页面只做代理，外围没有 JEV 客户端、没有 JEV 表、也没有任何密钥材料。
 
@@ -360,7 +362,7 @@ v7 文档就是完整、可移植的画布：生命周期标记（`enabled`/`def
 - 最后一个启用的管理员不能被降级、停用或删除。
 - 用户与配置变更写入外围审计日志。
 - 图文件以 SHA-256 内容寻址，用于保存冲突与重载校验；图存储不保留版本历史。历史回放改用每条保留决策事件内嵌的图。
-- 外围控制面状态存于 SQLite（WAL，schema v8），只含人员、会话、提供方、模型目录、时段与变更记录。v8 schema **删除了**旧的 `jev_services` 表与持久 `breaker` 表——JEV 管理归内核，执行熔断是进程内状态。路由图与 JEV 目录是内核持有的 JSON 文件。
+- 外围控制面状态存于 SQLite（WAL，schema v8），只含人员、会话、提供方、模型目录、时段与变更记录。v8 schema **删除了**旧的 `jev_services` 表与持久 `breaker` 表——JEV 管理归内核，执行熔断是进程内状态；这次删除有门禁：首次把 v7 库迁移到 v8 时，外围会先确认内核 JEV 目录已覆盖每个旧 `jev_services` id 且内核 `/readyz` 报告就绪、非 stale 的快照，否则拒绝启动，库停在 schema v7、旧表保持完整。路由图与 JEV 目录是内核持有的 JSON 文件。
 - 会话粘性与内核调度/inflight 计数为进程内状态；外围执行侧熔断器同样是进程内状态。
 
 ## 图存储（内核独占）
@@ -392,8 +394,8 @@ migrate_sqlite_jev_to_core.py     SQLite JEV 目录 → Core jev-services.json�
 - **v5→v6** 把令牌解析为 root：离线运行必须提供完整 `--token-root-map` 与 `--assume-valid`（显式跳过线上资格检查）；多 root 启用图按企业规则拆分（primary 保留 id 与 default 标志，副本为 `<tree_id>-r<root>`），失败副本逐个报告。
 - **v6→v7** 为每个浮空 condition 自动接 `start` 边（`e-auto-start-<cond>`），然后运行真正的 v7 结构校验器；仍有不可达节点即中止整批。保留文件权限；重复运行是 no-op。
 - **v7 单模型** 收敛仍带多模型 target 的文档：**每个**多模型 target 都必须有显式 `--map tree-id:target-id=model-id` 选择。缺映射、模型不在原 target、重复冲突或结果非法时整批不写盘——该工具**绝不**随机保留第一个模型。被弃用的模型逐项列入报告供审计。
-- **SQLite JEV → Core 目录**（`migrate_sqlite_jev_to_core.py`）把旧 SQLite `jev_services` 行导出为新的 `jev-services.json`：它读取数据库的**只读副本**，绝不读取或输出旧 `api_key`，`base_url` 取指定的 token-factory 地址，且每个服务都要有显式 `--map service-id=token-id`。服务级 `instructions` 不进入新目录：dry-run 列出每项非默认指令，含非默认指令的 `--apply` 必须显式 `--confirm-retire-instructions`。输出先经 `JevServiceCatalog.from_dict` 校验才允许写盘；SQLite 侧（schema v8 删除 `jev_services`/`breaker`）在外围下次启动时自动完成。账号、Provider、Model、时段、审计与会话保持不变。旧内存决策事件无法迁移；新缓存从空开始。
-- **迁移之后**，部署两个服务（内核挂迁移后的目录 + token-factory 环境；外围设 `ROUTER_CORE_URL` + 自己的 SQLite），验证 `/readyz`，再通过控制台重新启用图。每份已存画布必须已经是完整 v7 文档；更旧的文件会被拒绝，永远不会被隐式接管或迁移。
+- **SQLite JEV → Core 目录**（`migrate_sqlite_jev_to_core.py`）把旧 SQLite `jev_services` 行导出为新的 `jev-services.json`：它读取数据库的**只读副本**，绝不读取或输出旧 `api_key`，`base_url` 取指定的 token-factory 地址，且每个服务都要有显式 `--map service-id=token-id`。服务级 `instructions` 不进入新目录：旧版出厂默认不算自定义指令，会静默退役；dry-run 列出每项真正自定义的指令，含自定义指令的 `--apply` 必须显式 `--confirm-retire-instructions`。输出先经 `JevServiceCatalog.from_dict` 校验才允许写盘。SQLite 侧（schema v8 删除 `jev_services`/`breaker`）在外围下次启动时执行，但必须先过迁移门禁：内核目录要覆盖每个旧 `jev_services` id，且 `/readyz` 报告 `ready: true`、没有 `stale`/`last_load_error`。校验不通过时外围拒绝启动，库停在 schema v7、`jev_services`/`breaker` 保持完整；删除完成（schema v8）后该门禁不再触发。账号、Provider、Model、时段、审计与会话保持不变。旧内存决策事件无法迁移；新缓存从空开始。
+- **迁移之后**，先启动内核（挂迁移后的目录 + token-factory 环境）并等待 `/readyz` 报告 `ready: true` 且无 `stale`/`last_load_error`，再启动外围（`ROUTER_CORE_URL` + 自己的 SQLite）——仍带旧 `jev_services` 行的 v7 库只有通过这道门禁才会升级到 schema v8。然后通过控制台重新启用图。每份已存画布必须已经是完整 v7 文档；更旧的文件会被拒绝，永远不会被隐式接管或迁移。
 
 本仓库的示例配置已经是 v7：`configs/default_routing_tree.json`、`configs/production_routing_tree.json` 与五个 `configs/cases/case-*.json` 演示案例（单模型 target、`root_token_id` 绑定、JEV `token_id` 来自案例 manifest）。`scripts/apply_default_routing_tree.py` 与 `scripts/demo/apply_cases.py` 通过管理 API 应用它们（绝不绕过影响确认；409 会打印受影响画布并停止，除非给 `--confirm-sync`）。单文件恢复流程：空数据库 + 空内核目录启动，把 JSON 导入决策组，跑检查路由，启用它（第一张启用图成为默认图），Provider Key 经外围环境/SQLite 提供——内核完全不需要 JEV Key。
 
@@ -404,7 +406,7 @@ JSON 从不保存密钥，每种密钥只有一个归属与一条解析路径：
 | 密钥 | 归属与解析 |
 |---|---|
 | Provider API Key（公开 `/v1`、固定模型直连） | **只属于外围。** 执行目录为 standalone 数据面解析它：仅当 SQLite 提供方的 `name` 与规范化 `base_url` **都匹配**内核决策时复用其已存密钥，否则为空；再取外围进程的 `os.environ[key_env]`。它绝不进入内核请求、决策事件或任何图响应。 |
-| Provider 凭据（可信内部入口） | **只用网关的用户凭据。** 从 `X-RoutePilot-Authorization` 读取，原样恢复为标准 `Authorization` 调用上游。该入口绝不读取渠道自身的 `Authorization`，也绝不回退 SQLite/环境目录。 |
+| Provider 凭据（可信内部入口） | **只用网关的用户凭据。** 从 `X-RoutePilot-Authorization` 读取，原样恢复为标准 `Authorization` 调用上游；Provider 与 `base_url` 取自 `core.json` 的 provider 投影（`app.state.catalog.providers`），不是 SQLite。该入口绝不读取渠道自身的 `Authorization`，也绝不回退 SQLite/环境目录。 |
 | 托管 JEV Key | **只属于内核，来自 token-factory。** 按目录 `token_id` 在快照构建时解析；明文只存活于该次构建的内存。没有环境变量、没有 SQLite、没有控制台输入、没有回退。 |
 
 两条凭据通道是显式的、**绝不互相隐式回退**：公开请求永远借不到内部凭据，内部请求也永远借不到 Provider Key。内核两者都收不到：它的决策 DTO 只有 `{text, requested_model, request_facts}`，且绝不读取 `Authorization`——它既不能被转发，也不能进入决策事件。日志、异常、缓存键与身份缓存都不含明文 Key（身份缓存只存 SHA-256 摘要）。
@@ -415,6 +417,7 @@ JSON 从不保存密钥，每种密钥只有一个归属与一条解析路径：
   - **补偿双重失败 → 503 `catalog_sync_diverged`。** 内核批次已提交，外围 SQLite 提交失败，且按新基线哈希发出的反向补偿批次也失败：SQLite 已回滚，内核保持在**已提交的候选状态**（不是半更新）。重试或继续之前，应人工核对内核图状态（把受影响画布的 `document_sha256` 与控制台影响清单比对）。
   - **已接受的提交/回滚双重失败 → 503 `graph_storage_error`**（冻结的企业 `RouteSetCommitter` 协议）。内核批次提交——或紧随其后的发布——失败，且内核自己的回滚也失败：内核返回 503 `graph_storage_error`；`CoreClient` 把该错误归类为确定的提交前拒绝，因此外围回滚 SQLite，**不**探测、**不**补偿，内核图文件可能**半更新**。文件批次恢复日志（`.routepilot-file-batch.json`）会保留，下一次内核启动会尝试恢复原始字节；若第三方改动阻碍恢复，内核拒绝启动。本迭代没有自动的跨服务核对/对账循环——这是有意的非目标。运维在目录批次写中看到 `graph_storage_error` 时，必须先**核对内核图目录状态**（把受影响画布的 `document_sha256` 与控制台影响清单比对）再重试；不能只依赖 SQLite 回滚。
 - **跨服务目录提交的崩溃窗口。** 若在两次提交之间被 SIGKILL，内核图会领先 SQLite，直到下一次目录写才对齐；内核图是下一批次的基线，而对齐前 standalone 执行会以 503 `execution_catalog_mismatch` 失败关闭。
+- **v7→v8 迁移门禁的范围与启动阻塞。** 门禁校验内核 JEV 目录覆盖每个旧 `jev_services` id，以及内核整体快照装配就绪（`/readyz` 的 `ready: true`、非 `stale`、无 `last_load_error`）。它不检查没有任何启用图引用的服务的 token 可达性（内核只在快照构建时为启用图引用的服务取 Key）。两次校验 GET 在 v7→v8 的 SQLite 迁移事务内同步执行，所以旧库很大时外围首次启动最多等待 `2 × ROUTER_CORE_TIMEOUT_SECONDS` 且期间持有 SQLite 写锁——这是开始服务请求前的一次性成本。
 - **决策日志接收口只靠网络边界保护，但已独立监听。** `POST /internal/v1/decision-logs` 没有共享 Token，但它只由外围的独立内部监听提供（`ROUTER_INTERNAL_HOST`/`ROUTER_INTERNAL_PORT`，默认 `127.0.0.1:8402`；compose 中为容器端口 8400，永不发布），公开控制台端口对该路径返回 404。非 compose 部署必须用防火墙限制该内部端口的来源。接收口单条事件上限 1 MiB（超限 413 `request_too_large`），写入双预算缓存。
 - **过期控制台会话不再自动清理。** 外围应用已不再接入旧的 `MaintenanceWorker`，过期 `user_sessions` 行会留在 SQLite，直到人工清理。
 - **旧的短（非空白）管理员口令不会自动被判定为公开凭据。** 启动门（以及 `ROUTER_ADMIN_FORCE_RESET=1`）只把「公开已知（当前配置的 `ROUTER_ADMIN_PASSWORD` 除外）/ 空白 / 纯空白」口令当作已泄露（1–16 个连续空格在扫描范围内；其它空白串不在）。运维应主动轮换这类账号。
@@ -452,7 +455,7 @@ ROUTER_ADMIN_EMAIL='admin@example.com' ROUTER_ADMIN_PASSWORD='<strong-password>'
 
 外围进程运行**两个监听**：公开的控制台/`/admin`/`/v1` 监听（`ROUTER_HOST`/`ROUTER_PORT`），以及独立的内部监听（`ROUTER_INTERNAL_HOST`/`ROUTER_INTERNAL_PORT`，默认 `127.0.0.1:8402`），后者只提供内核事件通道的 `POST /internal/v1/decision-logs` 与 `/healthz`。compose 中内部监听是容器端口 8400，**不发布到主机**；内核应指向 `http://console:8400/internal/v1/decision-logs`。本机形态则把内核 `logging` 块设为 `{"type": "routepilot", "url": "http://127.0.0.1:8402/internal/v1/decision-logs", "timeout_ms": 1000}`。非 compose 部署必须用防火墙把内部端口限定为只允许内核主机访问。
 
-**首次部署默认写入 `admin@test.com` / `1qaz@WSX`。** 不设置 `ROUTER_ADMIN_EMAIL` / `ROUTER_ADMIN_PASSWORD` 时，任何绑定（包括容器里的 `0.0.0.0`）都直接使用这组默认值，compose 形态同样有默认值。非 loopback 绑定下只守卫口令的**形状**：空、纯空白或短于 8 个字符会拒绝启动（与用户 API 共用 `router/password_policy.py`）。私有部署可显式覆盖这两个变量；若旧库仍接受**不是**当前 `ROUTER_ADMIN_PASSWORD` 的公开/空白口令，启动会被拒绝，操作员可本机改密，或显式授权 `ROUTER_ADMIN_FORCE_RESET=1` 把这些账号批量重置为 `ROUTER_ADMIN_PASSWORD` 并吊销会话。该检查是**严格只读 preflight**，位于破坏性的 schema 迁移**之前**：被拒绝的启动不会动旧库。
+**首次部署默认写入 `admin@test.com` / `1qaz@WSX`。** 不设置 `ROUTER_ADMIN_EMAIL` / `ROUTER_ADMIN_PASSWORD` 时，任何绑定（包括容器里的 `0.0.0.0`）都直接使用这组默认值，compose 形态同样有默认值。非 loopback 绑定下只守卫口令的**形状**：空、纯空白或短于 8 个字符会拒绝启动（与用户 API 共用 `router/password_policy.py`）。私有部署可显式覆盖这两个变量；若旧库仍接受**不是**当前 `ROUTER_ADMIN_PASSWORD` 的公开/空白口令，启动会被拒绝，操作员可本机改密，或显式授权 `ROUTER_ADMIN_FORCE_RESET=1` 把这些账号批量重置为 `ROUTER_ADMIN_PASSWORD` 并吊销会话。该检查是**严格只读 preflight**，位于破坏性的 schema 迁移（v6→v7 与带门禁的 v7→v8）**之前**：被拒绝的启动不会动旧库。
 
 **只部署内核（接可信网关）。** 无 SQLite、无控制台、无模型上游、无决策日志接收端。使用 `logging.type=disabled` 的 `config.json`，图目录挂持久卷；可选配置 token-factory 环境以支持托管 JEV 与 root 身份：
 
@@ -468,7 +471,8 @@ ROUTER_CONFIG=/etc/routepilot/config.json \
 v7 standalone 部署是 `scripts/docker/compose.yml` 的双服务 compose：
 
 - **`core`** —— 决策内核。只读挂载 `core-config.json` 与 **`core-graphs` 卷到 `/data/graphs`**，该卷就是 Core PVC 根目录：图 JSON（`graphs/`）与托管 JEV 目录 `jev-services.json` 都在这一个卷下。token-factory 管理凭据来自环境（`ROUTER_TOKEN_FACTORY_BASE_URL` / `ROUTER_TOKEN_FACTORY_ADMIN_TOKEN` / `ROUTER_TOKEN_FACTORY_ADMIN_USER_ID`）；部署中**任何地方都没有 JEV Key**。
-- **`console`** —— 控制台/SQLite/standalone 数据面。只读挂载**同一份** `core-config.json`（providers/时段/日志存储——v7「与内核同一份 core.json」模型）与自己的 `console-data` 卷（SQLite）。它运行两个监听：公开监听**只发布到宿主回环**（默认 `127.0.0.1:8401`），内部事件接收监听是容器端口 8400、**永不发布**。
+- **`console`** —— 控制台/SQLite/standalone 数据面。只读挂载**同一份** `core-config.json`（日志存储，以及只供可信内部入口使用的 provider 投影——v7「与内核同一份 core.json」模型；公开 standalone 数据面、时段与 `/try` 漂移提示使用外围 SQLite 目录）与自己的 `console-data` 卷（SQLite）。它运行两个监听：公开监听**只发布到宿主回环**（默认 `127.0.0.1:8401`），内部事件接收监听是容器端口 8400、**永不发布**。
+- **升级仍带旧 JEV 行的 v7 库。** 先启动 `core`（迁移后的目录 + token-factory 环境），等 `GET /readyz` 报告 `ready: true`（非 `stale`、无 `last_load_error`）且目录覆盖每个旧 `jev_services` id，再启动/重建 `console`。在验证通过之前，外围首次启动会拒绝删除旧表并退出——compose 下表现为重启循环，Core 就绪后即结束。已是 schema v8 的库不会再触发该门禁。
 - **可选 VictoriaLogs** —— profile 门控的 `victorialogs` 服务（`docker compose --profile victorialogs up -d`），自带卷。随仓库提供的 `configs/core.example.json` 默认 `logging.store = "memory"`（安全、无外部依赖），并包含可选的 `logging.victorialogs` 块，指向中立的 compose 服务名 `http://victorialogs:9428`；内核忽略这两者。启用方式：**在 `core-config.json` 的 `logging` 块内**设置 `"store": "victorialogs"`，启动该 profile 服务，并仅在存储需要 Basic auth 时设置 `ROUTER_VICTORIALOGS_USERNAME`/`ROUTER_VICTORIALOGS_PASSWORD`。默认 `docker compose up` 不依赖它。
 - **密钥** —— token-factory 管理凭据与管理员账号经环境从 shell/CI 密钥库注入（`env.compose.example` 记录全部变量，只含非秘密值）。token-factory base URL 为空即「未配置」：令牌目录与托管 JEV 取 Key 返回 503，不含 JEV 的图照常服务。
 - **`docker-build.sh` 守卫** —— 发布镜像只能从干净的 `main` 检出版本构建：脚本在任何 rsync/SSH 步骤之前拒绝离分支、脏工作区或存在未跟踪运行时源（`router/`、`configs/`、`scripts/docker/`、`scripts/apply_default_routing_tree.py`）的构建。镜像从锁定的 `requirements.lock` 安装依赖。
@@ -511,14 +515,14 @@ docker compose --env-file .env -f scripts/docker/compose.yml up -d
 
 内核环境变量：`ROUTER_CONFIG` 加 token-factory 管理面——`ROUTER_TOKEN_FACTORY_BASE_URL`、`ROUTER_TOKEN_FACTORY_ADMIN_TOKEN`、`ROUTER_TOKEN_FACTORY_ADMIN_USER_ID`、`ROUTER_TOKEN_FACTORY_TIMEOUT_SECONDS`（全部可选；base URL 为空 = 未配置）。内核不识别 `ROUTER_HOST/PORT/DB/GRAPH_DIR`，不打开 SQLite，也**不读取任何 JEV Key 变量**。
 
-**外围**使用环境变量（外加经 `ROUTER_CONFIG` 的同一份 `core.json`：providers/时段/日志存储）：
+**外围**使用环境变量（外加经 `ROUTER_CONFIG` 的同一份 `core.json`：可信内部入口的 provider 投影与日志存储；公开数据面、时段与漂移提示来自自己的 SQLite 目录）：
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
 | `ROUTER_CORE_URL` | `http://127.0.0.1:8400` | 内核地址（图/JEV 管理与决策） |
 | `ROUTER_CORE_TIMEOUT_SECONDS` | `60` | 内核 HTTP 超时 |
 | `ROUTER_DB` | `router.db` | 外围 SQLite：人员、会话、提供方、模型目录、时段、变更记录 |
-| `ROUTER_CONFIG` | `config.json` | 与内核同一份 core.json（providers/时段/日志存储） |
+| `ROUTER_CONFIG` | `config.json` | 与内核同一份 core.json：可信内部入口的 provider 投影 + 日志存储 |
 | `ROUTER_HOST` / `ROUTER_PORT` | `127.0.0.1` / `8400` | 外围公开监听：控制台、`/admin`、`/v1`（compose 只发布 `127.0.0.1:8401`） |
 | `ROUTER_INTERNAL_HOST` / `ROUTER_INTERNAL_PORT` | `127.0.0.1` / `8402` | 内核事件接收专用内部监听：只有 `/internal/v1/decision-logs` 与 `/healthz`，永不发布（compose：容器端口 8400） |
 | `ROUTER_TOKEN_FACTORY_BASE_URL` / `ROUTER_TOKEN_FACTORY_ADMIN_TOKEN` / `ROUTER_TOKEN_FACTORY_ADMIN_USER_ID` | 空 / 空 / `0` | 控制台令牌目录与 root 资格校验用的 token-factory 管理面；为空 = 未配置（端点按操作语义降级或 503） |
@@ -529,7 +533,7 @@ docker compose --env-file .env -f scripts/docker/compose.yml up -d
 | `ROUTER_SESSION_TTL_HOURS` | `168` | 控制台会话有效期 |
 | `ROUTER_IMAGE_UPSTREAM_TIMEOUT_SECONDS` | `300` | 同步图片生成的上游超时（1–3600） |
 
-外围进程**不持有任何 JEV Key，也没有 JEV 客户端**：JEV 管理代理到内核，内核唯一的 Key 来源是 token-factory。已退役的 `ROUTER_JEV_URL`、`ROUTER_JEV_MODEL`、`ROUTER_JEV_TIMEOUT` 与 `ROUTER_SESSION_MAX_ENTRIES` 会被忽略——没有任何 `Settings` 字段读取它们。
+外围进程**不持有任何 JEV Key，也没有 JEV 客户端**：JEV 管理代理到内核，内核唯一的 Key 来源是 token-factory。已退役的 `ROUTER_JEV_URL`、`ROUTER_JEV_MODEL`、`ROUTER_JEV_TIMEOUT` 与 `ROUTER_SESSION_MAX_ENTRIES` 会被忽略——没有任何 `Settings` 字段读取它们。`ROUTER_GRAPH_DIR` / `ROUTER_GRAPH_WRITER` 则会在启动时被**显式拒绝**：外围不再读写图文件，请改为在内核 `core.json` 配置 `graphs.directory`。
 
 ## API
 
@@ -637,6 +641,7 @@ ROUTER_ADMIN_EMAIL=x ROUTER_ADMIN_PASSWORD=y \
 - 迁移测试（`tests/test_migrate_v4_v5.py`、`test_migrate_v5_v6.py`、`test_migrate_v6_v7.py`、`test_migrate_v7_single_model.py`、`test_migrate_sqlite_jev_to_core.py`）覆盖 dry-run/apply/no-op、缺映射、多 root 拆分、不可达节点、多模型 target、指令退役与重复运行。
 - `node --test` 运行 ES Module 套件：图与 canonical 行为、草稿状态、图设置与影响确认用到的运行配置纯函数、跨运行时契约 fixture（`tests/fixtures/graph_contracts.json`）。
 - `npm run check:console` 运行全部 Node 测试套件，并在临时数据库、模拟决策服务与模拟上游上运行 Playwright 验收矩阵。截图默认关闭，`QA_SCREENSHOTS=1` 重新生成。`QA_ONLY=<正则>` 选择用例。Chromium 不在默认缓存时设置 `CHROME=/path/to/chrome`。
+- `QA_ONLY=README node scripts/console_qa/readme_shots.mjs` 用同一套 QA demo 环境（真实内核/外围、mock 上游与 token-factory、中英两套语言）重拍 `assets/routepilot/{zh,en}/` 下的 README 截图。它是手动资产工具，不属于 `npm run check:console`；`QA_ONLY=README` 只跑它自己的用例，因此概览与日志截图里就是它自己发出的确定 6 条决策（test 对话放在最后拍，不进入这份窗口）。
 - `.venv/bin/python scripts/i18n_dead_keys.py` 列出控制台词典中已无页面引用的 key（存在死 key 时 exit 1），用于删除无用翻译；它是 CI lint，不属于 Playwright 矩阵。
 - `docker compose -f scripts/docker/compose.yml config` 静态校验双服务部署（服务、卷、健康检查、不输出密钥值）。`ROUTER_ADMIN_EMAIL`/`ROUTER_ADMIN_PASSWORD` 缺失时使用内置首次部署默认值（compose 以 `${VAR:-default}` 插值），因此无 env 文件也能渲染；私有部署请覆盖两者。
 
@@ -680,7 +685,7 @@ router/
 configs/               v7 示例决策组 + core.example.json；configs/cases/ 为五份可移植演示案例
 docs/                  设计与运维记录；后端接口说明.md、决策图规范.md 为对外参考
 tests/                 pytest 套件与契约 fixture
-scripts/               迁移脚本、Node 契约测试、Playwright QA、docker 部署助手
+scripts/               迁移脚本、Node 契约测试、Playwright QA 与 README 截图重拍、docker 部署助手
 experiments/jev-batch/ 独立 JEV 批量 spike（历史）
 assets/routepilot/     README 截图
 ```
