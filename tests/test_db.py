@@ -601,10 +601,13 @@ def test_v5_database_upgrades_to_v8_dropping_retired_jev_table(tmp_path):
     old.close()
 
     conn = connect(path)
-    migrate(conn)
+    seen: list[list[str]] = []
+    migrate(conn, verify_jev_migration=seen.append)
 
     assert schema_versions(conn) == [5, 6, 7, 8]
     assert schema_version(conn) == 8
+    # v8 删表前必须把 v5→v6 迁出的 legacy JEV 服务 id 交给验证回调。
+    assert seen == [["default"]]
     assert not DECISION_LOG_TABLES & table_names(conn)
     assert not DECISION_LOG_INDEXES & index_names(conn)
     assert "jev_config" not in table_names(conn)
@@ -650,8 +653,10 @@ def test_v5_v6_v7_steps_keep_jev_row_nonsecret_then_v8_drops_it(tmp_path):
     assert column_names(conn, "jev_services") == V7_JEV_COLUMNS
     assert "old-secret" not in json.dumps(row, ensure_ascii=False)
 
-    _upgrade_v7_to_v8(conn)
+    seen: list[list[str]] = []
+    _upgrade_v7_to_v8(conn, verify=seen.append)
     assert schema_version(conn) == 8
+    assert seen == [["default"]]
     assert "jev_services" not in table_names(conn)
     conn.close()
 
@@ -692,8 +697,10 @@ def test_v6_upgrade_preserves_jev_config_but_drops_secret_and_logs(tmp_path):
     assert "old-secret" not in all_dump(conn)
 
     # v8：JEV 目录与 breaker 整体退役，其他表（含审计/账号）原样保留。
-    _upgrade_v7_to_v8(conn)
+    seen: list[list[str]] = []
+    _upgrade_v7_to_v8(conn, verify=seen.append)
     assert schema_version(conn) == 8
+    assert seen == [["j1"]]
     tables = table_names(conn)
     assert "jev_services" not in tables
     assert "breaker" not in tables
@@ -743,10 +750,12 @@ def test_v6_without_api_key_column_still_drops_legacy_logs(tmp_path):
         "'{request}', 1024, 4096, '2026-11-01T10:00:00+08:00')")
     conn.commit()
 
-    migrate(conn)
+    seen: list[list[str]] = []
+    migrate(conn, verify_jev_migration=seen.append)
 
     assert not DECISION_LOG_TABLES & table_names(conn)
     assert schema_version(conn) == 8
+    assert seen == [["j1"]]
     assert "jev_services" not in table_names(conn)
     conn.close()
 
@@ -762,6 +771,121 @@ def test_v6_upgrade_tolerates_already_missing_log_tables(tmp_path):
     _upgrade_v6_to_v7(conn)
     assert schema_version(conn) == 7
     assert not DECISION_LOG_TABLES & table_names(conn)
+    conn.close()
+
+
+# --------------------------------------------------------------------------- #
+# v7 → v8 gate（第五轮复审 Critical 1）：未验证 Core 目录/快照前不得删表
+# --------------------------------------------------------------------------- #
+def build_v7_database(path, *, service_ids=("j1",)):
+    """真实 v7 库：v6 + legacy JEV 行（已去 api_key）+ 持久 ``breaker`` 表。
+
+    ``service_ids=()`` 可构造空 ``jev_services`` 表的 v7 库（删表无数据可丢）。
+    """
+    conn = build_v6_database(path)
+    conn.execute(
+        "CREATE TABLE breaker (model TEXT PRIMARY KEY, "
+        "failures INTEGER NOT NULL DEFAULT 0, opened_at REAL)")
+    for service_id in service_ids:
+        create_v6_jev_service(conn, service_id=service_id, api_key="old-secret")
+    conn.execute("INSERT INTO breaker (model) VALUES ('fast')")
+    conn.commit()
+    _upgrade_v6_to_v7(conn)
+    conn.commit()
+    assert schema_version(conn) == 7
+    return conn
+
+
+def test_v8_refuses_to_drop_unmigrated_jev_without_verification(tmp_path):
+    """有 legacy JEV 行时 ``migrate(conn)`` 必须拒绝：版本 7、旧表与行原样保留。"""
+    conn = build_v7_database(str(tmp_path / "v7.db"), service_ids=("j1", "j2"))
+    before = [dict(row) for row in conn.execute(
+        "SELECT * FROM jev_services ORDER BY id")]
+    assert [row["id"] for row in before] == ["j1", "j2"]
+    assert "breaker" in table_names(conn)
+
+    with pytest.raises(RuntimeError, match=r"refusing the v7→v8.*jev_services.*verif") as excinfo:
+        migrate(conn)
+    message = str(excinfo.value)
+    assert "scripts/migrate_sqlite_jev_to_core.py" in message
+    assert "j1" in message and "j2" in message
+    # 拒绝后：schema 仍为 7，jev_services 行与 breaker 都在，未被半提交成 v8。
+    assert schema_version(conn) == 7
+    assert [dict(row) for row in conn.execute(
+        "SELECT * FROM jev_services ORDER BY id")] == before
+    assert "breaker" in table_names(conn)
+    assert conn.execute("SELECT COUNT(*) FROM breaker").fetchone()[0] == 1
+    # 重试仍然拒绝（不会因为第一次失败留下 v8 版本行）。
+    with pytest.raises(RuntimeError, match="refusing the v7→v8"):
+        migrate(conn)
+    assert schema_version(conn) == 7
+    assert conn.execute("SELECT COUNT(*) FROM jev_services").fetchone()[0] == 2
+    conn.close()
+
+
+def test_v8_verify_failure_keeps_legacy_tables_and_version_7(tmp_path):
+    """验证回调抛错 → 整步回滚到 v7；随后验证成功才删表并记 8。"""
+    conn = build_v7_database(str(tmp_path / "v7.db"))
+    rows_before = [dict(row) for row in conn.execute("SELECT * FROM jev_services")]
+    seen: list[list[str]] = []
+
+    def refuse(pending):
+        seen.append(list(pending))
+        raise RuntimeError("Core catalog not covered")
+
+    with pytest.raises(RuntimeError, match="Core catalog not covered"):
+        migrate(conn, verify_jev_migration=refuse)
+    assert seen == [["j1"]]
+    assert schema_version(conn) == 7
+    assert [dict(row) for row in conn.execute("SELECT * FROM jev_services")] == rows_before
+    assert "breaker" in table_names(conn)
+    assert conn.execute("SELECT COUNT(*) FROM breaker").fetchone()[0] == 1
+
+    seen.clear()
+    migrate(conn, verify_jev_migration=seen.append)
+    assert seen == [["j1"]]
+    assert schema_version(conn) == 8
+    assert "jev_services" not in table_names(conn)
+    assert "breaker" not in table_names(conn)
+    conn.close()
+
+
+def test_v8_empty_jev_table_drops_without_verify(tmp_path):
+    """空 jev_services 表没有数据可丢：无回调也直接删表并升到 v8。"""
+    conn = build_v7_database(str(tmp_path / "v7.db"), service_ids=())
+    assert schema_version(conn) == 7
+    assert "jev_services" in table_names(conn)
+    assert conn.execute("SELECT COUNT(*) FROM jev_services").fetchone()[0] == 0
+    assert "breaker" in table_names(conn)
+
+    migrate(conn)
+
+    assert schema_version(conn) == 8
+    assert "jev_services" not in table_names(conn)
+    assert "breaker" not in table_names(conn)
+    conn.close()
+
+
+def test_v6_chain_reaching_v8_with_legacy_row_also_requires_verify(tmp_path):
+    """v6 老库链上到 v8：v6→v7 已单独提交，v7→v8 有 JEV 行时同样必须有回调。"""
+    conn = build_v6_database(str(tmp_path / "v6.db"))
+    create_v6_jev_service(conn, service_id="j1", api_key="old-secret")
+    conn.commit()
+
+    with pytest.raises(RuntimeError, match="refusing the v7→v8"):
+        migrate(conn)
+    # v6→v7 是独立事务、已提交：日志表/密钥已清，但 v8 删表被拒绝，版本停在 7。
+    assert schema_version(conn) == 7
+    assert not DECISION_LOG_TABLES & table_names(conn)
+    assert "jev_services" in table_names(conn)
+    assert "api_key" not in column_names(conn, "jev_services")
+    assert conn.execute("SELECT id FROM jev_services").fetchone()[0] == "j1"
+
+    seen: list[list[str]] = []
+    migrate(conn, verify_jev_migration=seen.append)
+    assert seen == [["j1"]]
+    assert schema_version(conn) == 8
+    assert "jev_services" not in table_names(conn)
     conn.close()
 
 

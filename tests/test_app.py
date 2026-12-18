@@ -1,8 +1,12 @@
 import asyncio
 import hashlib
+import json
 import logging
 import sqlite3
+import threading
+from contextlib import contextmanager
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
@@ -21,7 +25,7 @@ from router.routing.graph.model import TargetNode
 from router.routing.graph.validate import validate_graph_for_enable, validate_graph_structure
 from router.control.runtime import enable_context_for_runtime
 from router.routing.tree import tree_from_dict
-from router.store.db import connect, migrate
+from router.store.db import _upgrade_v6_to_v7, connect, migrate
 from router.store.repositories import (
     SessionRepo,
     SettingsRepo,
@@ -683,14 +687,22 @@ def test_refused_stale_admin_leaves_a_v6_database_untouched(tmp_path):
         DEFAULT_ADMIN_PASSWORD, state["admin_hash"]) is True
 
 
-def test_authorized_force_reset_still_migrates_a_v6_database(tmp_path):
+def test_authorized_force_reset_still_migrates_a_v6_database(tmp_path, monkeypatch):
     """Important 1 正向对照：显式授权后 v6→v8 照常完成并重置旧默认口令。"""
+    import router.api.app as app_module
+
+    verified: list[list[str]] = []
+    monkeypatch.setattr(
+        app_module, "_verify_jev_migration",
+        lambda settings, pending: verified.append(list(pending)))
     db_path = _build_v6_with_stale_admin(
         tmp_path, DEFAULT_ADMIN_PASSWORD, name="v6-reset.db")
     settings = test_settings(
         tmp_path, db_path=db_path, host="0.0.0.0", user_auth=True,
         admin_password="new-strong-password", admin_force_reset=True)
     app = create_app(settings)
+    # v7→v8 删表前必须把 v6 里的 legacy JEV id 交给验证回调。
+    assert verified == [["j1"]]
 
     conn = sqlite3.connect(db_path)
     try:
@@ -719,6 +731,233 @@ def test_authorized_force_reset_still_migrates_a_v6_database(tmp_path):
         new = client.post("/admin/login", json={
             "email": "admin@test.com", "password": "new-strong-password"})
         assert new.status_code == 200, new.text
+
+
+# ---------------------------------------------------------------------------
+# 第五轮复审 Critical 1：v7→v8 破坏性删表必须先验证 Core 目录与快照装配
+# （design §7.2）。未验证就拒绝：schema 停在 7，jev_services/breaker 原样保留。
+# ---------------------------------------------------------------------------
+def _build_v7_with_legacy_jev(
+        tmp_path, *, name="v7-legacy.db", service_ids=("j1", "j2")):
+    """真实 v7 库：legacy JEV 行（已去密钥）+ 持久 ``breaker`` 行。"""
+    db_path = str(tmp_path / name)
+    conn = build_v6_database(db_path)
+    try:
+        for service_id in service_ids:
+            create_v6_jev_service(conn, service_id=service_id)
+        conn.execute(
+            "CREATE TABLE breaker (model TEXT PRIMARY KEY, "
+            "failures INTEGER NOT NULL DEFAULT 0, opened_at REAL)")
+        conn.execute("INSERT INTO breaker (model) VALUES ('fast')")
+        conn.commit()
+        _upgrade_v6_to_v7(conn)
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
+
+
+def _v7_legacy_state(db_path):
+    conn = sqlite3.connect(db_path)
+    try:
+        version = conn.execute(
+            "SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        ids = ([row[0] for row in conn.execute(
+            "SELECT id FROM jev_services ORDER BY id")]
+            if "jev_services" in tables else [])
+        breaker = (conn.execute("SELECT COUNT(*) FROM breaker").fetchone()[0]
+                   if "breaker" in tables else None)
+    finally:
+        conn.close()
+    return {"version": version, "tables": tables, "ids": ids, "breaker": breaker}
+
+
+def test_startup_refuses_to_drop_legacy_jev_when_core_is_not_verified(
+        tmp_path, monkeypatch):
+    """启动级「未迁移不得删表」：验证失败 → create_app 抛错，v7 库原样保留。"""
+    import router.api.app as app_module
+
+    db_path = _build_v7_with_legacy_jev(tmp_path, name="router.db")
+    verified: list[list[str]] = []
+
+    def refuse(settings, pending):
+        verified.append(list(pending))
+        raise RuntimeError("core catalog does not cover legacy jev_services")
+
+    monkeypatch.setattr(app_module, "_verify_jev_migration", refuse)
+    with pytest.raises(RuntimeError, match="does not cover"):
+        create_app(test_settings(tmp_path))
+
+    assert verified == [["j1", "j2"]]
+    state = _v7_legacy_state(db_path)
+    assert state["version"] == 7
+    assert "jev_services" in state["tables"]
+    assert state["ids"] == ["j1", "j2"]
+    assert state["breaker"] == 1
+
+
+def test_startup_refuses_v7_drop_when_core_is_unreachable(tmp_path):
+    """真实 ``_verify_jev_migration``：Core 不可达 → 启动失败且库停在 v7。"""
+    db_path = _build_v7_with_legacy_jev(tmp_path, name="router.db")
+    settings = test_settings(
+        tmp_path, core_url="http://127.0.0.1:9", core_timeout_seconds=1.0)
+    with pytest.raises(RuntimeError, match="refusing the v7→v8") as excinfo:
+        create_app(settings)
+    assert "kept intact" in str(excinfo.value)
+
+    state = _v7_legacy_state(db_path)
+    assert state["version"] == 7
+    assert state["ids"] == ["j1", "j2"]
+    assert state["breaker"] == 1
+
+
+def test_startup_verified_v7_database_drops_legacy_tables(tmp_path, monkeypatch):
+    """验证通过 → create_app 成功，库升到 v8 且 legacy JEV/breaker 表被删。"""
+    import router.api.app as app_module
+
+    db_path = _build_v7_with_legacy_jev(tmp_path, name="router.db")
+    verified: list[list[str]] = []
+    monkeypatch.setattr(
+        app_module, "_verify_jev_migration",
+        lambda settings, pending: verified.append(list(pending)))
+
+    app = create_app(test_settings(tmp_path))
+    try:
+        assert verified == [["j1", "j2"]]
+        state = _v7_legacy_state(db_path)
+        assert state["version"] == 8
+        assert "jev_services" not in state["tables"]
+        assert "breaker" not in state["tables"]
+        assert state["ids"] == []
+        assert state["breaker"] is None
+    finally:
+        asyncio.run(app.state.core.aclose())
+        asyncio.run(app.state.http.aclose())
+
+
+@contextmanager
+def _local_core(routes):
+    """Ephemeral local HTTP server: ``routes`` maps path → (status, payload)."""
+    hits: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            status, payload = routes.get(self.path, (404, {"detail": "not found"}))
+            body = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}", hits
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_verify_jev_migration_succeeds_when_catalog_covers_and_core_ready(tmp_path):
+    from router.api.app import _verify_jev_migration
+
+    routes = {
+        "/internal/v1/jev-services": (200, {"services": [
+            {"id": "j1", "token_id": 7}, {"id": "j2", "token_id": 8}]}),
+        "/readyz": (200, {"ready": True, "last_load_error": None}),
+    }
+    with _local_core(routes) as (base, hits):
+        settings = test_settings(tmp_path, core_url=base, core_timeout_seconds=2)
+        _verify_jev_migration(settings, ["j1", "j2"])
+        assert hits == ["/internal/v1/jev-services", "/readyz"]
+
+
+def test_verify_jev_migration_rejects_catalog_missing_legacy_id(tmp_path):
+    from router.api.app import _verify_jev_migration
+
+    routes = {
+        "/internal/v1/jev-services": (200, {"services": [{"id": "other"}]}),
+        "/readyz": (200, {"ready": True}),
+    }
+    with _local_core(routes) as (base, hits):
+        settings = test_settings(tmp_path, core_url=base, core_timeout_seconds=2)
+        with pytest.raises(RuntimeError) as excinfo:
+            _verify_jev_migration(settings, ["j1", "j2"])
+        message = str(excinfo.value)
+        assert "j1" in message and "j2" in message
+        assert "scripts/migrate_sqlite_jev_to_core.py" in message
+        assert "kept intact" in message
+        # 目录未覆盖即拒绝，不再需要 /readyz。
+        assert hits == ["/internal/v1/jev-services"]
+
+
+@pytest.mark.parametrize("status,payload,needle", [
+    (503, {"ready": False, "last_load_error": "jev catalog invalid"}, "jev catalog invalid"),
+    (200, {"ready": False}, "HTTP 200"),
+    (503, {"ready": True}, "HTTP 503"),
+])
+def test_verify_jev_migration_rejects_unready_core(tmp_path, status, payload, needle):
+    from router.api.app import _verify_jev_migration
+
+    routes = {
+        "/internal/v1/jev-services": (200, {"services": [{"id": "j1"}]}),
+        "/readyz": (status, payload),
+    }
+    with _local_core(routes) as (base, hits):
+        settings = test_settings(tmp_path, core_url=base, core_timeout_seconds=2)
+        with pytest.raises(
+                RuntimeError, match="snapshot assembly is not verified") as excinfo:
+            _verify_jev_migration(settings, ["j1"])
+        assert needle in str(excinfo.value)
+        assert hits == ["/internal/v1/jev-services", "/readyz"]
+
+
+def test_verify_jev_migration_wraps_unreachable_and_malformed_core(tmp_path):
+    from router.api.app import _verify_jev_migration
+
+    # 1) Core 不可达：包装为可操作的 RuntimeError。
+    with _local_core({}) as (base, _hits):
+        pass
+    settings = test_settings(tmp_path, core_url=base, core_timeout_seconds=1)
+    with pytest.raises(RuntimeError, match="Core is unreachable") as excinfo:
+        _verify_jev_migration(settings, ["j1"])
+    assert "kept intact" in str(excinfo.value)
+
+    # 空 ROUTER_CORE_URL 同样 fail-closed。
+    with pytest.raises(RuntimeError, match="ROUTER_CORE_URL is empty"):
+        _verify_jev_migration(
+            test_settings(tmp_path, core_url="", core_timeout_seconds=1), ["j1"])
+
+    # 2) 目录 JSON 非法：包装为 RuntimeError（不泄漏 JSONDecodeError）。
+    with _local_core({"/internal/v1/jev-services": (200, b"{not-json")}) as (base, _hits):
+        settings = test_settings(tmp_path, core_url=base, core_timeout_seconds=2)
+        with pytest.raises(RuntimeError, match="invalid JSON"):
+            _verify_jev_migration(settings, ["j1"])
+
+    # 3) 目录载荷结构非法：明确 malformed payload。
+    with _local_core({"/internal/v1/jev-services": (200, {"services": "nope"})}) as (
+            base, _hits):
+        settings = test_settings(tmp_path, core_url=base, core_timeout_seconds=2)
+        with pytest.raises(RuntimeError, match="malformed payload"):
+            _verify_jev_migration(settings, ["j1"])
+
+    # 4) readyz 非 JSON 的 503：仍给出状态码（不是原始崩溃）。
+    with _local_core({
+        "/internal/v1/jev-services": (200, {"services": [{"id": "j1"}]}),
+        "/readyz": (503, b"<html>unavailable</html>"),
+    }) as (base, _hits):
+        settings = test_settings(tmp_path, core_url=base, core_timeout_seconds=2)
+        with pytest.raises(RuntimeError, match="HTTP 503"):
+            _verify_jev_migration(settings, ["j1"])
 
 
 # ---------------------------------------------------------------------------
