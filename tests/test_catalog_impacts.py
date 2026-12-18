@@ -584,6 +584,102 @@ def test_provider_update_preview_is_pure_then_confirmed_syncs_affected(two_canva
     assert sorted(changes[-1]["detail"]["synced_trees"]) == ["main", "other"]
 
 
+def test_provider_update_with_pending_copy_succeeds_and_syncs_draft(two_canvases):
+    """待配置副本（停用、root_token_id=0、空 target/运行时模型，保留 provider）
+    被 Provider 影响扫描命中：确认更新必须 200，且副本也同步到新 provider。"""
+    app, client = two_canvases
+    copied = client.post("/admin/trees/main/copy",
+                         json={"id": "draft-copy", "name": "待配置副本"})
+    assert copied.status_code == 201, copied.text
+    draft_doc = client.get("/admin/trees/draft-copy").json()["tree"]
+    assert draft_doc["enabled"] is False and draft_doc["default"] is False
+    assert draft_doc["root_token_id"] == 0
+    assert draft_doc["backends"]["models"] == []
+    assert all(node["models"] == [] for node in draft_doc["root"]["nodes"]
+               if node["type"] == "target")
+    assert any(provider["name"] == "local"
+               for provider in draft_doc["backends"]["providers"])
+
+    before = _canvas_state(app, ("main", "other", "draft-copy"))
+    before_revision = kernel_state(app).publisher.current.snapshot_revision
+
+    preview = client.put("/admin/providers/local",
+                         json={"base_url": "http://changed.test/v1"})
+    assert preview.status_code == 409
+    affected = {item["id"]: item
+                for item in preview.json()["detail"]["affected_trees"]}
+    assert {"main", "other", "draft-copy"} <= set(affected)
+    assert affected["draft-copy"]["enabled"] is False
+    assert affected["draft-copy"]["usage"]["runtime_catalog"] is True
+    assert _canvas_state(app, ("main", "other", "draft-copy")) == before
+
+    confirmed = client.put("/admin/providers/local", json={
+        "base_url": "http://changed.test/v1",
+        "impact_confirmation": confirmation_from(preview),
+    })
+
+    assert confirmed.status_code == 200, confirmed.text
+    body = confirmed.json()
+    assert sorted(body["synced_trees"]) == ["draft-copy", "main", "other"]
+    draft_tree = _tree(app, "draft-copy")
+    # 副本仍是停用、未绑 KEY、空 target/运行时模型；只有 provider 目录随目录写更新。
+    assert draft_tree.enabled is False and draft_tree.root_token_id == 0
+    assert _runtime_models(draft_tree) == {}
+    assert list(_target(draft_tree).models) == []
+    assert _runtime_providers(draft_tree)["local"]["base_url"] == \
+        "http://changed.test/v1"
+    assert _canvas_bytes(app, "draft-copy") != before["draft-copy"]
+    for tree_id in ("main", "other"):
+        assert _runtime_providers(_tree(app, tree_id))["local"]["base_url"] == \
+            "http://changed.test/v1"
+        assert _canvas_bytes(app, tree_id) != before[tree_id]
+    assert kernel_state(app).publisher.current.snapshot_revision != before_revision
+
+
+def test_model_update_with_empty_target_draft_succeeds_and_syncs_runtime(two_canvases):
+    """Model 路径：停用草稿保留运行时模型但 target 模型为空，更新模型时内核批次
+    必须按 ``draft_issues`` 接受它并同步运行时目录（保留空 target）。"""
+    app, client = two_canvases
+    draft = portable_tree_dict("draft-empty-targets")
+    draft["jev"] = None
+    for node in draft["root"]["nodes"]:
+        if node["type"] == "target":
+            node["models"] = []
+    created = client.post("/admin/trees", json=_strip_enabled(draft))
+    assert created.status_code == 201, created.text
+    draft_tree = _tree(app, "draft-empty-targets")
+    assert draft_tree.enabled is False
+    assert set(_runtime_models(draft_tree)) == {"fast"}
+    assert list(_target(draft_tree).models) == []
+
+    before_draft = _canvas_bytes(app, "draft-empty-targets")
+    before_main = _canvas_bytes(app, "main")
+    preview = client.put("/admin/models/fast", json={"upstream": "draft-upstream"})
+    assert preview.status_code == 409
+    affected = {item["id"]: item
+                for item in preview.json()["detail"]["affected_trees"]}
+    assert {"main", "draft-empty-targets"} <= set(affected)
+    assert affected["draft-empty-targets"]["enabled"] is False
+    assert affected["draft-empty-targets"]["usage"] == {
+        "targets": [], "runtime_catalog": True}
+
+    confirmed = client.put("/admin/models/fast", json={
+        "upstream": "draft-upstream",
+        "impact_confirmation": confirmation_from(preview),
+    })
+
+    assert confirmed.status_code == 200, confirmed.text
+    assert sorted(confirmed.json()["synced_trees"]) == [
+        "draft-empty-targets", "main"]
+    synced = _tree(app, "draft-empty-targets")
+    assert synced.enabled is False
+    assert _runtime_models(synced)["fast"]["upstream"] == "draft-upstream"
+    assert list(_target(synced).models) == []
+    assert _canvas_bytes(app, "draft-empty-targets") != before_draft
+    assert _runtime_models(_tree(app, "main"))["fast"]["upstream"] == "draft-upstream"
+    assert _canvas_bytes(app, "main") != before_main
+
+
 def test_provider_delete_is_blocked_by_db_and_canvas_refs_and_never_bypassable(
         two_canvases):
     app, client = two_canvases
@@ -1283,6 +1379,71 @@ def test_audit_failure_inside_transaction_rolls_back_everything(
     assert _audit_count(app) == before_audit
     assert kernel_state(app).publisher.current.snapshot_revision == before_revision
     assert _canvas_state(app, ("main", "other")) == before
+
+
+def test_reverse_compensation_accepts_pending_copy_candidate(
+        two_canvases, monkeypatch):
+    """反向补偿批次也包含待配置副本（空 target 模型）：内核必须接受原图并恢复字节。
+
+    修复前 ``_candidate_issues`` 对所有候选走启用级 ``tree_issues``：正向 provider
+    同步与反向补偿都会把待配置副本判成 ``target_models_required`` 422，导致目录写
+    失败或补偿失败（``catalog_sync_diverged``）。这里在 SQLite 审计处注入失败，
+    让内核正向提交后必须走真实反向批次，校验空 target 草稿原图仍被接受。
+    """
+    app, client = two_canvases
+    copied = client.post("/admin/trees/main/copy",
+                         json={"id": "draft-copy", "name": "待配置副本"})
+    assert copied.status_code == 201, copied.text
+    draft_doc = client.get("/admin/trees/draft-copy").json()["tree"]
+    assert draft_doc["enabled"] is False and draft_doc["root_token_id"] == 0
+    assert draft_doc["backends"]["models"] == []
+    assert all(node["models"] == [] for node in draft_doc["root"]["nodes"]
+               if node["type"] == "target")
+
+    tree_ids = ("main", "other", "draft-copy")
+    before = _canvas_state(app, tree_ids)
+    before_row = _db_row(app, "providers", "name", "local")
+    before_audit = _audit_count(app)
+
+    preview = client.put("/admin/providers/local",
+                         json={"base_url": "http://new.test/v1"})
+    assert preview.status_code == 409
+    assert "draft-copy" in {item["id"]
+                            for item in preview.json()["detail"]["affected_trees"]}
+    confirmation = confirmation_from(preview)
+
+    real_batch = app.state.core.replace_graph_batch
+    seen: list[list[tuple[str, bool, int]]] = []
+
+    async def spy_batch(writes):
+        reply = await real_batch(writes)
+        seen.append([(write["tree"].id, write["tree"].enabled,
+                      len(_target(write["tree"]).models))
+                     for write in writes])
+        return reply
+
+    monkeypatch.setattr(app.state.core, "replace_graph_batch", spy_batch)
+
+    def failing_record(self, ts, kind, detail):
+        raise RuntimeError(f"injected audit failure for {kind}")
+
+    monkeypatch.setattr(ChangeRepo, "record", failing_record)
+
+    failing_client = TestClient(app, raise_server_exceptions=False)
+    admin_session(failing_client)
+    response = failing_client.put("/admin/providers/local", json={
+        "base_url": "http://new.test/v1", "impact_confirmation": confirmation})
+
+    assert response.status_code == 500, response.text
+    # 正向批次 + 反向补偿批次：两次都真实经过内核 graph-batches 校验并通过。
+    assert len(seen) == 2
+    assert any(item[0] == "draft-copy" for item in seen[0])
+    assert any(item[0] == "draft-copy" and item[1] is False and item[2] == 0
+               for item in seen[1]), "反向补偿必须带着待配置副本原图，且内核接受空 target 草稿"
+    # 内核三幅画布（含待配置副本）全部恢复原字节；SQLite 目录/审计无写入。
+    assert _canvas_state(app, tree_ids) == before
+    assert _db_row(app, "providers", "name", "local") == before_row
+    assert _audit_count(app) == before_audit
 
 
 def test_compensation_failure_is_503_catalog_sync_diverged_after_db_rollback(
