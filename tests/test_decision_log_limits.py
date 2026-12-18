@@ -1,4 +1,10 @@
-"""Client example contract: public VictoriaLogs wire budget and cache budgets."""
+"""Client example contract: OSS example defaults, wire budget and cache budgets.
+
+OSS adaptation: the public example defaults to the in-memory store (a safe
+no-external-dependency default) and keeps the optional ``logging.victorialogs``
+block pointing at the neutral compose service name; that block remains subject
+to the VictoriaLogs client wire-budget contract.
+"""
 from __future__ import annotations
 
 import json
@@ -15,11 +21,11 @@ from router.decision_log_limits import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CORE_EXAMPLE_CONFIG = REPO_ROOT / "configs" / "core.example.json"
 
-def test_core_example_targets_public_victorialogs_with_a_client_wire_budget():
+def test_core_example_defaults_to_memory_with_a_public_victorialogs_wire_budget():
     raw = json.loads(CORE_EXAMPLE_CONFIG.read_text(encoding="utf-8"))["logging"]
     settings = parse_log_store(raw)
-    assert settings.store == "victorialogs"
-    assert settings.victorialogs_url == "http://vlsingle-vlogs.monitoring.svc.cluster.local:9428"
+    assert settings.store == "memory"
+    assert settings.victorialogs_url == "http://victorialogs:9428"
     assert settings.victorialogs_max_line_size_bytes == 256 * 1024
     assert settings.victorialogs_max_line_size_bytes < VICTORIA_LINE_LIMIT
     assert settings.victorialogs_level == "little"

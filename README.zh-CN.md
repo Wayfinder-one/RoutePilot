@@ -427,7 +427,7 @@ python3.11 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-**独立形态：内核 + 外围。** 内核通过 `ROUTER_CONFIG` 读取 `config.json`（可从 `configs/core.example.json` 起步，但要把 `graphs.directory` 指向本机可写目录，并且在没有外围接收口时使用 `logging.type=disabled`）；外围需要 `ROUTER_CORE_URL` 与自己的 SQLite 路径。没有 JEV Key 需要配置——托管 JEV 按目录 `token_id` 从 token-factory 取 Key（可选；不含 JEV 的图不需要它）：
+**独立形态：内核 + 外围。** 内核通过 `ROUTER_CONFIG` 读取 `config.json`（可从 `configs/core.example.json` 起步——它已默认 `logging.store = "memory"`——但要把 `graphs.directory` 指向本机可写目录，并且在没有外围接收口时使用 `logging.type=disabled`）；外围需要 `ROUTER_CORE_URL` 与自己的 SQLite 路径。没有 JEV Key 需要配置——托管 JEV 按目录 `token_id` 从 token-factory 取 Key（可选；不含 JEV 的图不需要它）：
 
 ```bash
 # 终端 1 —— 决策内核（默认端口 8400）
@@ -469,7 +469,7 @@ v7 standalone 部署是 `scripts/docker/compose.yml` 的双服务 compose：
 
 - **`core`** —— 决策内核。只读挂载 `core-config.json` 与 **`core-graphs` 卷到 `/data/graphs`**，该卷就是 Core PVC 根目录：图 JSON（`graphs/`）与托管 JEV 目录 `jev-services.json` 都在这一个卷下。token-factory 管理凭据来自环境（`ROUTER_TOKEN_FACTORY_BASE_URL` / `ROUTER_TOKEN_FACTORY_ADMIN_TOKEN` / `ROUTER_TOKEN_FACTORY_ADMIN_USER_ID`）；部署中**任何地方都没有 JEV Key**。
 - **`console`** —— 控制台/SQLite/standalone 数据面。只读挂载**同一份** `core-config.json`（providers/时段/日志存储——v7「与内核同一份 core.json」模型）与自己的 `console-data` 卷（SQLite）。它运行两个监听：公开监听**只发布到宿主回环**（默认 `127.0.0.1:8401`），内部事件接收监听是容器端口 8400、**永不发布**。
-- **可选 VictoriaLogs** —— profile 门控的 `victorialogs` 服务（`docker compose --profile victorialogs up -d`），自带卷。启用方式：在 `core-config.json` 加 `"store": "victorialogs"` 与 `logging.victorialogs` 块（`{"url": "http://victorialogs:9428"}`）——这些是 Console 独占字段、内核忽略——并仅在存储需要 Basic auth 时设置 `ROUTER_VICTORIALOGS_USERNAME`/`ROUTER_VICTORIALOGS_PASSWORD`。默认 `docker compose up` 不依赖它。
+- **可选 VictoriaLogs** —— profile 门控的 `victorialogs` 服务（`docker compose --profile victorialogs up -d`），自带卷。随仓库提供的 `configs/core.example.json` 默认 `logging.store = "memory"`（安全、无外部依赖），并包含可选的 `logging.victorialogs` 块，指向中立的 compose 服务名 `http://victorialogs:9428`；内核忽略这两者。启用方式：**在 `core-config.json` 的 `logging` 块内**设置 `"store": "victorialogs"`，启动该 profile 服务，并仅在存储需要 Basic auth 时设置 `ROUTER_VICTORIALOGS_USERNAME`/`ROUTER_VICTORIALOGS_PASSWORD`。默认 `docker compose up` 不依赖它。
 - **密钥** —— token-factory 管理凭据与管理员账号经环境从 shell/CI 密钥库注入（`env.compose.example` 记录全部变量，只含非秘密值）。token-factory base URL 为空即「未配置」：令牌目录与托管 JEV 取 Key 返回 503，不含 JEV 的图照常服务。
 - **`docker-build.sh` 守卫** —— 发布镜像只能从干净的 `main` 检出版本构建：脚本在任何 rsync/SSH 步骤之前拒绝离分支、脏工作区或存在未跟踪运行时源（`router/`、`configs/`、`scripts/docker/`、`scripts/apply_default_routing_tree.py`）的构建。镜像从锁定的 `requirements.lock` 安装依赖。
 
@@ -495,6 +495,8 @@ docker compose --env-file .env -f scripts/docker/compose.yml up -d
 ```
 
 示例地址指向 compose 中 peripheral 服务的**内部**监听（`console:8400`），与 `configs/core.example.json`、`scripts/docker/core-config.json` 一致；该容器端口永不发布。本机快速开始形态下外围内部监听默认为 `127.0.0.1:8402`，应使用 `http://127.0.0.1:8402/internal/v1/decision-logs`；公开的 8401 控制台端口对该路径返回 404。没有可达接收口时保持 `logging.type=disabled`。
+
+`configs/core.example.json` 随仓库默认 `logging.store = "memory"`——安全、不依赖外部服务——并保留可选的 `logging.victorialogs` 块，指向中立的 compose 服务名 `http://victorialogs:9428`（超时 3000 ms、客户端单行预算 256 KiB、level 为 `little`）。要启用 VictoriaLogs，**在 `logging` 块内**（不是顶层）设置 `"store": "victorialogs"`，启动 `victorialogs` profile 服务，并只通过 `ROUTER_VICTORIALOGS_USERNAME` / `ROUTER_VICTORIALOGS_PASSWORD` 提供凭据。
 
 | 内核 `config.json` 字段 | 默认值 | 说明 |
 |---|---|---|

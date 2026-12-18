@@ -427,7 +427,7 @@ python3.11 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-**Standalone: kernel + peripheral.** The kernel reads `config.json` through `ROUTER_CONFIG` (start from `configs/core.example.json`, but point `graphs.directory` at a writable local directory and use `logging.type=disabled` unless a peripheral receiver is reachable); the peripheral needs `ROUTER_CORE_URL` and its SQLite path. There is no JEV key to configure — managed JEV resolves keys from token-factory by catalog `token_id` (optional; graphs without JEV work without it):
+**Standalone: kernel + peripheral.** The kernel reads `config.json` through `ROUTER_CONFIG` (start from `configs/core.example.json` — it already defaults to `logging.store = "memory"` — but point `graphs.directory` at a writable local directory and use `logging.type=disabled` unless a peripheral receiver is reachable); the peripheral needs `ROUTER_CORE_URL` and its SQLite path. There is no JEV key to configure — managed JEV resolves keys from token-factory by catalog `token_id` (optional; graphs without JEV work without it):
 
 ```bash
 # Terminal 1 — decision kernel (default port 8400)
@@ -469,7 +469,7 @@ The v7 standalone deployment is the two-service compose in `scripts/docker/compo
 
 - **`core`** — the decision kernel. Mounts `core-config.json` read-only and the **`core-graphs` volume at `/data/graphs`**, which is the Core PVC root: graph JSON under `graphs/` and the managed JEV catalog `jev-services.json` both live under this one volume. Token-factory management credentials come from the environment (`ROUTER_TOKEN_FACTORY_BASE_URL` / `ROUTER_TOKEN_FACTORY_ADMIN_TOKEN` / `ROUTER_TOKEN_FACTORY_ADMIN_USER_ID`); there is **no JEV key anywhere** in the deployment.
 - **`console`** — console/SQLite/standalone data plane. Mounts the **same** `core-config.json` read-only (providers/time periods/logging store — the v7 "same core.json as the kernel" model) and its own `console-data` volume for SQLite. It runs two listeners: the public one published **only on host loopback** (`127.0.0.1:8401` by default) and the internal event receiver on container port 8400, **never published**.
-- **Optional VictoriaLogs** — a profile-gated `victorialogs` service (`docker compose --profile victorialogs up -d`) with its own volume. Enable it by adding `"store": "victorialogs"` plus a `logging.victorialogs` block (`{"url": "http://victorialogs:9428"}`) to `core-config.json` — Console-only fields the kernel ignores — and setting `ROUTER_VICTORIALOGS_USERNAME`/`ROUTER_VICTORIALOGS_PASSWORD` only when the store needs Basic auth. Default `docker compose up` has no dependency on it.
+- **Optional VictoriaLogs** — a profile-gated `victorialogs` service (`docker compose --profile victorialogs up -d`) with its own volume. The shipped `configs/core.example.json` defaults to `logging.store = "memory"` (safe, no external dependency) and includes the optional `logging.victorialogs` block pointing at the neutral compose service name `http://victorialogs:9428`; the kernel ignores both. To enable it, set `"store": "victorialogs"` **inside the `logging` block** of `core-config.json`, start the profile service, and set `ROUTER_VICTORIALOGS_USERNAME`/`ROUTER_VICTORIALOGS_PASSWORD` only when the store needs Basic auth. Default `docker compose up` has no dependency on it.
 - **Secrets** — token-factory admin credentials and the admin account come from the shell/CI secret store via the environment (`env.compose.example` documents every variable, non-secret values only). An empty token-factory base URL means "not configured": the token catalog and managed-JEV key lookup answer 503 while graphs without JEV keep serving.
 - **`docker-build.sh` guards** — release images build only from a clean `main` checkout: the script refuses to run off-branch, with a dirty worktree, or with untracked runtime sources (`router/`, `configs/`, `scripts/docker/`, `scripts/apply_default_routing_tree.py`), before any rsync/SSH step. The image installs from the pinned `requirements.lock`.
 
@@ -495,6 +495,8 @@ The **kernel** is configured by `config.json` (path via `ROUTER_CONFIG`, default
 ```
 
 The sample URL targets the compose peripheral service's **internal** listener (`console:8400`), matching `configs/core.example.json` and `scripts/docker/core-config.json`; that container port is never published. In the local Quick start layout the console's internal listener defaults to `127.0.0.1:8402`, so use `http://127.0.0.1:8402/internal/v1/decision-logs`; the public 8401 console port answers 404 for the receiver. When no receiver is reachable keep `logging.type=disabled`.
+
+`configs/core.example.json` ships with `logging.store = "memory"` — the safe, no-external-dependency default — and keeps the optional `logging.victorialogs` block pointing at the neutral compose service name `http://victorialogs:9428` (timeout 3000 ms, 256 KiB client line budget, level `little`). To enable VictoriaLogs, set `"store": "victorialogs"` **inside the `logging` block** (not at the top level), start the `victorialogs` profile service, and supply credentials only through `ROUTER_VICTORIALOGS_USERNAME` / `ROUTER_VICTORIALOGS_PASSWORD`.
 
 | Kernel `config.json` field | Default | Purpose |
 |---|---|---|

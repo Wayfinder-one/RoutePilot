@@ -12,9 +12,9 @@
     "type": "routepilot",
     "url": "http://console:8400/internal/v1/decision-logs",
     "timeout_ms": 1000,
-    "store": "victorialogs",
+    "store": "memory",
     "victorialogs": {
-      "url": "http://vlsingle-vlogs.monitoring.svc.cluster.local:9428",
+      "url": "http://victorialogs:9428",
       "timeout_ms": 3000,
       "max_line_size_bytes": 262144,
       "level": "little"
