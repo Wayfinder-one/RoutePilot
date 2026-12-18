@@ -68,9 +68,11 @@ const KIND_KEYS = {
 };
 
 /* runtime_mismatch 的资源类型 → i18n 文案键（字面量键便于 i18n 死键检查）。
-   JSON 目录没有模型目录（模型不比较），因此不再有 model 条目。 */
+   漂移来源：provider / model / period 对比外围 SQLite 数据库目录；jev /
+   jev_window 对比内核托管的 JEV 目录。模型比较已恢复（profile 按叶子提示）。 */
 const MISMATCH_KIND_KEYS = {
   provider: 'cv.tryMismatchKind.provider',
+  model: 'cv.tryMismatchKind.model',
   jev: 'cv.tryMismatchKind.jev',
   jev_window: 'cv.tryMismatchKind.jevWindow',
   period: 'cv.tryMismatchKind.period'
@@ -471,7 +473,8 @@ function factHTML(labelKey, value) {
   return '<span class="rtc-try-fact"><i>' + esc(t(labelKey)) + '</i><b>' + esc(value) + '</b></span>';
 }
 
-/* 画布快照与全局 JSON 目录的差异只是 hint：展示资源/字段与两侧值，
+/* 画布快照与目录（SQLite 数据库目录 / Core 托管 JEV 目录）的差异只是 hint：
+   展示资源/字段与两侧值，
    绝不把它升级为运行失败或重跑语义。值可能很长（instructions/state_template/
    大 profile），单行只展示截断预览；完整值不进 DOM，避免撑爆提示行。 */
 const MISMATCH_VALUE_MAX = 120;
@@ -496,6 +499,14 @@ function mismatchKind(params) {
   return kindKey ? t(kindKey) : String(params.resource || '');
 }
 
+/* 目录侧来源文案与后端 issue_presenter 一致：JEV/窗口来自 Core 托管目录，
+   其余（provider/model/period）来自外围 SQLite 数据库目录。 */
+function mismatchSource(params) {
+  return params.resource === 'jev' || params.resource === 'jev_window'
+    ? t('cv.tryMismatchSourceJev')
+    : t('cv.tryMismatchSourceSqlite');
+}
+
 /* 目录提示行：params 形状由后端 consistency._hint 决定
    （resource/id/field/canvas/catalog）。 */
 function mismatchRow(item) {
@@ -505,6 +516,7 @@ function mismatchRow(item) {
   });
   const values = tf('cv.tryMismatchValues', {
     canvas: mismatchPreview(params.canvas),
+    source: mismatchSource(params),
     catalog: mismatchPreview(params.catalog)
   });
   return '<div class="rtc-try-cmp"><span class="rtc-try-note is-warn">' +

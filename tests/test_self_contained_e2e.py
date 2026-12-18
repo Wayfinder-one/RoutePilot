@@ -340,12 +340,20 @@ def test_admin_try_uses_json_backends_jev_window_and_periods(json_only):
     body = response.json()
     assert body["outcome"]["model"] == "fast"
     assert body["outcome"]["target_id"] == "fast-target"
-    # 空目录（无 core.json）：画布声明的 provider/JEV/时段都不在目录里 → 全部是
-    # hint 级差异提示，不阻塞执行；具体字段由 tests/test_runtime_consistency.py 精确覆盖。
+    # 开源混合目录：provider/model/时段对比 SQLite，JEV 对比 Core 托管目录。
+    # 这个夹具只把执行目录（provider base_url 与 fast 模型）种进 SQLite，没有同步
+    # key_env / model profile / 时段；JEV 托管目录与画布一致。差异只是 hint 级提示，
+    # 不阻塞执行；精确字段由 tests/test_runtime_consistency.py 覆盖。
     assert body["warnings"]
     assert {item["code"] for item in body["warnings"]} == {"runtime_mismatch"}
-    assert all(item["level"] == "hint" and item["params"]["catalog"] is None
-               for item in body["warnings"])
+    assert all(item["level"] == "hint" for item in body["warnings"])
+    drifts = {(item["params"]["resource"], item["params"]["field"])
+              for item in body["warnings"]}
+    assert ("provider", "key_env") in drifts
+    assert ("model", "profile.capability") in drifts
+    assert ("period", "name") in drifts
+    assert not [item for item in body["warnings"]
+                if item["params"]["resource"] in ("jev", "jev_window")]
     # 时段来自 JSON：trace 的 time 事件列出活动时段，条件节点命中 peak。
     time_events = [item for item in body["trace"] if item["event"] == "time"]
     assert time_events and "peak" in time_events[0].get("active_periods", [])
