@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -155,10 +156,14 @@ def canonical_bytes(tree_id: str, document: dict, path: Path) -> bytes:
 
 
 def write_atomic(path: Path, content: bytes) -> None:
+    # mkstemp 默认 0600：迁移必须沿用源文件权限，否则以其它 UID 运行的 core
+    # （如容器里的 10001）会读不到图文档。
+    mode = stat.S_IMODE(path.stat().st_mode)
     handle, temp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(handle, "wb") as stream:
             stream.write(content)
+        os.chmod(temp, mode)
         os.replace(temp, path)
     except BaseException:
         Path(temp).unlink(missing_ok=True)

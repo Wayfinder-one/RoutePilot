@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -105,6 +107,23 @@ def test_write_produces_canonical_v5_and_is_idempotent(tmp_path):
     assert second.returncode == 0, second.stderr
     assert "跳过（已是 v5）" in second.stdout
     assert path.read_bytes() == first, "the second run rewrote an already-v5 file"
+
+
+@pytest.mark.parametrize("mode", [0o640, 0o600, 0o644])
+def test_write_preserves_source_file_mode(tmp_path, mode):
+    """迁移写盘保留源文件权限：``mkstemp`` 默认 0600，不能让 core（其它 UID）读不到图。"""
+    path = write(tmp_path / "finance.json",
+                 v4_document(departments=["财务部"], enabled=True, default=True))
+    os.chmod(path, mode)
+
+    result = run("--dir", str(tmp_path), "--map", "财务部=2", "--write")
+
+    assert result.returncode == 0, result.stderr
+    actual = stat.S_IMODE(path.stat().st_mode)
+    assert actual == mode, f"migration dropped source file mode: {oct(actual)}"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert document["version"] == 5
+    assert document["token_ids"] == [2]
 
 
 def test_unmapped_department_aborts_without_writing(tmp_path):
