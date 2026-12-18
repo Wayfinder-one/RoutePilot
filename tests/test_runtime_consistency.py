@@ -35,6 +35,7 @@ from router.control.consistency import runtime_mismatch_issues
 from router.jev.config import DEFAULT_STATE_TEMPLATE
 from router.routing.graph.validate import Issue
 from tests.routing_fixtures import (
+    admin_session,
     default_graph_dir,
     default_tree,
     kernel_state,
@@ -111,9 +112,12 @@ def _instance(path, monkeypatch, *, catalog=None, document=None, jev_rows=None):
     app = _split_app(settings, graph_dir, calls, [json.loads(
         json.dumps(document if document is not None else _portable_document()))],
         jev_rows=rows)
+    # 开源保留账号门（spec §4.3.4）：/admin 读路径像浏览器一样带真实会话。
+    client = TestClient(app)
+    admin_session(client)
     return SimpleNamespace(
         settings=settings, graph_dir=graph_dir,
-        app=app, client=TestClient(app), calls=calls)
+        app=app, client=client, calls=calls)
 
 
 def _runtime(instance):

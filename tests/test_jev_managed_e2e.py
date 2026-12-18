@@ -25,6 +25,7 @@ from router.core_config import CoreSettings, LogSinkSettings
 from router.jev.config import DEFAULT_STATE_TEMPLATE
 from router.routing.tree import tree_from_dict
 from tests.routing_fixtures import (
+    admin_session,
     core_app_for,
     default_graph_dir,
     test_settings,
@@ -203,6 +204,9 @@ class Stack:
             core_transport=core_app_for(tmp_path, app=self.kernel),
         )
         self.client = TestClient(self.console, raise_server_exceptions=False)
+        # 开源保留账号门（spec §4.3.4）：控制台侧的 /admin/jev* 代理像浏览器
+        # 一样带真实 /admin/login 会话。
+        admin_session(self.client)
         self.kernel_client = TestClient(self.kernel, raise_server_exceptions=False)
 
     def _kernel(self):
@@ -222,6 +226,7 @@ class Stack:
             core_transport=core_app_for(self.tmp_path, app=self.kernel),
         )
         self.client = TestClient(self.console, raise_server_exceptions=False)
+        admin_session(self.client)
         self.kernel_client = TestClient(self.kernel, raise_server_exceptions=False)
 
 

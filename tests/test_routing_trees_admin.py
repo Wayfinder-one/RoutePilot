@@ -22,6 +22,7 @@ from router.store.file_batch import replace_staged
 from router.store.routing_trees import GraphStorageError
 from tests.routing_fixtures import (
     GRAPH_CANVAS,
+    admin_session,
     core_app,
     core_app_for,
     default_graph_dir,
@@ -55,7 +56,10 @@ def app(tmp_path):
 
 @pytest.fixture
 def client(app):
-    return TestClient(app)
+    # 开源保留账号门（spec §4.3.4）：/admin 写路径像浏览器一样带真实会话。
+    client = TestClient(app)
+    admin_session(client)
+    return client
 
 
 def create_tree(client, raw):

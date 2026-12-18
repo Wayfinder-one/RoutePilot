@@ -3,13 +3,14 @@
 覆盖：
 1. 无本地存储（仅图目录里一份自包含 JSON）启动快照；
 2. ``/admin/try`` 的 backend URL、upstream、capability、JEV、窗口、时段全部来自 JSON；
-3. ``/v1/chat/completions`` Auto 路由真实到达 JSON 指定的 mock 上游；
-   外围执行凭据使用调用方的原 ``Authorization`` 直通（``key_env`` 仅兼容保留、不再解析）；
+3. ``/v1/chat/completions`` Auto 路由真实到达 JSON 指定的 mock 上游；开源保留的
+   公开入口执行凭据只来自外围 SQLite 目录行（spec §6.3：调用方 ``Authorization``
+   与 ``key_env`` 环境变量都不被读取，两条凭据通道绝不互回退）；
 5. 导出 bytes 在第二个实例恢复后结果一致；
 6. 文件 / API envelope / tree / snapshot content 中均无密钥样本；
 7. Task 11 最终验收：JSON 选择 ``jev-a`` + ``fast`` 后真实 mock JEV/模型调用成功、
    导出字节单独复制即可复现同一 ``tree_revision``/快照内容、Auto 只读 JSON
-   （执行目录也只读 core.json）、全流程无密钥材料泄漏。
+   （执行目录也只读发布图声明 + SQLite 目录）、全流程无密钥材料泄漏。
 """
 from __future__ import annotations
 
@@ -24,8 +25,11 @@ from fastapi.testclient import TestClient
 
 from router.jev.config import DEFAULT_STATE_TEMPLATE
 from router.control.publishing import build_snapshot_for_tree
+from router.store.db import connect, migrate
 from router.store.routing_trees import RoutingTreeRepo
 from tests.routing_fixtures import (
+    admin_session,
+    seed_execution_catalog,
     write_managed_jev_catalog,
     default_graph_dir,
     default_tree,
@@ -39,10 +43,13 @@ from router.routing.tree import tree_from_dict
 UPSTREAM_ORIGIN = "http://json-only.test"
 JEV_ORIGIN = "http://jev-json.test"
 #: Decoy: the retired shared Provider Key env is still exported by these tests,
-#: so any read of it (instead of the inbound Authorization) fails an assertion.
+#: so any read of it (instead of the SQLite catalog credential) fails an assertion.
 ENV_SECRET = "sk-env-json-secret"
-#: The only data-plane credential: the caller's own Authorization, forwarded as-is.
+#: The only data-plane credential the public entry may use: the seeded SQLite
+#: Provider catalog row (spec §6.3 — the caller's Authorization never reaches
+#: the upstream through the public entry).
 USER_AUTHORIZATION = "Bearer caller-key"
+EXEC_CATALOG_KEY = "sk-exec-catalog-demo"
 PERIODS = ("peak", "normal", "offpeak")
 
 
@@ -147,6 +154,28 @@ def _catalog_settings(path):
     return test_settings(path, config_path=str(config_path))
 
 
+def seed_public_execution_catalog(settings, document):
+    """开源保留（spec §4.3.2/§6.3）：公开 ``/v1`` 的执行目录是外围 SQLite。
+
+    把所装画布运行配置里的 provider/base_url 与逻辑模型种进这个目录，公开入口
+    的 ``sqlite_backend_for_decision`` 才能解析出 Backend；凭据只来自目录行
+    （演示 Key），调用方 ``Authorization`` 与 ``key_env`` 环境变量都不参与。
+    内部可信入口仍读 core.json，两条通道互不回退。
+    """
+    backends = document["backends"]
+    provider_row = backends["providers"][0]
+    conn = connect(settings.db_path)
+    try:
+        migrate(conn)
+        seed_execution_catalog(
+            conn, provider=provider_row["name"],
+            base_url=provider_row["base_url"], key=EXEC_CATALOG_KEY,
+            models=[(item["id"], item["upstream"], "{}")
+                    for item in backends["models"]])
+    finally:
+        conn.close()
+
+
 def _install_document(graph_dir, document, *, enable: bool = True) -> None:
     repo = RoutingTreeRepo(graph_dir)
     repo.initialize()
@@ -203,6 +232,7 @@ def _instance(path, monkeypatch, documents=(), *, active_id: str | None = None):
     path.mkdir(parents=True, exist_ok=True)
     settings = _catalog_settings(path)
     graph_dir = default_graph_dir(path)
+    installed = list(documents) or [_portable_document()]
     if documents:
         repo = RoutingTreeRepo(graph_dir)
         repo.initialize()
@@ -213,12 +243,15 @@ def _instance(path, monkeypatch, documents=(), *, active_id: str | None = None):
             payload["enabled"] = is_active
             payload["default"] = is_active
             repo.create(tree_from_dict(payload))
+    seed_public_execution_catalog(settings, installed[-1])
     calls = {"jev": [], "upstream": []}
-    app = _split_app(settings, graph_dir, calls,
-                     list(documents) or [_portable_document()])
+    app = _split_app(settings, graph_dir, calls, installed)
+    # 开源保留账号门（spec §4.3.4）：/admin 路径像浏览器一样带真实会话。
+    client = TestClient(app)
+    admin_session(client)
     return SimpleNamespace(
         settings=settings, graph_dir=graph_dir,
-        app=app, client=TestClient(app), calls=calls)
+        app=app, client=client, calls=calls)
 
 
 def _instance_from_export(path, monkeypatch, tree_id: str, payload: bytes):
@@ -231,12 +264,16 @@ def _instance_from_export(path, monkeypatch, tree_id: str, payload: bytes):
     repo = RoutingTreeRepo(graph_dir)
     repo.initialize()
     (repo.graphs / f"{tree_id}.json").write_bytes(payload)
+    document = json.loads(payload)
+    seed_public_execution_catalog(settings, document)
     calls = {"jev": [], "upstream": []}
     # 第二个实例只有导出的画布字节 + 自己的托管目录（目录不随画布导出）。
-    app = _split_app(settings, graph_dir, calls, [json.loads(payload)])
+    app = _split_app(settings, graph_dir, calls, [document])
+    client = TestClient(app)
+    admin_session(client)
     return SimpleNamespace(
         settings=settings, graph_dir=graph_dir,
-        app=app, client=TestClient(app), calls=calls)
+        app=app, client=client, calls=calls)
 
 
 @pytest.fixture
@@ -245,10 +282,15 @@ def json_only(tmp_path, monkeypatch):
     monkeypatch.setenv("JSON_PROVIDER_API_KEY", ENV_SECRET)
     settings = _catalog_settings(tmp_path)
     graph_dir = default_graph_dir(tmp_path)
-    _install_document(graph_dir, _portable_document())
+    document = _portable_document()
+    _install_document(graph_dir, document)
+    seed_public_execution_catalog(settings, document)
     calls = {"jev": [], "upstream": []}
     app = _split_app(settings, graph_dir, calls)
-    return app, TestClient(app), graph_dir, calls
+    # 开源保留账号门（spec §4.3.4）：/admin 路径像浏览器一样带真实会话。
+    client = TestClient(app)
+    admin_session(client)
+    return app, client, graph_dir, calls
 
 
 def test_empty_database_snapshot_reads_everything_from_json(json_only):
@@ -266,16 +308,21 @@ def test_empty_database_snapshot_reads_everything_from_json(json_only):
             kernel_state(app).publisher.current.default_snapshot.jev_context_tokens) == (1024, 4096)
     assert [period.name for period in kernel_state(app).publisher.current.default_snapshot.time_periods] == list(PERIODS)
 
-    # 管理面目录只投影 core.json：providers 段原样投影；未声明的 jev/时段段为空。
+    # 管理面目录是开源保留的 SQLite 目录（不是 core.json 投影）：providers 是
+    # 种入的公开执行目录行（key_present/key_source 只是派生状态，无密钥值）；
+    # 时段表在全新实例上播种默认三条；JEV 来自 Core 托管目录（夹具两条服务）。
     assert client.get("/admin/providers").json()["providers"] == [{
         "name": "local", "base_url": UPSTREAM_ORIGIN + "/v1",
-        "key_env": "JSON_PROVIDER_API_KEY", "reasoning_format": "openai",
+        "key_env": "", "reasoning_format": "openai",
+        "key_present": True, "key_source": "stored",
     }]
     jev = client.get("/admin/jev").json()
     assert [item["id"] for item in jev["services"]] == [
         "default", "json-jev-service"]
     assert jev["revision"]
-    assert client.get("/admin/time-periods").json()["periods"] == []
+    assert [period["name"] for period in
+            client.get("/admin/time-periods").json()["periods"]] == [
+        "白天", "夜间", "周末"]
 
 
 def test_admin_try_uses_json_backends_jev_window_and_periods(json_only):
@@ -318,10 +365,12 @@ def test_admin_try_uses_json_backends_jev_window_and_periods(json_only):
 
 
 def test_auto_routing_reaches_the_json_mock_upstream(json_only):
-    """Auto 决策来自 JSON 画布；执行目录（core.json）与画布一致后由外围调用上游。"""
+    """Auto 决策来自 JSON 画布；公开执行目录（SQLite）种入画布声明的
+    provider/base_url/模型后由外围调用上游。"""
     _app, client, _graph_dir, calls = json_only
-    # Provider Key 与执行目录只属于外围：core.json 的 provider 必须与内核决策的
-    # provider/base_url 一致，否则 503 execution_catalog_mismatch（不调用上游）。
+    # 开源保留（spec §4.3.2/§6.3）：公开 /v1 的执行目录是外围 SQLite——画布声明的
+    # provider/base_url/逻辑模型必须与目录行逐字一致，否则 503
+    # execution_catalog_mismatch（不调用上游）。
 
     response = client.post(
         "/v1/chat/completions",
@@ -335,8 +384,10 @@ def test_auto_routing_reaches_the_json_mock_upstream(json_only):
     upstream = calls["upstream"][-1]
     assert upstream["url"] == UPSTREAM_ORIGIN + "/v1/chat/completions"
     assert upstream["body"]["model"] == "json-upstream"
-    # 原用户 Authorization 原样到达上游；退役的共享 Provider Key 一个字节都不出现。
-    assert upstream["authorization"] == USER_AUTHORIZATION
+    # 公开入口的凭据只来自种入的 SQLite 目录行；调用方 Authorization 与
+    # key_env 环境变量都不被读取（spec §6.3：两通道绝不互回退）。
+    assert upstream["authorization"] == f"Bearer {EXEC_CATALOG_KEY}"
+    assert upstream["authorization"] != USER_AUTHORIZATION
     assert ENV_SECRET not in (upstream["authorization"] or "")
 
 
@@ -374,6 +425,7 @@ def test_exported_json_restores_in_a_second_empty_database(tmp_path, monkeypatch
     assert kernel_state(app_two).publisher.current.default_snapshot.jev.model == kernel_state(app_one).publisher.current.default_snapshot.jev.model
 
     client_two = TestClient(app_two)
+    admin_session(client_two)
     response = client_two.post("/admin/try", json={
         "tree_id": "portable", "text": "帮我分析这段复杂代码",
         "now": "2026-11-20T10:00:00+08:00",
@@ -398,10 +450,12 @@ def test_no_secret_leaks_into_files_api_or_snapshot(json_only):
         assert ENV_SECRET not in payload
         assert "api_key\":" not in payload
     provider = client.get("/admin/providers").json()["providers"][0]
-    # 目录投影只含四个非密钥字段：没有任何 key_source/api_key 派生材料。
+    # SQLite 目录投影只含非密钥字段 + key_present/key_source 派生状态：
+    # 没有任何 api_key 值；种入行的 key_env 为空（诱饵环境变量不参与）。
     assert provider == {
         "name": "local", "base_url": UPSTREAM_ORIGIN + "/v1",
-        "key_env": "JSON_PROVIDER_API_KEY", "reasoning_format": "openai",
+        "key_env": "", "reasoning_format": "openai",
+        "key_present": True, "key_source": "stored",
     }
 
     assert ENV_SECRET not in kernel_state(app).publisher.current.default_snapshot.content
@@ -504,8 +558,8 @@ def test_acceptance_json_selects_jev_a_and_fast_and_calls_succeed(tmp_path, monk
     assert calls["jev"], "JEV 调用没有到达 JSON 声明的 jev-a 端点"
     assert calls["jev"][0]["model"] == "json-jev"
 
-    # 真实调用 2：外围执行目录（core.json）与画布声明一致后，Auto 路由到达
-    # JSON 声明的上游；Provider Key 由外围按 core.json 的 key_env 从环境解析。
+    # 真实调用 2：公开执行目录（SQLite）种入画布声明的 provider/base_url/模型后，
+    # Auto 路由到达 JSON 声明的上游；凭据只来自目录行（演示 Key）。
     answered = client.post(
         "/v1/chat/completions",
         headers={"Authorization": USER_AUTHORIZATION},
@@ -514,8 +568,10 @@ def test_acceptance_json_selects_jev_a_and_fast_and_calls_succeed(tmp_path, monk
     assert calls["upstream"], "Auto 路由没有到达 JSON 上游"
     assert calls["upstream"][-1]["url"] == UPSTREAM_ORIGIN + "/v1/chat/completions"
     assert calls["upstream"][-1]["body"]["model"] == "json-upstream"
-    # 原用户 Authorization 原样到达上游，从不进入内核/决策事件。
-    assert calls["upstream"][-1]["authorization"] == USER_AUTHORIZATION
+    # 公开入口的凭据只来自 SQLite 目录行；调用方 Authorization 从不进入
+    # 上游/内核/决策事件（spec §6.3：两通道绝不互回退）。
+    assert calls["upstream"][-1]["authorization"] == f"Bearer {EXEC_CATALOG_KEY}"
+    assert calls["upstream"][-1]["authorization"] != USER_AUTHORIZATION
 
 
 def test_acceptance_exported_bytes_alone_reproduce_the_snapshot(tmp_path, monkeypatch):
@@ -546,14 +602,16 @@ def test_acceptance_exported_bytes_alone_reproduce_the_snapshot(tmp_path, monkey
 
 
 def test_acceptance_auto_reads_json_catalog_only(tmp_path, monkeypatch):
-    """③ 第二个实例：Auto 的执行目录与决策都只读 JSON/core.json（无本地存储）。"""
+    """③ 第二个实例：Auto 的决策与上游地址只读画布 JSON；执行凭据来自种入的
+    SQLite 目录行（无本地存储目录，开源保留公开入口）。"""
     first = _instance(tmp_path / "first", monkeypatch,
                       documents=[_acceptance_document()])
     exported = _export_bytes(first.graph_dir)
     second = _instance_from_export(
         tmp_path / "second", monkeypatch, "portable", exported)
 
-    # Auto：决策来自画布 JSON，执行配置来自 core.json；没有任何数据库目录参与。
+    # Auto：决策与上游地址来自画布 JSON；开源保留（spec §4.3.2）的执行目录是
+    # 外围 SQLite，凭据只来自目录行；没有任何 token 身份/内核数据库参与。
     auto = second.client.post(
         "/v1/chat/completions",
         headers={"Authorization": USER_AUTHORIZATION},
@@ -561,8 +619,10 @@ def test_acceptance_auto_reads_json_catalog_only(tmp_path, monkeypatch):
     assert auto.status_code == 200, auto.text
     assert second.calls["upstream"][-1]["url"] == UPSTREAM_ORIGIN + "/v1/chat/completions"
     assert second.calls["upstream"][-1]["body"]["model"] == "json-upstream"
-    # 凭据来自调用方 Authorization，与 core.json 的 key_env 环境变量无关。
-    assert second.calls["upstream"][-1]["authorization"] == USER_AUTHORIZATION
+    # 凭据来自 SQLite 目录行；调用方 Authorization 与 key_env 环境变量都不参与。
+    assert second.calls["upstream"][-1]["authorization"] == f"Bearer {EXEC_CATALOG_KEY}"
+    assert second.calls["upstream"][-1]["authorization"] != USER_AUTHORIZATION
+    assert ENV_SECRET not in (second.calls["upstream"][-1]["authorization"] or "")
     assert second.calls["jev"], "Auto 没有使用 JSON 声明的 jev-a"
     assert second.calls["jev"][0]["model"] == "json-jev"
 
@@ -570,20 +630,25 @@ def test_acceptance_auto_reads_json_catalog_only(tmp_path, monkeypatch):
 def test_acceptance_whole_flow_never_leaks_secret_material(tmp_path, monkeypatch):
     """⑥ 全流程（try + Auto + 目录读取）不把密钥材料写进文件/API/快照内容。"""
     monkeypatch.setenv("JSON_PROVIDER_API_KEY", ENV_SECRET)
-    # 画布声明的 key_env 必须在场（fail-closed）；值只是可用性标记，
-    # 不进入任何快照内容/事件/文件。
+    # 退役的 ROUTER_JEV_API_KEY 仍作为诱饵导出：v7 不再读取它（JEV Key 由内核
+    # 按托管目录 token_id 向 token-factory 解析），它不进入任何快照/事件/文件。
     monkeypatch.setenv("ROUTER_JEV_API_KEY", "test-jev-key")
     base = tmp_path / "secrets"
     base.mkdir()
     settings = _catalog_settings(base)
     graph_dir = default_graph_dir(base)
-    _install_document(graph_dir, _portable_document())
+    document = _portable_document()
+    _install_document(graph_dir, document)
+    seed_public_execution_catalog(settings, document)
     calls = {"jev": [], "upstream": []}
     app = _split_app(settings, graph_dir, calls)
+    # 开源保留账号门（spec §4.3.4）：/admin 路径像浏览器一样带真实会话。
     client = TestClient(app)
+    admin_session(client)
 
-    # 内核快照不持有 Provider Key；JEV Key 只来自服务 key_env 指向的环境变量，
-    # 且（见下方断言）不进入快照内容/事件/文件。
+    # 内核快照不持有 Provider Key；JEV Key 由内核按托管目录 token_id 向
+    # token-factory 解析（测试 mock 返回 test-jev-key），且（见下方断言）
+    # 不进入快照内容/事件/文件。
     snapshot = kernel_state(app).publisher.current.default_snapshot
     assert snapshot.backends["fast"].headers == {}
     assert snapshot.jev.api_key == "test-jev-key"
@@ -598,13 +663,14 @@ def test_acceptance_whole_flow_never_leaks_secret_material(tmp_path, monkeypatch
         headers={"Authorization": USER_AUTHORIZATION},
         json={"messages": [{"role": "user", "content": "帮我分析这段复杂代码"}]})
     assert answered.status_code == 200, answered.text
-    # 只有调用方 Authorization 到达上游；退役的共享 Provider Key 环境变量
-    # 即使在场也不会被读取，更不会注入上游请求。
-    assert calls["upstream"][-1]["authorization"] == USER_AUTHORIZATION
+    # 公开入口的凭据只来自种入的 SQLite 目录行；调用方 Authorization 与
+    # 退役的共享 Provider Key 环境变量即使在场也不会被读取。
+    assert calls["upstream"][-1]["authorization"] == f"Bearer {EXEC_CATALOG_KEY}"
+    assert calls["upstream"][-1]["authorization"] != USER_AUTHORIZATION
     assert ENV_SECRET not in (calls["upstream"][-1]["authorization"] or "")
 
-    # 两个环境变量值都必须永不出现：Provider Key（执行侧）与 JEV Key（内核
-    # 按服务 key_env 解析）。后者只用于可用性判定，不进快照/事件/文件。
+    # 两个环境变量值都必须永不出现：Provider Key（执行侧诱饵）与 JEV Key
+    # （内核按托管目录 token_id 解析）。两者都不进快照/事件/文件。
     secrets = (ENV_SECRET, "test-jev-key")
     derived = ("api_key", "authorization", "key_present", "key_source")
 

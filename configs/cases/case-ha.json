@@ -1,7 +1,11 @@
 {
   "kind": "sr-routing-graph",
-  "version": 4,
+  "version": 7,
   "name": "案例五 · 调度与容错",
+  "description": "",
+  "root_token_id": 205,
+  "enabled": false,
+  "default": false,
   "timezone": "Asia/Shanghai",
   "sticky": {
     "enabled": true,
@@ -20,93 +24,85 @@
         "id": "scene",
         "type": "question",
         "question_type": "choice",
-        "title": "调度场景",
         "instructions": "你是一个调度演示路由器。下面是一条用户请求，请根据每个演示场景的能力说明，选择最符合这条请求意图的调度场景。",
         "options": [
           {
             "key": "balanced",
             "label": "均衡调度",
-            "capability": "均衡调度演示：两个同构慢速后端组成资源池，按最少在途请求分摊并发流量，同一会话保持粘滞。"
+            "capability": "均衡调度演示：慢响应后端承接并发流量，同一会话保持粘滞；同一端口另连低优先通用备份 target。"
           },
           {
             "key": "complex",
-            "label": "复杂推理熔断",
-            "capability": "复杂推理演示：主后端与通用备用后端组合，主后端连续失败触发熔断后，由通用备用后端接管。"
+            "label": "复杂推理容错",
+            "capability": "复杂推理演示：主后端持续返回 5xx，有界排除后转移健康候选，无健康候选时返回 503。"
           },
           {
             "key": "drill",
             "label": "故障演练",
-            "capability": "故障演练：只指向故障后端，连续失败触发熔断，用于观察无可用后端时的 503 兜底行为。"
+            "capability": "故障演练：只指向故障后端，上游 5xx 后有界排除且无健康候选，观察 503 no_available_backend 兜底。"
           }
-        ]
+        ],
+        "title": "调度场景"
       },
       {
         "id": "ha-balanced",
         "type": "target",
-        "title": "均衡调度（ha-slow-a / ha-slow-b · least_inflight）",
-        "priority": 5,
         "models": [
           {
             "model": "ha-slow-a",
             "reasoning": null
-          },
-          {
-            "model": "ha-slow-b",
-            "reasoning": null
           }
-        ]
+        ],
+        "priority": 5,
+        "title": "均衡调度（ha-slow-a · 会话粘滞）"
       },
       {
         "id": "ha-balanced-backup",
         "type": "target",
-        "title": "均衡调度 · 低优先备份（ha-general）",
-        "priority": 4,
         "models": [
           {
             "model": "ha-general",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 4,
+        "title": "均衡调度 · 低优先备份（ha-general）"
       },
       {
         "id": "ha-complex",
         "type": "target",
-        "title": "复杂推理（ha-fail → ha-general 熔断转移）",
-        "priority": 3,
         "models": [
           {
             "model": "ha-fail",
             "reasoning": null
-          },
-          {
-            "model": "ha-general",
-            "reasoning": null
           }
-        ]
+        ],
+        "priority": 3,
+        "title": "复杂推理（ha-fail 5xx → 有界排除转移）"
       },
       {
         "id": "ha-drill",
         "type": "target",
-        "title": "故障演练（ha-fail 单点熔断）",
-        "priority": 2,
         "models": [
           {
             "model": "ha-fail",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 2,
+        "title": "故障演练（ha-fail 单点 5xx）"
       },
       {
         "id": "ha-general-target",
         "type": "target",
-        "title": "通用兜底（ha-general）",
-        "priority": 1,
         "models": [
           {
             "model": "ha-general",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 1,
+        "title": "通用兜底（ha-general）"
       }
     ],
     "edges": [
@@ -153,72 +149,6 @@
     ],
     "error_fallback": "ha-general-target"
   },
-  "backends": {
-    "providers": [
-      {
-        "name": "demo-tap",
-        "base_url": "http://127.0.0.1:9300/v1",
-        "key_env": "",
-        "reasoning_format": "openai"
-      }
-    ],
-    "models": [
-      {
-        "id": "ha-slow-a",
-        "upstream": "slow-a",
-        "provider": "demo-tap",
-        "profile": {
-          "domains": [],
-          "tier": "large",
-          "capability": "调度演示后端（慢响应 A）：模拟带 1.2s 延迟的正常后端，用于并发分摊演示"
-        }
-      },
-      {
-        "id": "ha-slow-b",
-        "upstream": "slow-b",
-        "provider": "demo-tap",
-        "profile": {
-          "domains": [],
-          "tier": "large",
-          "capability": "调度演示后端（慢响应 B）：与 A 同构的慢后端，用于 least_inflight 分摊与粘滞演示"
-        }
-      },
-      {
-        "id": "ha-general",
-        "upstream": "general-backend",
-        "provider": "demo-tap",
-        "profile": {
-          "domains": [],
-          "tier": "large",
-          "capability": "通用兜底后端：正常返回 200，用于熔断转移与 otherwise 兜底场景"
-        }
-      },
-      {
-        "id": "ha-fail",
-        "upstream": "fail-upstream",
-        "provider": "demo-tap",
-        "profile": {
-          "domains": [],
-          "tier": "large",
-          "capability": "故障模拟后端：立即返回 503，用于演示熔断打开与请求转移"
-        }
-      }
-    ]
-  },
-  "jev": {
-    "id": "demo-jev",
-    "base_url": "http://127.0.0.1:30104",
-    "model": "d1-2B",
-    "key_env": "",
-    "timeout_seconds": 10.0,
-    "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
-    "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
-  },
-  "jev_window": {
-    "input_tokens": 2048,
-    "context_tokens": 4096
-  },
-  "time_periods": [],
   "canvas": {
     "start": {
       "x": 40.0,
@@ -249,7 +179,59 @@
       "y": 740.0
     }
   },
-  "departments": [],
-  "enabled": false,
-  "default": false
+  "backends": {
+    "providers": [
+      {
+        "name": "demo-tap",
+        "base_url": "http://127.0.0.1:9300/v1",
+        "key_env": "",
+        "reasoning_format": "openai"
+      }
+    ],
+    "models": [
+      {
+        "id": "ha-slow-a",
+        "upstream": "slow-a",
+        "provider": "demo-tap",
+        "profile": {
+          "domains": [],
+          "tier": "large",
+          "capability": "调度演示后端（慢响应 A）：模拟带 1.2s 延迟的正常后端，用于并发分摊演示"
+        }
+      },
+      {
+        "id": "ha-general",
+        "upstream": "general-backend",
+        "provider": "demo-tap",
+        "profile": {
+          "domains": [],
+          "tier": "large",
+          "capability": "通用兜底后端：正常返回 200，用于熔断转移与 otherwise 兜底场景"
+        }
+      },
+      {
+        "id": "ha-fail",
+        "upstream": "fail-upstream",
+        "provider": "demo-tap",
+        "profile": {
+          "domains": [],
+          "tier": "large",
+          "capability": "故障模拟后端：立即返回 503，用于演示熔断打开与请求转移"
+        }
+      }
+    ]
+  },
+  "jev": {
+    "id": "demo-jev",
+    "base_url": "http://127.0.0.1:30104",
+    "model": "d1-2B",
+    "key_env": "",
+    "timeout_seconds": 10.0,
+    "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
+  },
+  "jev_window": {
+    "input_tokens": 2048,
+    "context_tokens": 4096
+  },
+  "time_periods": []
 }

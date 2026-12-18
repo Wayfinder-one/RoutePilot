@@ -22,7 +22,7 @@ from router.jev.client import (
     NoulAnswer,
     ScoreAnswer,
 )
-from router.jev.config import DEFAULT_INSTRUCTIONS, DEFAULT_STATE_TEMPLATE, JevSettings
+from router.jev.config import DEFAULT_STATE_TEMPLATE, JevSettings
 
 
 def settings(**overrides):
@@ -31,7 +31,6 @@ def settings(**overrides):
         "model": "NeoHorse-Jev-4B",
         "api_key": "secret",
         "timeout_seconds": 5.0,
-        "instructions": DEFAULT_INSTRUCTIONS,
         "state_template": DEFAULT_STATE_TEMPLATE,
     }
     values.update(overrides)
@@ -95,7 +94,7 @@ def test_batch_sends_three_questions_in_one_call_and_parses_three_answers():
     assert request.headers["authorization"] == "Bearer secret"
     payload = json.loads(request.content)
     assert payload["model"] == "NeoHorse-Jev-4B"
-    assert payload["state"] == "【待判断的用户请求】\n110kV线路故障如何处理\n\n【任务】请选择最合适处理这条请求的模型。"
+    assert payload["state"] == DEFAULT_STATE_TEMPLATE.format(request="110kV线路故障如何处理")
     assert list(payload["questions"]) == ["capability", "domain", "complexity"]
     assert payload["questions"]["capability"] == {
         "type": "choice",
@@ -306,3 +305,64 @@ def test_decision_question_validates_type_options_and_criteria():
         DecisionQuestion("noul", "noul", (), (1.0, 2.0))
     with pytest.raises(ValueError):
         DecisionQuestion("choice", "  ")
+
+
+def test_http_error_carries_status_message_and_request_id():
+    client = JevClient(httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(403, json={
+            "error": {"message": "This token has no access to model d1-2b",
+                      "type": "permission_error"},
+            "request_id": "req-403",
+        }),
+    )))
+    with pytest.raises(JevError) as excinfo:
+        run(client)
+    error = excinfo.value
+    assert error.status_code == 403
+    assert error.request_id == "req-403"
+    assert "no access to model d1-2b" in str(error)
+    assert "no access to model d1-2b" in error.upstream_body
+
+
+def test_http_error_body_is_redacted():
+    body = '{"error":{"message":"bad sk-abcdefgh12345678 and Bearer topsecret"}}'
+    client = JevClient(httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(500, text=body))))
+    with pytest.raises(JevError) as excinfo:
+        run(client)
+    error = excinfo.value
+    assert "sk-***" in error.upstream_body
+    assert "abcdefgh12345678" not in error.upstream_body
+    assert "Bearer ***" in error.upstream_body
+    assert "topsecret" not in error.upstream_body
+
+
+def test_http_error_body_is_truncated_to_limit():
+    client = JevClient(httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(500, text="x" * 5000))))
+    with pytest.raises(JevError) as excinfo:
+        run(client)
+    assert len(excinfo.value.upstream_body) == 2048
+
+
+def test_http_error_message_is_capped_in_exception_text():
+    client = JevClient(httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(500, text="y" * 5000))))
+    with pytest.raises(JevError) as excinfo:
+        run(client)
+    assert len(str(excinfo.value)) <= len("JEV returned HTTP 500: ") + 300
+
+
+def test_redaction_keeps_body_parseable_and_request_id():
+    body = json.dumps({
+        "error": {"message": "Invalid Bearer token"},
+        "request_id": "req-401",
+    })
+    client = JevClient(httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(401, text=body))))
+    with pytest.raises(JevError) as excinfo:
+        run(client)
+    error = excinfo.value
+    json.loads(error.upstream_body)          # 脱敏后仍是合法 JSON
+    assert error.request_id == "req-401"
+    assert "Bearer ***" in error.upstream_body

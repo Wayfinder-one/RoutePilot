@@ -1,7 +1,11 @@
 {
   "kind": "sr-routing-graph",
-  "version": 4,
+  "version": 7,
   "name": "案例二 · 多模态分流",
+  "description": "",
+  "root_token_id": 202,
+  "enabled": false,
+  "default": false,
   "timezone": "Asia/Shanghai",
   "sticky": {
     "enabled": false,
@@ -20,7 +24,6 @@
         "id": "modality",
         "type": "question",
         "question_type": "choice",
-        "title": "输入模态",
         "instructions": "你是一个多模态路由器。下面是一条用户请求，请判断这条请求需要处理文本还是需要理解图像，并选择对应模态的模型。",
         "options": [
           {
@@ -33,31 +36,32 @@
             "label": "视觉多模态模型",
             "capability": "视觉多模态模型：接收文字与图片输入，擅长识别截图、照片、图表、表格与页面内容，并结合文字提问作答，请求中带有图片或要求看图。"
           }
-        ]
+        ],
+        "title": "输入模态"
       },
       {
         "id": "text-target",
         "type": "target",
-        "title": "文本模型（text-general）",
-        "priority": 1,
         "models": [
           {
             "model": "text-general",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 1,
+        "title": "文本模型（text-general）"
       },
       {
         "id": "image-target",
         "type": "target",
-        "title": "视觉模型（vl-qwen35-4b）",
-        "priority": 2,
         "models": [
           {
             "model": "vl-qwen35-4b",
             "reasoning": null
           }
-        ]
+        ],
+        "priority": 2,
+        "title": "视觉模型（vl-qwen35-4b）"
       }
     ],
     "edges": [
@@ -87,6 +91,24 @@
       }
     ],
     "error_fallback": "text-target"
+  },
+  "canvas": {
+    "start": {
+      "x": 40.0,
+      "y": 220.0
+    },
+    "modality": {
+      "x": 330.0,
+      "y": 220.0
+    },
+    "text-target": {
+      "x": 680.0,
+      "y": 110.0
+    },
+    "image-target": {
+      "x": 680.0,
+      "y": 330.0
+    }
   },
   "backends": {
     "providers": [
@@ -128,33 +150,11 @@
     "model": "d1-2B",
     "key_env": "",
     "timeout_seconds": 10.0,
-    "instructions": "你是一个模型路由器。下面是一条用户请求，请根据每个模型的能力说明，选择最合适处理这条请求的模型。",
     "state_template": "【待判断的用户请求】\n{request}\n\n【任务】请选择最合适处理这条请求的模型。"
   },
   "jev_window": {
     "input_tokens": 2048,
     "context_tokens": 4096
   },
-  "time_periods": [],
-  "canvas": {
-    "start": {
-      "x": 40.0,
-      "y": 220.0
-    },
-    "modality": {
-      "x": 330.0,
-      "y": 220.0
-    },
-    "text-target": {
-      "x": 680.0,
-      "y": 110.0
-    },
-    "image-target": {
-      "x": 680.0,
-      "y": 330.0
-    }
-  },
-  "departments": [],
-  "enabled": false,
-  "default": false
+  "time_periods": []
 }

@@ -6,9 +6,6 @@
   "graphs": {
     "directory": "/data/graphs"
   },
-  "jev": {
-    "api_key_env": "ROUTER_JEV_API_KEY"
-  },
   "logging": {
     "cache_limit": 100,
     "cache_bytes_limit": 67108864,
